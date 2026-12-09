@@ -1,6 +1,7 @@
 /*
  * xdrm — test harness.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  * Gives tests a real file descriptor for an xdrm device: ioctl() and read()
  * on it are interposed here (this file is linked into the test executable,

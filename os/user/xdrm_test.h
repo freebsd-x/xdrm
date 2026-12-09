@@ -1,6 +1,7 @@
 /*
  * xdrm — userspace build for tests.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  * The test harness API. Deliberately free of DRM headers, so tests can use
  * libdrm's own headers next to it.

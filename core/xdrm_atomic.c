@@ -1,6 +1,7 @@
 /*
  * xdrm — FreeBSD-X's DRM framework.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  * Atomic modesetting: state duplication, property setting, the core checks,
  * commit, and the legacy ioctls (SETCRTC, PAGE_FLIP, SETPLANE, CURSOR,

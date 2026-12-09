@@ -1,6 +1,7 @@
 /*
  * xdrm — FreeBSD-X's DRM framework.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  * GEM objects in system memory, per-file handles and dumb buffers.
  */

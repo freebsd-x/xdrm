@@ -1,6 +1,7 @@
 /*
  * xdrm — FreeBSD-X's DRM framework.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  * The framework's object model and the interface between the core and the
  * drivers. It follows Linux's DRM: the same userspace ABI (uapi/drm, so

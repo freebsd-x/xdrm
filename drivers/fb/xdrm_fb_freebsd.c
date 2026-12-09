@@ -1,6 +1,7 @@
 /*
  * xdrm_fb — the framebuffer driver, FreeBSD module.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  * Finds the framebuffer the loader recorded (UEFI GOP, or VESA on BIOS
  * boots), maps it write-combining and offers it as an xdrm device. Refuses

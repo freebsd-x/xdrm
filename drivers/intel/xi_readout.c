@@ -1,6 +1,7 @@
 /*
  * xdrm_intel — the display state the firmware (or another driver) left.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  * The first job of the driver: the firmware has already lit the panel at
  * its native mode, so find out what it set up and keep it, instead of

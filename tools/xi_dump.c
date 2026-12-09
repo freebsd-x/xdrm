@@ -1,6 +1,7 @@
 /*
  * xi_dump — show the Intel display state, read only.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  *   sudo xi_dump        (root: maps the GPU's registers read-only)
  *

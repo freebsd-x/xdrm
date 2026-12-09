@@ -1,6 +1,7 @@
 /*
  * xdrm_intel — Gen9 (Skylake/Kaby Lake) display registers.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  * Offsets and fields as in Linux 7.4-rc6 drivers/gpu/drm/i915/display
  * (MIT). Only what the driver uses.

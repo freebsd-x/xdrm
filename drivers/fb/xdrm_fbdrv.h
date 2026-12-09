@@ -1,6 +1,7 @@
 /*
  * xdrm_fb — the framebuffer driver (the screen the firmware set up).
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  */
 #ifndef XDRM_FBDRV_H
 #define XDRM_FBDRV_H

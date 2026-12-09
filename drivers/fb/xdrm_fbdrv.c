@@ -1,6 +1,7 @@
 /*
  * xdrm_fb — the framebuffer driver (the screen the firmware set up).
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  * Like Linux's simpledrm: the firmware (UEFI GOP, VESA) left a framebuffer
  * at a fixed size and format, and this driver offers it as a DRM device. One

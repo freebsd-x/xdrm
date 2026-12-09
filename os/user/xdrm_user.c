@@ -1,6 +1,7 @@
 /*
  * xdrm — userspace build for tests.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  * xdrm_os.h for a single-threaded test process: a fake monotonic clock,
  * timers that fire when the clock passes them, sleeping that moves the clock

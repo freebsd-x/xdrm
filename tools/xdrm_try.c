@@ -1,6 +1,7 @@
 /*
  * xdrm_try — exercise a DRM device the way a compositor does.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  *   xdrm_try [/dev/dri/cardN]            describe the device
  *   xdrm_try [/dev/dri/cardN] --show S   S seconds of test pattern: atomic

@@ -1,5 +1,6 @@
 // xdrm_intel's firmware-state readout against fake registers.
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026 The FreeBSD-X Project
 #include <gtest/gtest.h>
 
 #include <map>

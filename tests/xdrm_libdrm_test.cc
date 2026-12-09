@@ -1,5 +1,6 @@
 // xdrm — the framework and xdrm_fb, driven through real libdrm.
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026 The FreeBSD-X Project
 //
 // Every call below is a libdrm call on a file descriptor whose ioctl() and
 // read() the harness hands to xdrm, as the kernel glue does. The "screen" is

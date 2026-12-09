@@ -35,3 +35,9 @@ drm-kmod (`i915kms`, `amdgpu`, `radeonkms`) is loaded.
     xdrm_try /dev/dri/card0 --show 10      # from a text console
 
 See `docs/design.md`.
+
+## License
+
+BSD-2-Clause (`LICENSE`). The ioctl headers in `uapi/` are Linux's, under
+MIT; they and the Linux code we followed are credited in
+`LICENSE.third-party`. GPL code is never copied.

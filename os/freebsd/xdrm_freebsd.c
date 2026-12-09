@@ -1,6 +1,7 @@
 /*
  * xdrm — FreeBSD-X's DRM framework.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
  *
  * The FreeBSD kernel side: xdrm_os.h on kernel primitives (malloc, sx/mtx,
  * _sleep, callout, OBJT_SWAP VM objects), and the character device every
