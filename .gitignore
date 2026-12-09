@@ -8,3 +8,4 @@ export_syms
 machine
 x86
 i386
+__pycache__/
