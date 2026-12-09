@@ -8,6 +8,7 @@ step() { echo "XDRM-VM: $*"; }
 
 step begin
 uname -a
+sleep 4		# the host takes the "console" screenshot now
 mkdir -p /xdrm
 mount -t cd9660 /dev/iso9660/CIDATA /xdrm || step FAIL mount
 cd /xdrm
@@ -23,8 +24,9 @@ ls -l /dev/dri/
 step show-start
 ./xdrm_try /dev/dri/card0 --show 8 && step show ok || step FAIL show
 step show-done
-# The host's screenshot after this shows what is left on screen.
-sleep 3
+# The host's screenshot after this must show the console again: xdrm_try
+# turned the CRTC off, so xdrm_fb blanked it and vt repainted.
+sleep 4
 
 # A second run: the device must be reusable after a client closed.
 ./xdrm_try /dev/dri/card0 --show 2 >/dev/null && step reshow ok || step FAIL reshow

@@ -14,7 +14,11 @@
 #include <sys/linker.h>
 #include <sys/lock.h>
 #include <sys/module.h>
+#include <sys/mutex.h>
 #include <sys/sx.h>
+#include <sys/cons.h>
+
+#include <dev/vt/vt.h>
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -31,6 +35,28 @@ static uint64_t fb_map_size;
 static const char *const native_drivers[] = {
 	"drmn", "i915kms", "amdgpu", "radeonkms",
 };
+
+/* vt's device; vt.h does not declare it. */
+extern struct vt_device *main_vd;
+
+/*
+ * The screen is the console's again: make vt(4) repaint all of it at its
+ * next flush, as it does after a window switch. A window in graphics mode
+ * (a session) is left alone by vt; a text console comes back.
+ */
+static void
+console_restore(void *arg)
+{
+	struct vt_device *vd = main_vd;
+
+	(void)arg;
+	if (!vty_enabled(VTY_VT) || vd == NULL || vd->vd_curwindow == NULL)
+		return;
+	VT_LOCK(vd);
+	vd->vd_flags |= VDF_INVALID;
+	VT_UNLOCK(vd);
+	vt_resume_flush_timer(vd->vd_curwindow, 0);
+}
 
 static int
 find_scanout(struct xdrm_fb_scanout *so)
@@ -100,6 +126,7 @@ xdrm_fb_load(void)
 	if (fb_map == NULL)
 		return (ENOMEM);
 	so.vaddr = fb_map;
+	so.console_restore = console_restore;
 	error = xdrm_fbdrv_create(&so, &fb_dev);
 	if (error == 0)
 		error = xdrm_device_register(fb_dev);

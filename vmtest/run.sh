@@ -54,12 +54,12 @@ wait_for() {	# marker, timeout in seconds
 }
 
 if wait_for begin 240; then
-    snap 1-console
+    sleep 1; snap 1-console
     if wait_for show-start 60; then
         sleep 3; snap 2-pattern
         sleep 2; snap 3-pattern-later
     fi
-    wait_for show-done 60 && snap 4-after
+    wait_for show-done 60 && { sleep 2; snap 4-after; }
     wait_for end 120
 else
     echo "guest never reached the test script"; snap 0-stuck

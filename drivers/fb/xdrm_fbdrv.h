@@ -19,6 +19,12 @@ struct xdrm_fb_scanout {
 	uint32_t stride;		/* bytes per line */
 	uint32_t bpp;			/* 16, 24 or 32 */
 	uint32_t rmask, gmask, bmask;
+	/*
+	 * Called when the screen goes back to the console: the CRTC was
+	 * turned off, or the device goes away while it was on. Optional.
+	 */
+	void (*console_restore)(void *arg);
+	void *console_arg;
 };
 
 /* Build the device (one CRTC, primary + cursor plane, one connector). */

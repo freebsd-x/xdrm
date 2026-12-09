@@ -69,6 +69,11 @@ the screen 1:1, a software cursor plane (ARGB8888, premultiplied, up to
 damaged rectangles to the screen, converting to the screen's format (any
 16/24/32 bpp masks). While the CRTC is off the screen memory is not touched,
 so the console can use it. Refuses to load next to drm-kmod.
+Turning the CRTC off blanks the screen (as Linux's sysfb drivers do) and
+hands it back to vt(4), which repaints a text console at its next flush
+(VDF_INVALID, as after a window switch); a session's graphics-mode window
+is left alone. Unloading while on hands it back too. Closing a file takes
+its framebuffers, and so the display, down unless CLOSEFB was used.
 
 ## 7. Not yet
 
@@ -77,6 +82,3 @@ so the console can use it. Refuses to load next to drm-kmod.
   path into dumb buffers (compositor work).
 - Gamma/CTM, hardware vblank interrupts, hotplug, leases, syncobj.
 - Render nodes and command submission (3D) — the hardware drivers' work.
-- Console handover: when a client turns the CRTC off, nothing redraws the
-  vt(4) console, so the last frame stays on screen. xdrm_fb should ask vt
-  to refresh.

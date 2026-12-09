@@ -16,6 +16,7 @@
 
 struct fbdrv {
 	struct xdrm_fb_scanout so;
+	bool showing;		/* the CRTC owns the screen */
 	struct xdrm_crtc *crtc;
 	struct xdrm_plane *primary, *cursor;
 	struct xdrm_connector *conn;
@@ -272,6 +273,26 @@ same_src(const struct xdrm_plane_state *a, const struct xdrm_plane_state *b)
 
 /* ── Driver hooks ────────────────────────────────────────────────────── */
 
+/* Turned off: black, as Linux's sysfb drivers do. */
+static void
+clear(struct fbdrv *d)
+{
+	uint32_t y;
+
+	for (y = 0; y < d->so.height; y++)
+		memset((uint8_t *)d->so.vaddr + (size_t)y * d->so.stride, 0,
+		    (size_t)d->so.width * (d->so.bpp / 8));
+}
+
+/* The screen is the console's again: let it repaint. */
+static void
+give_back(struct fbdrv *d)
+{
+
+	if (d->so.console_restore != NULL)
+		d->so.console_restore(d->so.console_arg);
+}
+
 static int
 fbdrv_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 {
@@ -317,8 +338,15 @@ fbdrv_commit(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 	unsigned i, n;
 
 	/* Off: leave the memory alone (the console may be using it). */
-	if (!cs->active)
+	if (!cs->active) {
+		if (d->showing) {
+			d->showing = false;
+			clear(d);
+			give_back(d);
+		}
 		return;
+	}
+	d->showing = true;
 	memset(&dm, 0, sizeof(dm));
 	if (ncs != NULL && (ncs->mode_changed || ncs->active_changed))
 		dm.full = true;
@@ -380,6 +408,8 @@ fbdrv_release(struct xdrm_device *dev)
 	struct fbdrv *d = dev->priv;
 
 	if (d != NULL) {
+		if (d->showing)
+			give_back(d);
 		xdrm_free(d->row);
 		xdrm_free(d);
 	}

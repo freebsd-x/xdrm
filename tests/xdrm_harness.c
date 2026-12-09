@@ -24,6 +24,16 @@
 static struct xdrm_device *dev;
 static struct xdrm_file *files[MAX_FDS];
 
+static unsigned console_restores;
+
+static void
+count_restore(void *arg)
+{
+
+	(void)arg;
+	console_restores++;
+}
+
 int
 xdrm_test_fb_device(const struct xdrm_test_screen *s)
 {
@@ -39,7 +49,16 @@ xdrm_test_fb_device(const struct xdrm_test_screen *s)
 	so.gmask = s->gmask;
 	so.bmask = s->bmask;
 	so.size = (uint64_t)s->stride * s->height;
+	so.console_restore = count_restore;
+	console_restores = 0;
 	return (xdrm_fbdrv_create(&so, &dev));
+}
+
+unsigned
+xdrm_test_console_restores(void)
+{
+
+	return (console_restores);
 }
 
 void

@@ -299,7 +299,9 @@ TEST_F(Xdrm, LegacySetCrtcShowsTheBuffer) {
     Dumb big = dumb(fd, 640, 480, 0);
     EXPECT_EQ(-EINVAL, drmModeSetCrtc(fd, crtc, big.fb, 0, 0, &conn, 1, &bad));
 
-    // Off: the screen memory is left alone (the console may own it).
+    // Off: blanked once, then left alone (the console may own it).
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+    EXPECT_EQ(0u, at(5, 5));
     screen.assign(W * H, 0x11111111);
     ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
     EXPECT_EQ(0x11111111u, at(5, 5));
@@ -568,6 +570,43 @@ TEST_F(Xdrm, DpmsTurnsTheCrtcOffAndOn) {
     ASSERT_EQ(0, drmModeConnectorSetProperty(fd, conn, dpms, DRM_MODE_DPMS_ON));
     EXPECT_EQ(1u, propValue(crtc, DRM_MODE_OBJECT_CRTC, "ACTIVE"));
     EXPECT_EQ(0x00010203u, at(3, 3));  // repainted when it came back
+}
+
+// Turning the CRTC off blanks the screen and hands it back to the console
+// (Linux's sysfb drivers blank too); while off, the console's drawing is
+// left alone. Closing the file takes its framebuffers down with the display
+// (as Linux), unless CLOSEFB kept the picture up; going away while on also
+// hands the screen back.
+TEST_F(Xdrm, TurningOffBlanksAndGivesTheScreenBack) {
+    Dumb a = dumb(fd, W, H, 0x00102030);
+    legacyOn(a);
+    EXPECT_EQ(0x00102030u, at(5, 5));
+    EXPECT_EQ(0u, xdrm_test_console_restores());
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+    EXPECT_EQ(0u, at(0, 0));
+    EXPECT_EQ(0u, at(W - 1, H - 1));
+    EXPECT_EQ(1u, xdrm_test_console_restores());
+
+    screen.assign(W * H, 0x00abcdef);  // the console draws
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+    EXPECT_EQ(0x00abcdefu, at(5, 5));
+    EXPECT_EQ(1u, xdrm_test_console_restores());
+
+    legacyOn(a);
+    xdrm_test_close(fd);
+    EXPECT_EQ(2u, xdrm_test_console_restores());
+
+    fd = xdrm_test_open();
+    ASSERT_GE(fd, 0);
+    Dumb b = dumb(fd, W, H, 0x00405060);
+    legacyOn(b);
+    ASSERT_EQ(0, drmModeCloseFB(fd, b.fb));
+    xdrm_test_close(fd);
+    fd = -1;
+    EXPECT_EQ(0x00405060u, at(5, 5));  // still showing
+    EXPECT_EQ(2u, xdrm_test_console_restores());
+    xdrm_test_destroy_device();
+    EXPECT_EQ(3u, xdrm_test_console_restores());
 }
 
 TEST_F(Xdrm, LegacyAddFbAndGetFb) {

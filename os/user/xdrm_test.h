@@ -24,6 +24,8 @@ struct xdrm_test_screen {
 
 /* Create an xdrm_fb device on a fake screen (pixels owned by the caller). */
 int xdrm_test_fb_device(const struct xdrm_test_screen *s);
+/* How often xdrm_fb gave the screen back to the console. */
+unsigned xdrm_test_console_restores(void);
 void xdrm_test_destroy_device(void);
 /* Open the device: a real fd whose ioctl()/read() go to xdrm. -1 on error. */
 int xdrm_test_open(void);
