@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * Copyright (c) 2026 The FreeBSD-X Project
  *
- *   sudo xi_dump        (root: maps the GPU's registers read-only)
+ *   sudo xi_dump          (root: maps the GPU's registers read-only)
+ *   sudo xi_dump --wait   wait until a screen is on (idle turns it off)
  *
  * Safe next to a running i915: the mapping has no write permission, and
  * registers of unpowered pipes are not touched. Prints the decoded state,
@@ -19,6 +20,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "xi_readout.h"
 
@@ -39,8 +41,16 @@ rd(void *arg, uint32_t reg)
 	return (v);
 }
 
+static bool
+any_active(const struct xi_state *st)
+{
+
+	return (st->pipe[0].active || st->pipe[1].active ||
+	    st->pipe[2].active);
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
 	struct pci_conf conf;
 	struct pci_match_conf pat;
@@ -48,8 +58,11 @@ main(void)
 	struct pci_bar_mmap bm;
 	struct xi_state st;
 	unsigned i;
-	int fd;
+	int fd, wait;
 
+	wait = argc == 2 && strcmp(argv[1], "--wait") == 0;
+	if (argc > 1 && !wait)
+		errx(1, "usage: xi_dump [--wait]");
 	if ((fd = open("/dev/pci", O_RDWR)) < 0)
 		err(1, "/dev/pci (run as root)");
 	memset(&pat, 0, sizeof(pat));
@@ -86,6 +99,18 @@ main(void)
 	mmio = (const volatile uint8_t *)bm.pbm_map_base + bm.pbm_bar_off;
 
 	xi_readout(rd, NULL, &st);
+	if (wait && !any_active(&st)) {
+		fprintf(stderr, "all screens are off; waiting...\n");
+		do {
+			sleep(1);
+			nseen = 0;
+			xi_readout(rd, NULL, &st);
+		} while (!any_active(&st));
+		/* Let the mode set that turned it on finish. */
+		sleep(3);
+		nseen = 0;
+		xi_readout(rd, NULL, &st);
+	}
 	printf("Intel 8086:%04x, power well 2 %s\n", conf.pc_device,
 	    st.pw2 ? "on" : "off");
 	for (i = 0; i < XI_PIPES; i++) {
