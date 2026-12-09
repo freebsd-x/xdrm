@@ -14,9 +14,17 @@ OUT=$VM/run
 VNC=127.0.0.1:5977
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root: sudo sh $0" >&2; exit 1; }
+# Everything also goes to $VM/run.log, readable without root.
+LOG=$VM/run.log
+if [ -z "${XDRM_VM_LOGGING:-}" ]; then
+    : > "$LOG"; chown "$(stat -f %u "$VM")" "$LOG"
+    XDRM_VM_LOGGING=1 sh "$0" "$@" 2>&1 | tee -a "$LOG"
+    exit 0
+fi
+echo "=> $(date), $(uname -r)"
 [ -f "$FW" ] || { echo "missing $FW: pkg install edk2-bhyve" >&2; exit 1; }
 [ -f "$IMG" ] && [ -f "$VM/cidata.iso" ] || { echo "run prepare.sh first" >&2; exit 1; }
-kldstat -q -m vmm || kldload vmm || exit 1
+kldstat -q -m vmm || kldload vmm || { echo "kldload vmm failed" >&2; exit 1; }
 
 rm -rf "$OUT"; mkdir -p "$OUT"
 echo "=> fresh disk"

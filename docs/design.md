@@ -1,8 +1,10 @@
 # xdrm — design
 
-Status: 2026-12-09. Framework + `xdrm_fb` written; 15 libdrm tests pass in
-userspace (also under ASan/UBSan); both modules build against 15.1 and every
-symbol resolves against the running kernel. Not yet loaded into a kernel.
+Status: 2026-12-10. Framework + `xdrm_fb` written; 15 libdrm tests pass in
+userspace (also under ASan/UBSan). Kernel-verified in a bhyve VM (UEFI GOP,
+1024x768): load, modeset, 480 flips in 8.00 s = 60.0 Hz with events,
+software cursor, correct colours (VNC screenshots), reuse, busy unload,
+clean unload (vmtest/).
 
 ## 1. Why
 
@@ -75,6 +77,6 @@ so the console can use it. Refuses to load next to drm-kmod.
   path into dumb buffers (compositor work).
 - Gamma/CTM, hardware vblank interrupts, hotplug, leases, syncobj.
 - Render nodes and command submission (3D) — the hardware drivers' work.
-- Loading into a kernel: first test = load xdrm.ko + xdrm_fb.ko on this
-  laptop (xdrm_fb must refuse: i915kms is loaded); then a bhyve VM with UEFI
-  GOP where xdrm_fb drives the screen, exercised with tools/xdrm_try.
+- Console handover: when a client turns the CRTC off, nothing redraws the
+  vt(4) console, so the last frame stays on screen. xdrm_fb should ask vt
+  to refresh.
