@@ -1,0 +1,106 @@
+/*
+ * xdrm — FreeBSD-X's DRM framework.
+ * SPDX-License-Identifier: MIT
+ *
+ * The services the core needs from the operating system. The core (core/)
+ * and the drivers' portable parts are written only against this header, so
+ * the same code builds into the kernel module (os/freebsd) and into the
+ * userspace test library (os/user), where the tests drive it with real
+ * libdrm.
+ *
+ * Errors are positive errno values, as in the FreeBSD kernel.
+ */
+#ifndef XDRM_OS_H
+#define XDRM_OS_H
+
+#ifdef _KERNEL
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/errno.h>
+#include <sys/queue.h>
+#include <sys/stdint.h>
+#else
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/queue.h>
+#endif
+
+#ifndef __printflike
+#define __printflike(a, b) __attribute__((__format__(__printf__, a, b)))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Memory. May sleep; returns zeroed memory or NULL. */
+void *xdrm_zalloc(size_t size);
+void xdrm_free(void *p);
+
+/*
+ * Locks. A "sleep" lock may be held across sleeping (and is dropped by
+ * xdrm_sleep); a "spin" lock may be taken from timer context and must not
+ * be held while sleeping except through xdrm_sleep.
+ */
+struct xdrm_lock;
+struct xdrm_lock *xdrm_lock_create(const char *name, bool sleepable);
+void xdrm_lock_destroy(struct xdrm_lock *l);
+void xdrm_lock_lock(struct xdrm_lock *l);
+void xdrm_lock_unlock(struct xdrm_lock *l);
+void xdrm_lock_assert_held(struct xdrm_lock *l);
+
+/*
+ * Sleep on chan, dropping l (held on entry and on return) until
+ * xdrm_wakeup(chan), the deadline (monotonic ns; 0 = none) or a signal.
+ * Returns 0 when woken, EWOULDBLOCK at the deadline, EINTR/ERESTART on a
+ * signal (only when interruptible).
+ */
+int xdrm_sleep(void *chan, struct xdrm_lock *l, uint64_t deadline_ns,
+    bool interruptible);
+void xdrm_wakeup(void *chan);
+
+/* Monotonic clock (CLOCK_MONOTONIC), nanoseconds. */
+uint64_t xdrm_now_ns(void);
+
+/* User memory. uptr is the user address as it appears in ioctl structs. */
+int xdrm_copyin(uint64_t uptr, void *kaddr, size_t len);
+int xdrm_copyout(const void *kaddr, uint64_t uptr, size_t len);
+
+/* Whether the calling thread is privileged (root). */
+bool xdrm_caller_privileged(void);
+
+/*
+ * A one-shot timer. fn runs in timer context with lock (a spin lock) held.
+ * Arming re-arms (replaces any earlier deadline).
+ */
+struct xdrm_timer;
+struct xdrm_timer *xdrm_timer_create(void (*fn)(void *), void *arg,
+    struct xdrm_lock *lock);
+void xdrm_timer_arm(struct xdrm_timer *t, uint64_t deadline_ns); /* lock held */
+void xdrm_timer_cancel(struct xdrm_timer *t);			  /* lock held */
+void xdrm_timer_destroy(struct xdrm_timer *t);	/* lock not held; waits */
+
+/*
+ * Buffer memory for GEM objects: pageable-but-wired system memory, mapped
+ * into the kernel (kva) and mappable by user processes (os glue). The memory
+ * lives on while a user mapping exists, even after xdrm_mem_free.
+ */
+struct xdrm_mem;
+struct xdrm_mem *xdrm_mem_alloc(size_t size, void **kva);
+void xdrm_mem_free(struct xdrm_mem *m);
+
+/* Tell pollers / readers of a file that events are waiting (event lock held). */
+struct xdrm_file;
+void xdrm_os_file_notify(struct xdrm_file *f);
+
+void xdrm_log(const char *fmt, ...) __printflike(1, 2);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* XDRM_OS_H */

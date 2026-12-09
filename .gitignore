@@ -1,0 +1,10 @@
+*.o
+*.ko
+*.full
+*.debug
+.depend*
+opt_*.h
+export_syms
+machine
+x86
+i386

@@ -1,0 +1,23 @@
+#!/bin/sh
+# Run the xdrm libdrm tests under AddressSanitizer + UBSan.
+#
+# The core and the harness go into a shared library: ASan's own read()/
+# ioctl() interceptors then forward to the harness (the next definition
+# after the executable) instead of clashing with it, and the shared ASan
+# runtime (which crashes at startup on FreeBSD 15) is not needed.
+#   sh kernel/xdrm/tests/run-asan.sh [gtest args]
+set -e
+X=$(cd "$(dirname "$0")/.." && pwd)
+O=${XDRM_ASAN_DIR:-/tmp/xdrm-asan.$(id -u)}
+mkdir -p "$O"
+S="-fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer -fno-sanitize-recover=undefined -g"
+objs=""
+for f in "$X"/core/*.c "$X"/drivers/fb/xdrm_fbdrv.c "$X"/os/user/xdrm_user.c "$X"/tests/xdrm_harness.c; do
+	o="$O/$(basename "$f" .c).o"
+	cc -std=c11 -D_DEFAULT_SOURCE -fPIC $S -Wall -Werror -I"$X/include" -I"$X/uapi" -I"$X/os/user" -I"$X/core" -c "$f" -o "$o"
+	objs="$objs $o"
+done
+cc -shared -o "$O/libxdrmtest.so" $objs -lpthread
+c++ -std=c++17 $S $(pkg-config --cflags libdrm gtest) -c "$X/tests/xdrm_libdrm_test.cc" -o "$O/t.o"
+c++ $S -o "$O/xdrm_test" "$O/t.o" -L"$O" -Wl,-rpath,"$O" -lxdrmtest $(pkg-config --libs libdrm gtest_main) -lpthread
+exec "$O/xdrm_test" "$@"
