@@ -1,7 +1,7 @@
 xdrm is BSD-2-Clause (see LICENSE). It also contains material from Linux
 7.4-rc6 under the MIT license below:
 
-- uapi/drm/*.h: copied from include/uapi/drm; each file keeps its own
+- contrib/drm/*.h: copied from include/uapi/drm; each file keeps its own
   copyright and license notice.
 - core/: behaviour and algorithms follow the MIT-licensed parts of the DRM
   core (drivers/gpu/drm).

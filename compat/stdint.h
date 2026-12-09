@@ -1,2 +1,2 @@
-/* Kernel builds: the uapi headers include <stdint.h>. */
+/* Kernel builds: the DRM headers include <stdint.h>. */
 #include <sys/stdint.h>

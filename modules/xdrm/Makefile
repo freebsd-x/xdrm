@@ -6,7 +6,7 @@ KMOD=	xdrm
 SRCS=	xdrm_mode.c xdrm_fb.c xdrm_gem.c xdrm_vblank.c xdrm_atomic.c \
 	xdrm_ioctl.c xdrm_freebsd.c
 
-CFLAGS+= -I${X}/include -I${X}/uapi -I${X}/core -I${X}/compat
+CFLAGS+= -I${X}/include -I${X}/contrib -I${X}/core -I${X}/compat
 
 # The framework is an API for driver modules (xdrm_fb, ...).
 EXPORT_SYMS=	YES

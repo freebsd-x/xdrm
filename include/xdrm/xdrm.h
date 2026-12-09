@@ -4,7 +4,7 @@
  * Copyright (c) 2026 The FreeBSD-X Project
  *
  * The framework's object model and the interface between the core and the
- * drivers. It follows Linux's DRM: the same userspace ABI (uapi/drm, so
+ * drivers. It follows Linux's DRM: the same userspace ABI (contrib/drm, so
  * libdrm and every DRM client work unchanged) and the same model of mode
  * objects and atomic state, written natively for FreeBSD.
  *
@@ -40,7 +40,7 @@ extern "C" {
 #define XDRM_ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 /* Connector status and subpixel order (libdrm's drmModeConnection/
- * drmModeSubPixel values; the kernel uapi has no names for them). */
+ * drmModeSubPixel values; the kernel headers have no names for them). */
 #define XDRM_CONNECTED		1
 #define XDRM_DISCONNECTED	2
 #define XDRM_UNKNOWNCONNECTION	3

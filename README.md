@@ -5,7 +5,7 @@ Linux DRM/KMS interface, plus drivers on top of it.
 
 - **Same userspace ABI as Linux.** `/dev/dri/cardN`, the DRM ioctls, events,
   dumb buffers, atomic modesetting: libdrm, Mesa and our compositor work
-  unchanged. The ioctl headers in `uapi/` are Linux's (MIT).
+  unchanged. The ioctl headers in `contrib/drm/` are Linux's (MIT).
 - **Native FreeBSD.** No Linux compatibility layer: the core is written
   against a small OS interface (`include/xdrm/xdrm_os.h`) implemented with
   FreeBSD kernel primitives (`os/freebsd`). The same core also builds in
@@ -38,6 +38,6 @@ See `docs/design.md`.
 
 ## License
 
-BSD-2-Clause (`LICENSE`). The ioctl headers in `uapi/` are Linux's, under
+BSD-2-Clause (`LICENSE`). The ioctl headers in `contrib/drm/` are Linux's, under
 MIT; they and the Linux code we followed are credited in
 `LICENSE.third-party`. GPL code is never copied.

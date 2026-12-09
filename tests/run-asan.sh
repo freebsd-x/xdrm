@@ -14,7 +14,7 @@ S="-fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer -fno-
 objs=""
 for f in "$X"/core/*.c "$X"/drivers/fb/xdrm_fbdrv.c "$X"/os/user/xdrm_user.c "$X"/tests/xdrm_harness.c; do
 	o="$O/$(basename "$f" .c).o"
-	cc -std=c11 -D_DEFAULT_SOURCE -fPIC $S -Wall -Werror -I"$X/include" -I"$X/uapi" -I"$X/os/user" -I"$X/core" -c "$f" -o "$o"
+	cc -std=c11 -D_DEFAULT_SOURCE -fPIC $S -Wall -Werror -I"$X/include" -I"$X/contrib" -I"$X/os/user" -I"$X/core" -c "$f" -o "$o"
 	objs="$objs $o"
 done
 cc -shared -o "$O/libxdrmtest.so" $objs -lpthread
