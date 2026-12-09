@@ -1,0 +1,65 @@
+/*
+ * xdrm_intel — the display state the firmware (or another driver) left.
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef XI_READOUT_H
+#define XI_READOUT_H
+
+#ifdef _KERNEL
+#include <sys/param.h>
+#include <sys/systm.h>
+#else
+#include <stdbool.h>
+#include <stdint.h>
+#endif
+
+#ifndef _KERNEL
+#include <string.h>
+#endif
+
+#include "xi_regs.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Reads one register; never writes. */
+typedef uint32_t (*xi_read_fn)(void *arg, uint32_t reg);
+
+struct xi_pipe {
+	bool active;
+	unsigned trans;		/* transcoder driving it: 0-2, XI_TRANS_EDP */
+	unsigned port;		/* DDI: 0 = A (the laptop panel) */
+	unsigned mode;		/* XI_DDI_MODE_* */
+	unsigned lanes, bpc;	/* bpc 0: unknown */
+	bool interlaced;
+	uint32_t hdisplay, hsync_start, hsync_end, htotal;
+	uint32_t vdisplay, vsync_start, vsync_end, vtotal;
+	uint32_t src_w, src_h;	/* differ from the mode: panel scaling */
+	uint32_t link_khz;	/* DP symbol clock; 0: unknown */
+	uint32_t dotclock_khz;	/* 0: unknown */
+	uint32_t refresh_mhz;	/* thousandths of a Hz; 0: unknown */
+
+	bool plane_on;
+	uint32_t plane_ctl, ggtt, stride;	/* stride in bytes, linear only */
+	uint32_t plane_w, plane_h;
+	bool cursor_on;
+};
+
+struct xi_state {
+	bool pw2;		/* pipes B and C have power */
+	struct xi_pipe pipe[XI_PIPES];
+};
+
+void xi_readout(xi_read_fn rd, void *arg, struct xi_state *st);
+/*
+ * Can the driver take this pipe over as it is (keep the mode, replace only
+ * the picture)? NULL if so, else the reason it cannot.
+ */
+const char *xi_takeover_blocker(const struct xi_pipe *p);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

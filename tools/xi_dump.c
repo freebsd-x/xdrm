@@ -1,0 +1,113 @@
+/*
+ * xi_dump — show the Intel display state, read only.
+ * SPDX-License-Identifier: MIT
+ *
+ *   sudo xi_dump        (root: maps the GPU's registers read-only)
+ *
+ * Safe next to a running i915: the mapping has no write permission, and
+ * registers of unpowered pipes are not touched. Prints the decoded state,
+ * then every register read, for use in tests.
+ */
+#include <sys/types.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/pciio.h>
+#include <machine/specialreg.h>
+
+#include <err.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "xi_readout.h"
+
+static const volatile uint8_t *mmio;
+static struct { uint32_t reg, val; } seen[256];
+static unsigned nseen;
+
+static uint32_t
+rd(void *arg, uint32_t reg)
+{
+	uint32_t v = *(const volatile uint32_t *)(mmio + reg);
+
+	(void)arg;
+	if (nseen < sizeof(seen) / sizeof(seen[0])) {
+		seen[nseen].reg = reg;
+		seen[nseen++].val = v;
+	}
+	return (v);
+}
+
+int
+main(void)
+{
+	struct pci_conf conf;
+	struct pci_match_conf pat;
+	struct pci_conf_io pc;
+	struct pci_bar_mmap bm;
+	struct xi_state st;
+	unsigned i;
+	int fd;
+
+	if ((fd = open("/dev/pci", O_RDWR)) < 0)
+		err(1, "/dev/pci (run as root)");
+	memset(&pat, 0, sizeof(pat));
+	pat.pc_sel.pc_dev = 2;		/* Intel graphics is always 0:0:2:0 */
+	pat.flags = PCI_GETCONF_MATCH_DOMAIN | PCI_GETCONF_MATCH_BUS |
+	    PCI_GETCONF_MATCH_DEV | PCI_GETCONF_MATCH_FUNC;
+	memset(&pc, 0, sizeof(pc));
+	pc.pat_buf_len = sizeof(pat);
+	pc.num_patterns = 1;
+	pc.patterns = &pat;
+	pc.match_buf_len = sizeof(conf);
+	pc.matches = &conf;
+	if (ioctl(fd, PCIOCGETCONF, &pc) != 0)
+		err(1, "PCIOCGETCONF");
+	if (pc.num_matches != 1 || conf.pc_vendor != 0x8086 ||
+	    conf.pc_class != 3)
+		errx(1, "no Intel graphics at pci0:0:2:0");
+	/* Only Gen9: elsewhere these offsets mean something else. */
+	switch (conf.pc_device >> 8) {
+	case 0x19: case 0x59: case 0x3e: case 0x87: case 0x9b:
+		break;
+	default:
+		errx(1, "8086:%04x is not a Gen9 GPU", conf.pc_device);
+	}
+
+	memset(&bm, 0, sizeof(bm));
+	bm.pbm_sel = conf.pc_sel;
+	bm.pbm_reg = 0x10;
+	bm.pbm_memattr = PAT_UNCACHEABLE;
+	if (ioctl(fd, PCIOCBARMMAP, &bm) != 0)	/* no _RW: read only */
+		err(1, "PCIOCBARMMAP");
+	if (bm.pbm_bar_length < XI_MMIO_SIZE)
+		errx(1, "BAR 0 is too small");
+	mmio = (const volatile uint8_t *)bm.pbm_map_base + bm.pbm_bar_off;
+
+	xi_readout(rd, NULL, &st);
+	printf("Intel 8086:%04x, power well 2 %s\n", conf.pc_device,
+	    st.pw2 ? "on" : "off");
+	for (i = 0; i < XI_PIPES; i++) {
+		const struct xi_pipe *p = &st.pipe[i];
+		const char *why = xi_takeover_blocker(p);
+
+		if (!p->active) {
+			printf("pipe %c: off\n", 'A' + i);
+			continue;
+		}
+		printf("pipe %c: %ux%u (total %ux%u) at %u.%03u Hz, "
+		    "dot clock %u kHz\n", 'A' + i, p->hdisplay, p->vdisplay,
+		    p->htotal, p->vtotal, p->refresh_mhz / 1000,
+		    p->refresh_mhz % 1000, p->dotclock_khz);
+		printf("  transcoder %s, DDI %c, mode %u, %u lanes at %u kHz, "
+		    "%u bpc\n", p->trans == XI_TRANS_EDP ? "eDP" : "A-C",
+		    'A' + p->port, p->mode, p->lanes, p->link_khz, p->bpc);
+		printf("  plane ctl 0x%08x, %ux%u, stride %u, ggtt 0x%08x\n",
+		    p->plane_ctl, p->plane_w, p->plane_h, p->stride, p->ggtt);
+		printf("  takeover: %s\n", why != NULL ? why : "possible");
+	}
+	printf("registers:\n");
+	for (i = 0; i < nseen; i++)
+		printf("  0x%05x 0x%08x\n", seen[i].reg, seen[i].val);
+	return (0);
+}

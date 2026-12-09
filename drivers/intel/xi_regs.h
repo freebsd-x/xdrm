@@ -1,0 +1,84 @@
+/*
+ * xdrm_intel — Gen9 (Skylake/Kaby Lake) display registers.
+ * SPDX-License-Identifier: MIT
+ *
+ * Offsets and fields as in Linux 7.4-rc6 drivers/gpu/drm/i915/display
+ * (MIT). Only what the driver uses.
+ */
+#ifndef XI_REGS_H
+#define XI_REGS_H
+
+/* Pipes A-C at 0x1000 strides; the eDP transcoder has its own block. */
+#define XI_PIPES		3
+#define XI_TRANS_EDP		3	/* after A, B, C */
+#define XI_TRANS(t, a)		((a) + ((t) == XI_TRANS_EDP ? 0xf000u : \
+				    (uint32_t)(t) * 0x1000u))
+#define XI_PIPE(p, a)		((a) + (uint32_t)(p) * 0x1000u)
+
+/* Transcoder: the timings. Each field holds the value minus one. */
+#define XI_HTOTAL(t)		XI_TRANS(t, 0x60000)
+#define XI_HSYNC(t)		XI_TRANS(t, 0x60008)
+#define XI_VTOTAL(t)		XI_TRANS(t, 0x6000c)
+#define XI_VSYNC(t)		XI_TRANS(t, 0x60014)
+#define XI_LINK_M1(t)		XI_TRANS(t, 0x60040)
+#define XI_LINK_N1(t)		XI_TRANS(t, 0x60044)
+#define   XI_M_N_MASK		0x00ffffffu
+#define XI_DDI_FUNC_CTL(t)	XI_TRANS(t, 0x60400)
+#define   XI_DDI_ENABLE		(1u << 31)
+#define   XI_DDI_PORT(v)	(((v) >> 28) & 7)
+#define   XI_DDI_MODE(v)	(((v) >> 24) & 7)
+#define   XI_DDI_MODE_HDMI	0
+#define   XI_DDI_MODE_DVI	1
+#define   XI_DDI_MODE_DP_SST	2
+#define   XI_DDI_MODE_DP_MST	3
+#define   XI_DDI_BPC(v)		(((v) >> 20) & 7)
+#define   XI_DDI_EDP_INPUT(v)	(((v) >> 12) & 7)
+#define   XI_DDI_LANES(v)	((((v) >> 1) & 7) + 1)
+#define XI_TRANSCONF(t)		XI_TRANS(t, 0x70008)
+#define   XI_CONF_ENABLE	(1u << 31)
+#define   XI_CONF_STATE		(1u << 30)
+#define   XI_CONF_INTERLACE(v)	(((v) >> 21) & 3)
+
+/* Pipe. */
+#define XI_PIPESRC(p)		XI_PIPE(p, 0x6001c)
+#define XI_PIPEDSL(p)		XI_PIPE(p, 0x70000)
+#define XI_FRMCOUNT(p)		XI_PIPE(p, 0x70040)
+#define XI_CURCNTR(p)		XI_PIPE(p, 0x70080)
+#define   XI_CUR_MODE(v)	((v) & 0x27)
+
+/* Universal plane 1 (the primary). */
+#define XI_PLANE_CTL(p)		XI_PIPE(p, 0x70180)
+#define   XI_PLANE_ENABLE	(1u << 31)
+#define   XI_PLANE_FORMAT(v)	(((v) >> 24) & 0xf)
+#define   XI_PLANE_FMT_2101010	2
+#define   XI_PLANE_FMT_8888	4
+#define   XI_PLANE_FMT_565	14
+#define   XI_PLANE_RGBX		(1u << 20)
+#define   XI_PLANE_TILING(v)	(((v) >> 10) & 7)
+#define   XI_PLANE_ROTATE(v)	((v) & 3)
+#define XI_PLANE_STRIDE(p)	XI_PIPE(p, 0x70188)	/* linear: 64 bytes */
+#define XI_PLANE_POS(p)		XI_PIPE(p, 0x7018c)
+#define XI_PLANE_SIZE(p)	XI_PIPE(p, 0x70190)
+#define XI_PLANE_SURF(p)	XI_PIPE(p, 0x7019c)
+#define   XI_SURF_MASK		0xfffff000u
+#define XI_PLANE_OFFSET(p)	XI_PIPE(p, 0x701a4)
+#define XI_PLANE_SURFLIVE(p)	XI_PIPE(p, 0x701ac)
+
+/* Clocks: which DPLL feeds a port, and the DP link rate it makes. */
+#define XI_DPLL_CTRL1		0x6c058
+#define   XI_CTRL1_RATE(v, id)	(((v) >> ((id) * 6 + 1)) & 7)
+#define   XI_CTRL1_HDMI(id)	(1u << ((id) * 6 + 5))
+#define XI_DPLL_CTRL2		0x6c05c
+#define   XI_CTRL2_OVERRIDE(port) (1u << ((port) * 3))
+#define   XI_CTRL2_DPLL(v, port) (((v) >> ((port) * 3 + 1)) & 3)
+
+/* Power well 2 feeds pipes B and C and every transcoder but eDP. */
+#define XI_PWR_WELL_CTL2	0x45404
+#define   XI_PW1_ON		(1u << 28)
+#define   XI_PW2_ON		(1u << 30)
+
+/* The GGTT: 8-byte entries in the upper half of BAR 0. */
+#define XI_MMIO_SIZE		0x800000u
+#define XI_GGTT_PTE(ggtt)	(XI_MMIO_SIZE + ((ggtt) >> 12) * 8)
+
+#endif
