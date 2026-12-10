@@ -72,7 +72,6 @@ void xdrm_fb_file_release(struct xdrm_file *f);
 
 /* xdrm_gem.c */
 struct xdrm_gem *xdrm_gem_lookup(struct xdrm_file *f, uint32_t handle); /* +1 */
-void xdrm_gem_get(struct xdrm_gem *g);
 int xdrm_gem_handle_create(struct xdrm_file *f, struct xdrm_gem *g,
     uint32_t *handle);
 void xdrm_gem_file_release(struct xdrm_file *f);

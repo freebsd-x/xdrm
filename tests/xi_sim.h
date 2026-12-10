@@ -1,0 +1,43 @@
+/*
+ * A simulated Gen9 display engine, for xdrm_intel's tests.
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
+ *
+ * Registers, GGTT page table, and a screen that scans: what a write armed
+ * shows from the next vblank of its own clock on.
+ */
+#ifndef XI_SIM_H
+#define XI_SIM_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SIM_W 640
+#define SIM_H 480
+#define SIM_FIRMWARE 0xf1f1f1	/* the colour of the firmware's picture */
+#define SIM_UNMAPPED 0xbadbad	/* scanned a page with no PTE */
+
+void sim_reset(void);		/* a panel lit by the firmware */
+int sim_create(const char **why);	/* xi_create, for xdrm_test_open() */
+uint32_t sim_reg(uint32_t reg);
+void sim_set_reg(uint32_t reg, uint32_t val);
+void sim_set_ggtt_size(uint64_t bytes);
+void sim_set_hw_cursor(bool on);
+/* The panel's real speed differs from what the registers say by this. */
+void sim_set_drift_ppm(int ppm);
+uint32_t sim_pixel(uint32_t x, uint32_t y);	/* on the screen now */
+uint32_t sim_surface(void);	/* GGTT address shown now */
+uint64_t sim_last_vblank(void);	/* when it began (the fake clock) */
+unsigned sim_console_restores(void);
+unsigned sim_writes(void);	/* register and PTE writes so far */
+unsigned sim_bad_writes(void);	/* to anything the driver must not touch */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

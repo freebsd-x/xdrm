@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "xi_readout.h"
+#include "xi_regs.h"
 
 static const volatile uint8_t *mmio;
 static struct { uint32_t reg, val; } seen[256];
@@ -113,6 +114,20 @@ main(int argc, char **argv)
 	}
 	printf("Intel 8086:%04x, power well 2 %s\n", conf.pc_device,
 	    st.pw2 ? "on" : "off");
+	/* What the driver goes by besides: display buffer and watermarks. */
+	for (i = 0; i < XI_PIPES; i++) {
+		unsigned l;
+
+		if (!st.pipe[i].active)
+			continue;
+		(void)rd(NULL, XI_PLANE_BUF_CFG(i));
+		(void)rd(NULL, XI_CUR_BUF_CFG(i));
+		for (l = 0; l < XI_WM_LEVELS; l++)
+			(void)rd(NULL, XI_PLANE_WM(i, l));
+		(void)rd(NULL, XI_PLANE_WM_TRANS(i));
+		(void)rd(NULL, XI_PIPEDSL(i));
+		(void)rd(NULL, XI_FRMCOUNT(i));
+	}
 	for (i = 0; i < XI_PIPES; i++) {
 		const struct xi_pipe *p = &st.pipe[i];
 		const char *why = xi_takeover_blocker(p);

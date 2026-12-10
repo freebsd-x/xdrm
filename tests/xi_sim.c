@@ -1,0 +1,316 @@
+/*
+ * A simulated Gen9 display engine.
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
+ *
+ * Register offsets are spelled out, not taken from xi_regs.h, so that a
+ * wrong definition there fails the tests.
+ */
+#include "xdrm/xdrm.h"
+#include "../drivers/intel/xi_drv.h"
+#include "../os/user/xdrm_test.h"
+#include "xi_sim.h"
+
+#define HTOTAL 800
+#define VTOTAL 525
+#define KHZ 25200
+#define PHASE 5000000ull	/* when its frame 0 began */
+#define NPTES 0x40000u		/* 1 GB */
+#define FW_SURF 0x40000u
+
+static uint32_t regs[0x180000 / 4];
+static uint64_t ptes[NPTES];
+
+struct plane {
+	uint32_t ctl, stride, pos, size, offset, surf;
+};
+static struct plane shown, armed;
+static struct { uint32_t cntl, pos, base; } cshown, carmed;
+static uint32_t buf_shown;
+static uint64_t last_frame;	/* vblanks handled */
+static uint64_t ggtt_size;
+static bool hw_cursor;
+static int drift_ppm;
+static unsigned restores, writes, bad;
+
+static uint64_t
+line_ns(uint64_t lines)
+{
+	/* ps per line, times lines, with the panel's own idea of time */
+	uint64_t ps = (uint64_t)HTOTAL * 1000000000ull / KHZ;
+
+	ps = (uint64_t)((int64_t)ps + (int64_t)ps * drift_ppm / 1000000);
+	return (lines * ps / 1000);
+}
+
+/* Vblanks begun so far; *start: when the last one did. */
+static uint64_t
+vblanks(uint64_t *start)
+{
+	uint64_t first = PHASE + line_ns(SIM_H), now = xdrm_test_now();
+	uint64_t ps = (uint64_t)HTOTAL * 1000000000ull / KHZ, n;
+
+	ps = (uint64_t)((int64_t)ps + (int64_t)ps * drift_ppm / 1000000);
+	if (now < first) {
+		*start = 0;
+		return (0);
+	}
+	n = (now - first) * 1000 / (ps * VTOTAL);
+	*start = first + n * ps * VTOTAL / 1000;
+	return (n + 1);
+}
+
+static void
+catch_up(void)
+{
+	uint64_t start, n = vblanks(&start);
+
+	if (n != last_frame) {
+		last_frame = n;
+		shown = armed;
+		cshown = carmed;
+		buf_shown = regs[0x7027c / 4];
+	}
+}
+
+static void
+latch_plane(struct plane *p)
+{
+
+	p->ctl = regs[0x70180 / 4];
+	p->stride = regs[0x70188 / 4];
+	p->pos = regs[0x7018c / 4];
+	p->size = regs[0x70190 / 4];
+	p->offset = regs[0x701a4 / 4];
+	p->surf = regs[0x7019c / 4];
+}
+
+void
+sim_reset(void)
+{
+
+	memset(regs, 0, sizeof(regs));
+	memset(ptes, 0, sizeof(ptes));
+	regs[0x45404 / 4] = 1u << 28;
+	regs[0x6f400 / 4] = 0x80000000 | (2 << 24) | (2 << 20) | (1 << 1);
+	regs[0x7f008 / 4] = 0xc0000000;
+	regs[0x6f000 / 4] = ((HTOTAL - 1u) << 16) | (SIM_W - 1);
+	regs[0x6f008 / 4] = (751u << 16) | 655;
+	regs[0x6f00c / 4] = ((VTOTAL - 1u) << 16) | (SIM_H - 1);
+	regs[0x6f014 / 4] = (491u << 16) | 489;
+	regs[0x6f040 / 4] = KHZ;
+	regs[0x6f044 / 4] = 270000;
+	regs[0x6c05c / 4] = 1;
+	regs[0x6c058 / 4] = 1 | (1 << 1);
+	regs[0x6001c / 4] = ((SIM_W - 1u) << 16) | (SIM_H - 1);
+	regs[0x70180 / 4] = 0x80000000 | (4u << 24);
+	regs[0x70188 / 4] = SIM_W * 4 / 64;
+	regs[0x70190 / 4] = ((SIM_H - 1u) << 16) | (SIM_W - 1);
+	regs[0x7019c / 4] = FW_SURF;
+	/* All of the display buffer to the plane; watermarks 0..7. */
+	regs[0x7027c / 4] = 891u << 16;
+	for (unsigned l = 0; l < 8; l++)
+		regs[0x70240 / 4 + l] = 0x80000000 | (100 + l * 100);
+	latch_plane(&armed);
+	shown = armed;
+	memset(&cshown, 0, sizeof(cshown));
+	carmed = cshown;
+	drift_ppm = 0;
+	buf_shown = regs[0x7027c / 4];
+	{ uint64_t s; last_frame = vblanks(&s); }
+	ggtt_size = (uint64_t)NPTES * 4096;
+	hw_cursor = true;
+	restores = writes = bad = 0;
+}
+
+static uint32_t
+sim_rd(void *arg, uint32_t reg)
+{
+	uint64_t start, n;
+
+	(void)arg;
+	catch_up();
+	n = vblanks(&start);
+	if (reg == 0x70040)
+		return ((uint32_t)n);
+	if (reg == 0x70000) {
+		uint64_t line = n == 0 ? 0 :
+		    ((xdrm_test_now() - start) * 1000000 /
+		    line_ns(1000000) + SIM_H) % VTOTAL;
+
+		return ((uint32_t)((line + VTOTAL - 1) % VTOTAL));
+	}
+	return (reg < sizeof(regs) ? regs[reg / 4] : 0xffffffffu);
+}
+
+static void
+sim_wr(void *arg, uint32_t reg, uint32_t val)
+{
+
+	(void)arg;
+	catch_up();
+	writes++;
+	switch (reg) {
+	case 0x101008:		/* GTT flush */
+		return;
+	case 0x70180: case 0x70188: case 0x7018c: case 0x70190: case 0x701a4:
+	case 0x70080: case 0x70088: case 0x700a0: case 0x7027c:
+	case 0x70268: case 0x70168:
+		regs[reg / 4] = val;
+		return;
+	case 0x7019c:
+		regs[reg / 4] = val;
+		if (val & 0x3ffff)
+			bad++;		/* surfaces are 256 KB aligned */
+		latch_plane(&armed);
+		return;
+	case 0x70084:
+		regs[reg / 4] = val;
+		carmed.cntl = regs[0x70080 / 4];
+		carmed.pos = regs[0x70088 / 4];
+		carmed.base = val;
+		return;
+	case 0x7017c:
+		regs[reg / 4] = val;
+		/* Not while the plane still reads into those blocks. */
+		if ((val & 0x1fff) <= ((buf_shown >> 16) & 0x1fff))
+			bad++;
+		return;
+	}
+	if ((reg >= 0x70240 && reg < 0x70260) ||
+	    (reg >= 0x70140 && reg < 0x70160)) {
+		regs[reg / 4] = val;
+		return;
+	}
+	bad++;
+}
+
+static void
+sim_wr64(void *arg, uint32_t reg, uint64_t val)
+{
+	uint32_t pfn = (reg - 0x800000) / 8;
+
+	(void)arg;
+	catch_up();
+	writes++;
+	if (reg < 0x800000 || reg >= 0x1000000 || pfn >= NPTES ||
+	    !(val & 1) || pfn < 0x10000000 / 4096) {
+		bad++;
+		return;
+	}
+	ptes[pfn] = val;
+}
+
+static void
+sim_delay(void *arg, unsigned us)
+{
+
+	(void)arg;
+	xdrm_test_advance((uint64_t)us * 1000);
+}
+
+static void
+sim_console(void *arg)
+{
+
+	(void)arg;
+	restores++;
+}
+
+int
+sim_create(const char **why)
+{
+	struct xi_hw hw;
+	struct xdrm_device *dev;
+	int error;
+
+	memset(&hw, 0, sizeof(hw));
+	hw.rd = sim_rd;
+	hw.wr = sim_wr;
+	hw.wr64 = sim_wr64;
+	hw.delay_us = sim_delay;
+	hw.ggtt_size = ggtt_size;
+	hw.console_restore = sim_console;
+	hw.hw_cursor = hw_cursor;
+	error = xi_create(&hw, &dev, why);
+	xdrm_test_set_device(error == 0 ? dev : NULL);
+	return (error);
+}
+
+static uint32_t
+fetch(uint32_t addr)
+{
+	uint64_t pte;
+
+	if (addr / 4096 >= NPTES)
+		return (SIM_UNMAPPED);
+	pte = ptes[addr / 4096];
+	if (!(pte & 1))
+		return (SIM_UNMAPPED);
+	return (*(uint32_t *)(uintptr_t)((pte & ~0xfffull) + (addr & 0xfff)));
+}
+
+uint32_t
+sim_pixel(uint32_t x, uint32_t y)
+{
+	static const int modes[] = { [0x27] = 64, [0x22] = 128, [0x23] = 256 };
+	uint32_t c, cur, a, i;
+	int cx, cy, n;
+
+	catch_up();
+	if (!(shown.ctl & 0x80000000))
+		return (0);
+	if (x < (shown.pos & 0xffff) || y < shown.pos >> 16 ||
+	    x > (shown.size & 0xffff) || y > shown.size >> 16)
+		return (0);
+	if (shown.surf == FW_SURF)
+		c = SIM_FIRMWARE;
+	else
+		c = fetch(shown.surf + (y + (shown.offset >> 16)) *
+		    (shown.stride * 64) + (x + (shown.offset & 0xffff)) * 4) &
+		    0xffffff;
+	if (shown.ctl & (1u << 20))
+		c = (c & 0xff00) | (c >> 16 & 0xff) | (c & 0xff) << 16;
+	n = cshown.cntl < 0x28 ? modes[cshown.cntl] : 0;
+	if (n == 0)
+		return (c);
+	cx = cshown.pos & 0x7fff;
+	cy = cshown.pos >> 16 & 0x7fff;
+	if (cshown.pos & 0x8000)
+		cx = -cx;
+	if (cshown.pos & 0x80000000)
+		cy = -cy;
+	if ((int)x < cx || (int)y < cy || (int)x >= cx + n || (int)y >= cy + n)
+		return (c);
+	/* No display buffer, no picture. */
+	if ((regs[0x7017c / 4] >> 16) <= (regs[0x7017c / 4] & 0x1fff) ||
+	    !(regs[0x70140 / 4] & 0x80000000))
+		return (SIM_UNMAPPED);
+	cur = fetch(cshown.base + ((int)y - cy) * n * 4 + ((int)x - cx) * 4);
+	a = cur >> 24;
+	for (i = 0; i < 24; i += 8) {	/* premultiplied */
+		uint32_t v = (cur >> i & 0xff) + (c >> i & 0xff) * (255 - a) / 255;
+
+		c = (c & ~(0xffu << i)) | v << i;
+	}
+	return (c);
+}
+
+uint32_t sim_surface(void) { catch_up(); return (shown.surf); }
+uint32_t sim_reg(uint32_t reg) { return (regs[reg / 4]); }
+void sim_set_reg(uint32_t reg, uint32_t val) { regs[reg / 4] = val; }
+void sim_set_ggtt_size(uint64_t bytes) { ggtt_size = bytes; }
+void sim_set_hw_cursor(bool on) { hw_cursor = on; }
+void sim_set_drift_ppm(int ppm) { drift_ppm = ppm; uint64_t s; last_frame = vblanks(&s); }
+unsigned sim_console_restores(void) { return (restores); }
+unsigned sim_writes(void) { return (writes); }
+unsigned sim_bad_writes(void) { return (bad); }
+
+uint64_t
+sim_last_vblank(void)
+{
+	uint64_t start;
+
+	(void)vblanks(&start);
+	return (start);
+}

@@ -1,0 +1,43 @@
+/*
+ * xdrm_intel — the display driver.
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
+ */
+#ifndef XI_DRV_H
+#define XI_DRV_H
+
+#include "xdrm/xdrm.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The machine. */
+struct xi_hw {
+	void *arg;
+	uint32_t (*rd)(void *arg, uint32_t reg);
+	void (*wr)(void *arg, uint32_t reg, uint32_t val);
+	void (*wr64)(void *arg, uint32_t reg, uint64_t val);
+	void (*delay_us)(void *arg, unsigned us);	/* may sleep */
+	uint64_t ggtt_size;		/* address space of the GGTT, bytes */
+	/* The firmware's framebuffer, to blank it. Optional. */
+	void *fw_fb;
+	size_t fw_fb_size;
+	/* The screen is the console's again: repaint it. Optional. */
+	void (*console_restore)(void *arg);
+	bool hw_cursor;
+};
+
+/*
+ * Build the device around the screen the firmware lit; nothing is written
+ * to the hardware until a client turns the display on. On ENODEV, *why says
+ * what stood in the way.
+ */
+int xi_create(const struct xi_hw *hw, struct xdrm_device **out,
+    const char **why);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

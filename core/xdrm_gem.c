@@ -44,7 +44,7 @@ gem_alloc(struct xdrm_device *dev, uint64_t size)
 	g = xdrm_zalloc(sizeof(*g));
 	if (g == NULL)
 		return (NULL);
-	g->mem = xdrm_mem_alloc((size_t)size, &g->kva);
+	g->mem = xdrm_mem_alloc((size_t)size, dev->wc_buffers, &g->kva);
 	if (g->mem == NULL) {
 		xdrm_free(g);
 		return (NULL);

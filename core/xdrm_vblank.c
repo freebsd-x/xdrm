@@ -8,12 +8,13 @@
  * Every CRTC counts vblanks in software from the monotonic clock while it is
  * active: vblank n happens at epoch + (n - base) * period. Nothing ticks when
  * nobody waits; one device timer is armed for the earliest vblank someone
- * waits for (an event, a flip, a blocking WAIT_VBLANK). Drivers with real
- * vblank interrupts will feed the same bookkeeping later.
+ * waits for (an event, a flip, a blocking WAIT_VBLANK). A driver that knows
+ * where the screen is in its frame (vblank_elapsed) keeps the clock in step.
  */
 #include "xdrm_internal.h"
 
 #define NSEC_PER_SEC	1000000000ull
+#define XDRM_VBLANK_RETRY_NS	50000
 
 static uint64_t
 period_of(const struct drm_mode_modeinfo *m)
@@ -67,6 +68,74 @@ xdrm_vblank_on(struct xdrm_crtc *c, const struct drm_mode_modeinfo *m)
 	v->epoch_ns = now;
 	v->period_ns = period_of(m);
 	v->on = true;
+}
+
+/*
+ * Bring the clock into step with the hardware, whose last vblank began at
+ * `ts` (not after now). The count never goes back. event_lock held.
+ */
+static void
+vblank_align(struct xdrm_crtc *c, uint64_t now, uint64_t ts)
+{
+	struct xdrm_vblank *v = &c->vbl;
+	uint64_t seq = xdrm_vblank_count(c, now, NULL);
+
+	/* More vblanks than the clock thought? */
+	if (ts > v->epoch_ns &&
+	    (ts - v->epoch_ns + v->period_ns / 2) / v->period_ns >
+	    seq - v->base)
+		seq++;
+	v->base = seq;
+	v->epoch_ns = ts;
+}
+
+/* Time since the hardware's last vblank; UINT64_MAX if it cannot tell. */
+static uint64_t
+hw_elapsed(struct xdrm_device *dev, struct xdrm_crtc *c, uint64_t *now)
+{
+	uint64_t before, elapsed;
+	int tries = 0;
+
+	if (dev->driver->vblank_elapsed == NULL)
+		return (UINT64_MAX);
+	do {	/* again if we were interrupted in between */
+		before = xdrm_now_ns();
+		elapsed = dev->driver->vblank_elapsed(dev, c);
+		*now = xdrm_now_ns();
+	} while (*now - before > 100000 && ++tries < 4);
+	return (elapsed < *now ? elapsed : UINT64_MAX);
+}
+
+static void
+vblank_sync(struct xdrm_device *dev, struct xdrm_crtc *c)
+{
+	uint64_t now, elapsed = hw_elapsed(dev, c, &now);
+
+	if (elapsed != UINT64_MAX)
+		vblank_align(c, now, now - elapsed);
+}
+
+/*
+ * The clock says a vblank just began. Panels run a little off their nominal
+ * rate, so ask the hardware: false if it is not there yet (look again in a
+ * moment). event_lock held.
+ */
+static bool
+vblank_confirm(struct xdrm_device *dev, struct xdrm_crtc *c)
+{
+	struct xdrm_vblank *v = &c->vbl;
+	uint64_t now, ts, elapsed = hw_elapsed(dev, c, &now);
+
+	if (elapsed == UINT64_MAX)
+		return (true);
+	(void)xdrm_vblank_count(c, now, &ts);
+	if (elapsed > v->period_ns / 2 && now >= ts &&
+	    now - ts < v->period_ns / 2) {
+		v->retry_ns = now + XDRM_VBLANK_RETRY_NS;
+		return (false);
+	}
+	vblank_align(c, now, now - elapsed);
+	return (true);
 }
 
 /* event_lock held */
@@ -170,6 +239,15 @@ event_at(struct xdrm_device *dev, struct xdrm_crtc *c,
 	TAILQ_INSERT_TAIL(&c->vbl.waiting, e, link);
 }
 
+/* When to act on vblank `seq`. */
+static uint64_t
+when(struct xdrm_crtc *c, uint64_t seq)
+{
+	uint64_t t = time_of(c, seq);
+
+	return (t > c->vbl.retry_ns ? t : c->vbl.retry_ns);
+}
+
 void
 xdrm_vblank_rearm(struct xdrm_device *dev)
 {
@@ -184,12 +262,12 @@ xdrm_vblank_rearm(struct xdrm_device *dev)
 		if (!c->vbl.on)
 			continue;
 		if (c->vbl.flip_pending) {
-			t = time_of(c, c->vbl.flip_seq);
+			t = when(c, c->vbl.flip_seq);
 			if (next == 0 || t < next)
 				next = t;
 		}
 		TAILQ_FOREACH(e, &c->vbl.waiting, link) {
-			t = time_of(c, e->target);
+			t = when(c, e->target);
 			if (next == 0 || t < next)
 				next = t;
 		}
@@ -211,6 +289,21 @@ flip_done(struct xdrm_device *dev, struct xdrm_crtc *c)
 		TAILQ_INSERT_TAIL(&dev->cleanup, st, cleanup_link);
 }
 
+/* Is there something to deliver at the vblank now? */
+static bool
+vblank_due(struct xdrm_crtc *c, uint64_t now)
+{
+	struct xdrm_pending_event *e;
+	uint64_t cur = xdrm_vblank_count(c, now, NULL);
+
+	if (c->vbl.flip_pending && c->vbl.flip_seq <= cur)
+		return (true);
+	TAILQ_FOREACH(e, &c->vbl.waiting, link)
+		if (e->target <= cur)
+			return (true);
+	return (false);
+}
+
 /* Timer context, event_lock held. */
 void
 xdrm_vblank_timer_fn(void *arg)
@@ -227,6 +320,10 @@ xdrm_vblank_timer_fn(void *arg)
 
 		if (!c->vbl.on)
 			continue;
+		c->vbl.retry_ns = 0;
+		if (vblank_due(c, now) && !vblank_confirm(dev, c))
+			continue;
+		now = xdrm_now_ns();
 		cur = xdrm_vblank_count(c, now, &ts);
 		TAILQ_FOREACH_SAFE(e, &c->vbl.waiting, link, tmp) {
 			if (e->target > cur)
@@ -279,7 +376,10 @@ xdrm_vblank_commit(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 			}
 			continue;
 		}
-		cur = xdrm_vblank_count(c, now, NULL);
+		/* After the driver's writes: the flip shows at the next vblank
+		 * from here, or at worst already did. */
+		vblank_sync(dev, c);
+		cur = xdrm_vblank_count(c, xdrm_now_ns(), NULL);
 		c->vbl.flip_pending = true;
 		c->vbl.flip_seq = cur + 1;
 		c->vbl.flip_state = st;
@@ -327,7 +427,7 @@ xdrm_wait_flips(struct xdrm_device *dev, uint32_t crtc_mask)
 
 			if (!(crtc_mask & (1u << i)) || !c->vbl.flip_pending)
 				continue;
-			t = time_of(c, c->vbl.flip_seq);
+			t = when(c, c->vbl.flip_seq);
 			if (until == 0 || t > until)
 				until = t;
 		}

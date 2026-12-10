@@ -1,0 +1,338 @@
+// xdrm_intel on a simulated display engine, driven through real libdrm.
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026 The FreeBSD-X Project
+#include <gtest/gtest.h>
+
+#include <drm_fourcc.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+
+#include <cerrno>
+#include <cstdlib>
+#include <string>
+
+#include "../os/user/xdrm_test.h"
+#include "xi_sim.h"
+
+namespace {
+
+constexpr uint64_t kFrame = 16666667;
+
+struct Dumb {
+    uint32_t handle = 0, pitch = 0, fb = 0;
+    uint64_t size = 0;
+    uint32_t* px = nullptr;
+};
+
+struct Event {
+    int n = 0;
+    uint64_t us = 0;
+} g_event;
+
+class Intel : public ::testing::Test {
+protected:
+    int fd = -1;
+    uint32_t crtc = 0, conn = 0;
+    drmModeModeInfo mode{};
+    bool created = false;
+
+    void SetUp() override {
+        xdrm_test_set_privileged(false);
+        sim_reset();
+    }
+    void start() {
+        const char* why = nullptr;
+        ASSERT_EQ(0, sim_create(&why)) << (why ? why : "");
+        created = true;
+        EXPECT_EQ(0u, sim_writes()) << "nothing changes until a client asks";
+        fd = xdrm_test_open();
+        ASSERT_GE(fd, 0);
+        drmModeRes* r = drmModeGetResources(fd);
+        ASSERT_NE(nullptr, r);
+        crtc = r->crtcs[0];
+        conn = r->connectors[0];
+        drmModeFreeResources(r);
+        drmModeConnector* c = drmModeGetConnector(fd, conn);
+        ASSERT_NE(nullptr, c);
+        EXPECT_EQ(uint32_t(DRM_MODE_CONNECTOR_eDP), c->connector_type);
+        mode = c->modes[0];
+        drmModeFreeConnector(c);
+    }
+    void TearDown() override {
+        if (fd >= 0) xdrm_test_close(fd);
+        if (created) xdrm_test_destroy_device();
+        EXPECT_EQ(0, xdrm_test_allocations());
+        EXPECT_EQ(0u, sim_bad_writes());
+    }
+
+    Dumb dumb(uint32_t w, uint32_t h, uint32_t color,
+              uint32_t format = DRM_FORMAT_XRGB8888) {
+        Dumb d;
+        EXPECT_EQ(0, drmModeCreateDumbBuffer(fd, w, h, 32, 0, &d.handle, &d.pitch, &d.size));
+        uint64_t off = 0;
+        EXPECT_EQ(0, drmModeMapDumbBuffer(fd, d.handle, &off));
+        d.px = static_cast<uint32_t*>(xdrm_test_mmap(fd, off, d.size));
+        EXPECT_NE(nullptr, d.px);
+        for (uint64_t i = 0; d.px && i < d.size / 4; i++) d.px[i] = color;
+        uint32_t handles[4] = {d.handle}, pitches[4] = {d.pitch}, offsets[4] = {};
+        EXPECT_EQ(0, drmModeAddFB2(fd, w, h, format, handles, pitches, offsets, &d.fb, 0));
+        return d;
+    }
+    Dumb screenful(uint32_t color) { return dumb(SIM_W, SIM_H, color); }
+    int on(const Dumb& d) {
+        return drmModeSetCrtc(fd, crtc, d.fb, 0, 0, &conn, 1, &mode);
+    }
+    int flip(const Dumb& d) {
+        return drmModePageFlip(fd, crtc, d.fb, DRM_MODE_PAGE_FLIP_EVENT, nullptr);
+    }
+    // Run until the flip event comes.
+    bool waitFlip(uint64_t step = 100000) {
+        g_event = {};
+        for (uint64_t i = 0; i * step < 40000000 && g_event.n == 0; i++) {
+            xdrm_test_advance(step);
+            drmEventContext ctx{};
+            ctx.version = 2;
+            ctx.page_flip_handler = [](int, unsigned, unsigned s, unsigned us, void*) {
+                g_event.n++;
+                g_event.us = uint64_t(s) * 1000000 + us;
+            };
+            drmHandleEvent(fd, &ctx);
+        }
+        return g_event.n == 1;
+    }
+    void frames(int n) { xdrm_test_advance(n * kFrame); }
+};
+
+TEST_F(Intel, OffersTheFirmwaresMode) {
+    start();
+    EXPECT_EQ(SIM_W, mode.hdisplay);
+    EXPECT_EQ(SIM_H, mode.vdisplay);
+    EXPECT_EQ(25200u, mode.clock);
+    EXPECT_EQ(800u, mode.htotal);
+    EXPECT_EQ(525u, mode.vtotal);
+    EXPECT_EQ(60u, mode.vrefresh);
+    EXPECT_STREQ("640x480", mode.name);
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+}
+
+TEST_F(Intel, ShowsABufferAndGivesTheScreenBack) {
+    start();
+    Dumb d = screenful(0x112233);
+    d.px[479 * d.pitch / 4 + 639] = 0xabcdef;
+    ASSERT_EQ(0, on(d)) << strerror(errno);
+    frames(1);
+    EXPECT_EQ(0x112233u, sim_pixel(0, 0));
+    EXPECT_EQ(0xabcdefu, sim_pixel(639, 479));
+    EXPECT_GE(sim_surface(), 0x20000000u);
+    EXPECT_EQ(0u, sim_console_restores());
+    xdrm_test_close(fd);
+    fd = -1;
+    frames(1);
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+    EXPECT_EQ(0x40000u, sim_surface());
+    EXPECT_EQ(1u, sim_console_restores());
+}
+
+TEST_F(Intel, DeviceGoesAwayWithTheFirmwaresPicture) {
+    start();
+    Dumb d = screenful(1);
+    ASSERT_EQ(0, on(d));
+    frames(1);
+    EXPECT_EQ(1u, sim_pixel(5, 5));
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(5, 5));
+    ASSERT_EQ(0, on(d)) << "and on again";
+    frames(1);
+    EXPECT_EQ(1u, sim_pixel(5, 5));
+}
+
+TEST_F(Intel, RegistersAreAsTheFirmwareLeftThemAfterwards) {
+    start();
+    const uint32_t regs[] = {0x70180, 0x70188, 0x7018c, 0x70190, 0x7019c, 0x701a4};
+    uint32_t before[6];
+    for (int i = 0; i < 6; i++) before[i] = sim_reg(regs[i]);
+    ASSERT_EQ(0, on(dumb(SIM_W + 64, SIM_H, 0, DRM_FORMAT_XBGR8888)));
+    frames(2);
+    xdrm_test_close(fd);
+    fd = -1;
+    for (int i = 0; i < 6; i++) EXPECT_EQ(before[i], sim_reg(regs[i])) << i;
+}
+
+// The event must mean it: the new buffer is on the screen, the old is not.
+TEST_F(Intel, FlipEventsComeWhenTheScreenHasFlipped) {
+    start();
+    Dumb b[5];
+    for (uint32_t i = 0; i < 5; i++) b[i] = screenful(i + 1);
+    ASSERT_EQ(0, on(b[0]));
+    frames(2);
+    for (uint32_t i = 1; i < 40; i++) {
+        xdrm_test_advance((i * 1234567) % kFrame);  // any point of the frame
+        ASSERT_EQ(0, flip(b[i % 5])) << strerror(errno);
+        ASSERT_TRUE(waitFlip());
+        ASSERT_EQ(i % 5 + 1, sim_pixel(100, 100)) << i;
+        // The time is that of the vblank, to the line.
+        EXPECT_NEAR(double(sim_last_vblank()) / 1000, double(g_event.us), 150) << i;
+    }
+}
+
+// The panel's clock is never exactly what it says.
+TEST_F(Intel, StaysInStepWithAPanelThatDrifts) {
+    for (int ppm : {-3000, 3000}) {
+        sim_reset();
+        sim_set_drift_ppm(ppm);
+        start();
+        Dumb b[2] = {screenful(1), screenful(2)};
+        ASSERT_EQ(0, on(b[0]));
+        frames(2);
+        for (uint32_t i = 1; i < 200; i++) {
+            ASSERT_EQ(0, flip(b[i % 2]));
+            ASSERT_TRUE(waitFlip(1000));
+            ASSERT_EQ(i % 2 + 1, sim_pixel(9, 9)) << ppm << " " << i;
+        }
+        // Idle for a minute, then again.
+        frames(3600);
+        ASSERT_EQ(0, flip(b[0]));
+        ASSERT_TRUE(waitFlip());
+        EXPECT_EQ(1u, sim_pixel(9, 9)) << ppm;
+        xdrm_test_close(fd);
+        fd = -1;
+        xdrm_test_destroy_device();
+        created = false;
+        EXPECT_EQ(0u, sim_bad_writes());
+    }
+}
+
+TEST_F(Intel, BuffersCanGoAwayWhileShown) {
+    start();
+    for (uint32_t i = 1; i < 12; i++) {
+        Dumb d = screenful(i);
+        ASSERT_EQ(0, i == 1 ? on(d) : flip(d));
+        if (i > 1) { ASSERT_TRUE(waitFlip()); }
+        else frames(1);
+        EXPECT_EQ(i, sim_pixel(3, 3));
+        ASSERT_EQ(0, drmModeDestroyDumbBuffer(fd, d.handle));
+        EXPECT_EQ(i, sim_pixel(3, 3));
+    }
+}
+
+TEST_F(Intel, XbgrAndPanning) {
+    start();
+    Dumb d = dumb(SIM_W * 2, SIM_H * 2, 0x0000ff, DRM_FORMAT_XBGR8888);
+    d.px[10 * d.pitch / 4 + 20] = 0xff0000;
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, d.fb, 20, 10, &conn, 1, &mode));
+    frames(1);
+    EXPECT_EQ(0x0000ffu, sim_pixel(0, 0));
+    EXPECT_EQ(0xff0000u, sim_pixel(1, 1));
+}
+
+TEST_F(Intel, Cursor) {
+    start();
+    Dumb d = screenful(0x000040);
+    ASSERT_EQ(0, on(d));
+    Dumb c = dumb(64, 64, 0xff00ff00, DRM_FORMAT_ARGB8888);
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc, c.handle, 64, 64)) << strerror(errno);
+    ASSERT_EQ(0, drmModeMoveCursor(fd, crtc, 100, 200));
+    frames(1);
+    EXPECT_EQ(0x00ff00u, sim_pixel(100, 200));
+    EXPECT_EQ(0x00ff00u, sim_pixel(163, 263));
+    EXPECT_EQ(0x000040u, sim_pixel(99, 200));
+    EXPECT_EQ(0x000040u, sim_pixel(164, 200));
+    // Half off the top left corner.
+    ASSERT_EQ(0, drmModeMoveCursor(fd, crtc, -32, -16));
+    frames(1);
+    EXPECT_EQ(0x00ff00u, sim_pixel(31, 47));
+    EXPECT_EQ(0x000040u, sim_pixel(32, 0));
+    EXPECT_EQ(0x000040u, sim_pixel(0, 48));
+    // Off the screen altogether, and back.
+    ASSERT_EQ(0, drmModeMoveCursor(fd, crtc, 2000, 10));
+    frames(1);
+    EXPECT_EQ(0x000040u, sim_pixel(31, 10));
+    ASSERT_EQ(0, drmModeMoveCursor(fd, crtc, 0, 0));
+    frames(1);
+    EXPECT_EQ(0x00ff00u, sim_pixel(0, 0));
+    // A flip leaves it alone.
+    Dumb e = screenful(0x000041);
+    ASSERT_EQ(0, flip(e));
+    ASSERT_TRUE(waitFlip());
+    EXPECT_EQ(0x00ff00u, sim_pixel(0, 0));
+    EXPECT_EQ(0x000041u, sim_pixel(600, 400));
+    // Sizes the hardware has not.
+    Dumb odd = dumb(48, 48, 0, DRM_FORMAT_ARGB8888);
+    EXPECT_NE(0, drmModeSetCursor(fd, crtc, odd.handle, 48, 48));
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc, 0, 0, 0));
+    frames(1);
+    EXPECT_EQ(0x000041u, sim_pixel(0, 0));
+}
+
+TEST_F(Intel, CursorTakesItsShareOfTheDisplayBuffer) {
+    start();
+    ASSERT_EQ(0, on(screenful(0)));
+    EXPECT_EQ((859u << 16), sim_reg(0x7027c));
+    EXPECT_EQ((891u << 16) | 860, sim_reg(0x7017c));
+    // Watermarks that no longer fit are off; the others stay.
+    for (int l = 0; l < 8; l++)
+        EXPECT_EQ(100u + l * 100 < 860, (sim_reg(0x70240 + l * 4) & 0x80000000) != 0) << l;
+}
+
+TEST_F(Intel, NoCursorPlaneWhenThereIsNoRoom) {
+    sim_set_reg(0x7027c, 150u << 16);
+    start();
+    ASSERT_EQ(0, on(screenful(7)));
+    frames(1);
+    EXPECT_EQ(7u, sim_pixel(0, 0));
+    Dumb c = dumb(64, 64, 0xff00ff00, DRM_FORMAT_ARGB8888);
+    EXPECT_NE(0, drmModeSetCursor(fd, crtc, c.handle, 64, 64));
+    EXPECT_EQ(150u << 16, sim_reg(0x7027c));
+}
+
+TEST_F(Intel, RefusesWhatItCannotShow) {
+    start();
+    Dumb d = screenful(0);
+    drmModeModeInfo m = mode;
+    m.hdisplay = 320;
+    m.vdisplay = 200;
+    EXPECT_NE(0, drmModeSetCrtc(fd, crtc, d.fb, 0, 0, &conn, 1, &m));
+    Dumb small = dumb(320, 200, 0);
+    EXPECT_NE(0, on(small));
+    EXPECT_EQ(0u, sim_writes());
+}
+
+TEST_F(Intel, DpmsOffAndOn) {
+    start();
+    ASSERT_EQ(0, on(screenful(0x55)));
+    drmModeObjectProperties* ps = drmModeObjectGetProperties(fd, conn, DRM_MODE_OBJECT_CONNECTOR);
+    uint32_t dpms = 0;
+    for (uint32_t i = 0; i < ps->count_props; i++) {
+        drmModePropertyRes* p = drmModeGetProperty(fd, ps->props[i]);
+        if (std::string(p->name) == "DPMS") dpms = p->prop_id;
+        drmModeFreeProperty(p);
+    }
+    drmModeFreeObjectProperties(ps);
+    ASSERT_EQ(0, drmModeConnectorSetProperty(fd, conn, dpms, DRM_MODE_DPMS_OFF));
+    frames(1);
+    EXPECT_NE(0x55u, sim_pixel(0, 0));
+    ASSERT_EQ(0, drmModeConnectorSetProperty(fd, conn, dpms, DRM_MODE_DPMS_ON));
+    frames(1);
+    EXPECT_EQ(0x55u, sim_pixel(0, 0));
+}
+
+TEST_F(Intel, DoesNotTakeWhatItCannotKeep) {
+    auto why = [](uint32_t reg, uint32_t val) -> std::string {
+        sim_reset();
+        sim_set_reg(reg, val);
+        const char* s = nullptr;
+        EXPECT_NE(0, sim_create(&s));
+        return s ? s : "";
+    };
+    EXPECT_EQ("no screen is on", why(0x6f400, 0));
+    EXPECT_EQ("the primary plane is off", why(0x70180, 0));
+    EXPECT_EQ("the firmware's framebuffer is in our way", why(0x7019c, 0x20000000));
+    sim_reset();
+    sim_set_ggtt_size(512u << 20);
+    const char* s = nullptr;
+    EXPECT_NE(0, sim_create(&s));
+    EXPECT_STREQ("the GGTT is too small", s);
+    EXPECT_EQ(0u, sim_writes());
+}
+
+}  // namespace

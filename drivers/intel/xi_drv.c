@@ -1,0 +1,506 @@
+/*
+ * xdrm_intel — the display driver.
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
+ *
+ * Takes over the screen as the firmware set it up (xi_readout.c): the mode
+ * stays, and only what the primary plane and the cursor show changes. Our
+ * buffers are put in the GGTT (the display's address space) well above
+ * anything the firmware uses, and a flip is a write to PLANE_SURF, which
+ * the hardware takes over at its next vblank.
+ *
+ * No interrupts: the scanline counter says where in the frame the screen
+ * is, which keeps the core's software vblank in step with it.
+ *
+ * Turning the display off gives the plane back to the firmware's
+ * framebuffer, which is the console's. (The panel itself stays on: panel
+ * power is a later step.) Register use follows Linux's i915 (MIT).
+ */
+#include "xi_drv.h"
+#include "xi_readout.h"
+
+/* GGTT addresses: one slot per buffer that can be on screen or about to be. */
+#define SLOTS_BASE	0x20000000u	/* 512 MB */
+#define SURF_SLOTS	3
+#define SURF_SLOT_SIZE	0x04000000u	/* 64 MB; surfaces need 256 KB alignment */
+#define CUR_SLOTS	3
+#define CUR_SLOT_SIZE	0x00040000u	/* 256x256x4 */
+#define CUR_BASE	(SLOTS_BASE + SURF_SLOTS * SURF_SLOT_SIZE)
+#define SLOTS_END	(CUR_BASE + CUR_SLOTS * CUR_SLOT_SIZE)
+
+/* The cursor's share of the display buffer, and its watermark. */
+#define CUR_BLOCKS	32
+#define CUR_WM0_BLOCKS	8
+#define CUR_WM0_LINES	8
+#define PLANE_MIN_BLOCKS 160
+
+struct slot {
+	struct xdrm_gem *gem;	/* what the PTEs map (+1 ref), or NULL */
+	size_t pages;
+};
+
+struct xi {
+	struct xi_hw hw;
+	struct xi_pipe p;	/* as the firmware left it */
+	unsigned pipe;
+	struct {
+		uint32_t ctl, stride, pos, size, offset, surf;
+	} fw;
+	struct xdrm_crtc *crtc;
+	struct xdrm_plane *primary, *cursor;	/* cursor may be NULL */
+	struct slot surf[SURF_SLOTS], cur[CUR_SLOTS];
+	unsigned surf_now, cur_now;	/* slots last shown */
+	bool showing;		/* the plane shows our buffers */
+	bool cursor_ready;	/* it has display buffer space */
+	bool cursor_on;
+	uint64_t line_ps;	/* one scanline, picoseconds */
+};
+
+static const uint32_t primary_formats[] = {
+	DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888,
+};
+static const uint32_t cursor_formats[] = { DRM_FORMAT_ARGB8888 };
+
+static inline uint32_t
+rd(struct xi *x, uint32_t reg)
+{
+
+	return (x->hw.rd(x->hw.arg, reg));
+}
+
+static inline void
+wr(struct xi *x, uint32_t reg, uint32_t val)
+{
+
+	x->hw.wr(x->hw.arg, reg, val);
+}
+
+/* ── Buffers in the GGTT ─────────────────────────────────────────────── */
+
+static void
+slot_clear(struct slot *s)
+{
+
+	if (s->gem != NULL)
+		xdrm_gem_put(s->gem);
+	s->gem = NULL;
+	s->pages = 0;
+}
+
+/*
+ * Make gem's first `bytes` visible to the display, in a slot it is not
+ * reading now. Returns the GGTT address.
+ */
+static uint32_t
+bind(struct xi *x, struct slot *slots, unsigned nslots, uint32_t base,
+    uint32_t slot_size, unsigned *now, struct xdrm_gem *gem, size_t bytes)
+{
+	size_t pages = (bytes + 4095) / 4096, i;
+	uint32_t addr;
+	unsigned n;
+
+	for (n = 0; n < nslots; n++)
+		if (slots[n].gem == gem && slots[n].pages >= pages) {
+			*now = n;
+			return (base + n * slot_size);
+		}
+	/* Slots are used in turn, so the next is the longest unseen. */
+	n = (*now + 1) % nslots;
+	slot_clear(&slots[n]);
+	addr = base + n * slot_size;
+	for (i = 0; i < pages; i++)
+		x->hw.wr64(x->hw.arg, XI_GGTT_PTE(addr + (uint32_t)i * 4096),
+		    xdrm_mem_paddr(xdrm_gem_mem(gem), i) | XI_PTE_PRESENT);
+	wr(x, XI_GFX_FLSH, 1);
+	(void)rd(x, XI_GFX_FLSH);
+	xdrm_gem_get(gem);
+	slots[n].gem = gem;
+	slots[n].pages = pages;
+	*now = n;
+	return (addr);
+}
+
+/* ── Timing ──────────────────────────────────────────────────────────── */
+
+static uint64_t
+xi_vblank_elapsed(struct xdrm_device *dev, struct xdrm_crtc *c)
+{
+	struct xi *x = dev->priv;
+	uint32_t dsl, line;
+	int i;
+
+	(void)c;
+	dsl = rd(x, XI_PIPEDSL(x->pipe)) & XI_DSL_MASK;
+	/* It can read 0 right before vblank: look again. */
+	for (i = 0; dsl == 0 && i < 20; i++)
+		dsl = rd(x, XI_PIPEDSL(x->pipe)) & XI_DSL_MASK;
+	if (dsl >= x->p.vtotal)
+		return (UINT64_MAX);
+	/* The counter is one line behind. Vblank starts after the last line. */
+	line = (dsl + 1) % x->p.vtotal;
+	line = (line + x->p.vtotal - x->p.vdisplay) % x->p.vtotal;
+	return (line * x->line_ps / 1000);
+}
+
+/* Until what was written has been taken up at a vblank (dev->lock held). */
+static void
+wait_frame(struct xi *x)
+{
+	uint32_t start = rd(x, XI_FRMCOUNT(x->pipe));
+	int i;
+
+	for (i = 0; i < 60 && rd(x, XI_FRMCOUNT(x->pipe)) == start; i++)
+		x->hw.delay_us(x->hw.arg, 1000);
+}
+
+/* ── Cursor buffer space ─────────────────────────────────────────────── */
+
+static bool
+cursor_has_space(struct xi *x)
+{
+	uint32_t c = rd(x, XI_CUR_BUF_CFG(x->pipe));
+	uint32_t p = rd(x, XI_PLANE_BUF_CFG(x->pipe));
+
+	return (XI_BUF_END(c) >= XI_BUF_START(c) + CUR_WM0_BLOCKS &&
+	    (XI_BUF_START(c) > XI_BUF_END(p) || XI_BUF_END(c) < XI_BUF_START(p)));
+}
+
+/* Could the primary plane give the cursor some of its space? */
+static bool
+cursor_can_have_space(struct xi *x)
+{
+	uint32_t p = rd(x, XI_PLANE_BUF_CFG(x->pipe));
+	uint32_t wm = rd(x, XI_PLANE_WM(x->pipe, 0));
+	uint32_t left;
+
+	if (cursor_has_space(x))
+		return (true);
+	if (XI_BUF_END(p) < XI_BUF_START(p) + PLANE_MIN_BLOCKS + CUR_BLOCKS)
+		return (false);
+	left = XI_BUF_END(p) - XI_BUF_START(p) + 1 - CUR_BLOCKS;
+	return ((wm & XI_WM_ENABLE) != 0 && XI_WM_BLOCKS(wm) < left);
+}
+
+/*
+ * The firmware gives the whole display buffer to its one plane: take the
+ * last blocks for the cursor. The plane must have let go of them (a vblank
+ * after the write) before the cursor gets them.
+ */
+static void
+cursor_make_space(struct xi *x)
+{
+	unsigned pipe = x->pipe, l;
+
+	if (!cursor_has_space(x)) {
+		uint32_t p = rd(x, XI_PLANE_BUF_CFG(pipe));
+		uint32_t end = XI_BUF_END(p) - CUR_BLOCKS;
+		uint32_t left = end - XI_BUF_START(p) + 1;
+		bool fits = true;
+
+		for (l = 0; l < XI_WM_LEVELS; l++) {
+			uint32_t wm = rd(x, XI_PLANE_WM(pipe, l));
+
+			if (XI_WM_BLOCKS(wm) >= left)
+				fits = false;	/* nor any deeper level */
+			if (!fits)
+				wr(x, XI_PLANE_WM(pipe, l), wm & ~XI_WM_ENABLE);
+		}
+		if (XI_WM_BLOCKS(rd(x, XI_PLANE_WM_TRANS(pipe))) >= left)
+			wr(x, XI_PLANE_WM_TRANS(pipe), 0);
+		wr(x, XI_PLANE_BUF_CFG(pipe), XI_BUF_CFG(XI_BUF_START(p), end));
+		wr(x, XI_PLANE_SURF(pipe), rd(x, XI_PLANE_SURF(pipe)));
+		wait_frame(x);
+		wr(x, XI_CUR_BUF_CFG(pipe),
+		    XI_BUF_CFG(end + 1, end + CUR_BLOCKS));
+	}
+	wr(x, XI_CUR_WM(pipe, 0), XI_WM_ENABLE | XI_WM_LINES(CUR_WM0_LINES) |
+	    CUR_WM0_BLOCKS);
+	for (l = 1; l < XI_WM_LEVELS; l++)
+		wr(x, XI_CUR_WM(pipe, l), 0);
+	wr(x, XI_CUR_WM_TRANS(pipe), 0);
+	x->cursor_ready = true;
+}
+
+/* ── Planes ──────────────────────────────────────────────────────────── */
+
+static void
+show_primary(struct xi *x, const struct xdrm_plane_state *s)
+{
+	const struct xdrm_framebuffer *fb = s->fb;
+	unsigned pipe = x->pipe;
+	uint32_t addr, ctl;
+
+	addr = bind(x, x->surf, SURF_SLOTS, SLOTS_BASE, SURF_SLOT_SIZE,
+	    &x->surf_now, fb->gem[0], (size_t)fb->pitches[0] * fb->height);
+	ctl = x->fw.ctl & ~XI_PLANE_RGBX;
+	if (fb->format == DRM_FORMAT_XBGR8888)
+		ctl |= XI_PLANE_RGBX;
+	wr(x, XI_PLANE_STRIDE(pipe), fb->pitches[0] / 64);
+	wr(x, XI_PLANE_POS(pipe), 0);
+	wr(x, XI_PLANE_SIZE(pipe), x->fw.size);
+	wr(x, XI_PLANE_OFFSET(pipe), (s->src_y >> 16) << 16 | s->src_x >> 16);
+	wr(x, XI_PLANE_CTL(pipe), ctl);
+	wr(x, XI_PLANE_SURF(pipe), addr);	/* arms all of it */
+}
+
+static void
+hide_cursor(struct xi *x)
+{
+
+	if (!x->cursor_on)
+		return;
+	x->cursor_on = false;
+	wr(x, XI_CURCNTR(x->pipe), 0);
+	wr(x, XI_CURPOS(x->pipe), 0);
+	wr(x, XI_CURBASE(x->pipe), 0);
+}
+
+static void
+show_cursor(struct xi *x)
+{
+	const struct xdrm_plane_state *s;
+	uint32_t addr, mode;
+
+	if (x->cursor == NULL)
+		return;
+	s = x->cursor->state;
+	if (s->fb == NULL || !s->visible) {
+		hide_cursor(x);
+		return;
+	}
+	addr = bind(x, x->cur, CUR_SLOTS, CUR_BASE, CUR_SLOT_SIZE, &x->cur_now,
+	    s->fb->gem[0], (size_t)s->fb->pitches[0] * s->fb->height);
+	mode = s->fb->width == 64 ? XI_CUR_64_ARGB :
+	    s->fb->width == 128 ? XI_CUR_128_ARGB : XI_CUR_256_ARGB;
+	/* CURCNTR before CURPOS, CURBASE last: it arms them together. */
+	wr(x, XI_CUR_FBC_CTL(x->pipe), 0);
+	wr(x, XI_CURCNTR(x->pipe), mode);
+	wr(x, XI_CURPOS(x->pipe), XI_CURPOS_FIELD(s->crtc_y) << 16 |
+	    XI_CURPOS_FIELD(s->crtc_x));
+	wr(x, XI_CURBASE(x->pipe), addr);
+	x->cursor_on = true;
+}
+
+/* Back to the firmware's picture, for the console. */
+static void
+show_firmware(struct xi *x)
+{
+	unsigned pipe = x->pipe, i;
+
+	if (!x->showing)
+		return;
+	x->showing = false;
+	hide_cursor(x);
+	if (x->hw.fw_fb != NULL)
+		memset(x->hw.fw_fb, 0, x->hw.fw_fb_size);
+	wr(x, XI_PLANE_STRIDE(pipe), x->fw.stride);
+	wr(x, XI_PLANE_POS(pipe), x->fw.pos);
+	wr(x, XI_PLANE_SIZE(pipe), x->fw.size);
+	wr(x, XI_PLANE_OFFSET(pipe), x->fw.offset);
+	wr(x, XI_PLANE_CTL(pipe), x->fw.ctl);
+	wr(x, XI_PLANE_SURF(pipe), x->fw.surf);
+	/* Our buffers may be freed once nothing reads them any more. */
+	wait_frame(x);
+	for (i = 0; i < SURF_SLOTS; i++)
+		slot_clear(&x->surf[i]);
+	for (i = 0; i < CUR_SLOTS; i++)
+		slot_clear(&x->cur[i]);
+	if (x->hw.console_restore != NULL)
+		x->hw.console_restore(x->hw.arg);
+}
+
+/* ── Driver hooks ────────────────────────────────────────────────────── */
+
+static bool
+one_to_one(const struct xdrm_plane_state *s)
+{
+
+	return (s->src_w == s->crtc_w << 16 && s->src_h == s->crtc_h << 16 &&
+	    (s->src_x & 0xffff) == 0 && (s->src_y & 0xffff) == 0);
+}
+
+static int
+xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
+{
+	struct xi *x = dev->priv;
+	const struct xdrm_crtc_state *cs = st->crtcs[0] ? st->crtcs[0] :
+	    x->crtc->state;
+	const struct xdrm_plane_state *p = st->planes[x->primary->index] ?
+	    st->planes[x->primary->index] : x->primary->state;
+	const struct xdrm_plane_state *c;
+
+	/* The one mode. */
+	if (cs->enable && (cs->mode.hdisplay != x->p.hdisplay ||
+	    cs->mode.vdisplay != x->p.vdisplay))
+		return (EINVAL);
+	if (cs->active) {
+		if (!p->visible || p->crtc_x != 0 || p->crtc_y != 0 ||
+		    p->crtc_w != x->p.hdisplay || p->crtc_h != x->p.vdisplay ||
+		    !one_to_one(p))
+			return (EINVAL);
+	}
+	if (p->fb != NULL && (p->fb->offsets[0] != 0 ||
+	    p->fb->pitches[0] % 64 != 0 || p->fb->pitches[0] / 64 > 0x3ff ||
+	    (uint64_t)p->fb->pitches[0] * p->fb->height > SURF_SLOT_SIZE ||
+	    p->src_x >> 16 > 0x1fff || p->src_y >> 16 > 0x1fff))
+		return (EINVAL);
+	if (x->cursor != NULL) {
+		c = st->planes[x->cursor->index] ?
+		    st->planes[x->cursor->index] : x->cursor->state;
+		if (c->fb != NULL && (c->fb->offsets[0] != 0 ||
+		    c->fb->width != c->fb->height || (c->fb->width != 64 &&
+		    c->fb->width != 128 && c->fb->width != 256) ||
+		    c->fb->pitches[0] != c->fb->width * 4 || c->src_x != 0 ||
+		    c->src_y != 0 || c->crtc_w != c->fb->width ||
+		    c->crtc_h != c->fb->height || !one_to_one(c)))
+			return (EINVAL);
+	}
+	return (0);
+}
+
+static void
+xi_commit(struct xdrm_device *dev, struct xdrm_atomic_state *st)
+{
+	struct xi *x = dev->priv;
+	bool first;
+
+	if (!x->crtc->state->active) {
+		show_firmware(x);
+		return;
+	}
+	first = !x->showing;
+	x->showing = true;
+	if (first && x->cursor != NULL && !x->cursor_ready)
+		cursor_make_space(x);
+	if (first || st->planes[x->primary->index] != NULL)
+		show_primary(x, x->primary->state);
+	if (x->cursor != NULL &&
+	    (first || st->planes[x->cursor->index] != NULL))
+		show_cursor(x);
+}
+
+static void
+xi_release(struct xdrm_device *dev)
+{
+	struct xi *x = dev->priv;
+
+	if (x != NULL) {
+		show_firmware(x);
+		xdrm_free(x);
+	}
+}
+
+static const struct xdrm_driver xi_driver = {
+	.name = "xdrm_intel",
+	.desc = "FreeBSD-X Intel display driver",
+	.date = "20261210",
+	.major = 1,
+	.minor = 0,
+	.patchlevel = 0,
+	.atomic_check = xi_check,
+	.atomic_commit = xi_commit,
+	.vblank_elapsed = xi_vblank_elapsed,
+	.release = xi_release,
+};
+
+/* ── Setting up ──────────────────────────────────────────────────────── */
+
+static void
+fill_mode(struct drm_mode_modeinfo *m, const struct xi_pipe *p)
+{
+
+	xdrm_mode_simple(m, p->hdisplay, p->vdisplay,
+	    (p->refresh_mhz + 500) / 1000);
+	m->clock = p->dotclock_khz;
+	m->hsync_start = (uint16_t)p->hsync_start;
+	m->hsync_end = (uint16_t)p->hsync_end;
+	m->htotal = (uint16_t)p->htotal;
+	m->vsync_start = (uint16_t)p->vsync_start;
+	m->vsync_end = (uint16_t)p->vsync_end;
+	m->vtotal = (uint16_t)p->vtotal;
+}
+
+int
+xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
+{
+	struct xdrm_device *dev;
+	struct xdrm_encoder *enc;
+	struct xdrm_connector *conn;
+	struct xi_state st;
+	struct xi *x;
+	unsigned i, n = 0, pipe = 0;
+	bool edp;
+	int error;
+
+	*why = NULL;
+	xi_readout(hw->rd, hw->arg, &st);
+	for (i = 0; i < XI_PIPES; i++)
+		if (st.pipe[i].active) {
+			pipe = i;
+			n++;
+		}
+	if (n == 0)
+		*why = "no screen is on";
+	else if (n > 1)
+		*why = "more than one screen is on";
+	else if ((*why = xi_takeover_blocker(&st.pipe[pipe])) == NULL &&
+	    hw->ggtt_size < SLOTS_END)
+		*why = "the GGTT is too small";
+	else if (*why == NULL && st.pipe[pipe].ggtt >= SLOTS_BASE)
+		*why = "the firmware's framebuffer is in our way";
+	if (*why != NULL)
+		return (ENODEV);
+
+	x = xdrm_zalloc(sizeof(*x));
+	if (x == NULL)
+		return (ENOMEM);
+	x->hw = *hw;
+	x->p = st.pipe[pipe];
+	x->pipe = pipe;
+	x->line_ps = (uint64_t)x->p.htotal * 1000000000ull / x->p.dotclock_khz;
+	x->fw.ctl = rd(x, XI_PLANE_CTL(pipe));
+	x->fw.stride = rd(x, XI_PLANE_STRIDE(pipe));
+	x->fw.pos = rd(x, XI_PLANE_POS(pipe));
+	x->fw.size = rd(x, XI_PLANE_SIZE(pipe));
+	x->fw.offset = rd(x, XI_PLANE_OFFSET(pipe));
+	x->fw.surf = rd(x, XI_PLANE_SURF(pipe));
+	edp = x->p.trans == XI_TRANS_EDP;
+
+	dev = xdrm_device_alloc(&xi_driver, x);
+	if (dev == NULL) {
+		xdrm_free(x);
+		return (ENOMEM);
+	}
+	dev->max_width = dev->max_height = 8192;
+	dev->wc_buffers = true;
+	error = ENOMEM;
+	x->primary = xdrm_plane_create(dev, DRM_PLANE_TYPE_PRIMARY, 1,
+	    primary_formats, XDRM_ARRAY_SIZE(primary_formats));
+	if (x->primary == NULL)
+		goto fail;
+	if (hw->hw_cursor && cursor_can_have_space(x)) {
+		x->cursor = xdrm_plane_create(dev, DRM_PLANE_TYPE_CURSOR, 1,
+		    cursor_formats, XDRM_ARRAY_SIZE(cursor_formats));
+		if (x->cursor == NULL)
+			goto fail;
+	}
+	x->crtc = xdrm_crtc_create(dev, x->primary, x->cursor);
+	enc = xdrm_encoder_create(dev, DRM_MODE_ENCODER_TMDS, 1);
+	conn = xdrm_connector_create(dev, edp ? DRM_MODE_CONNECTOR_eDP :
+	    DRM_MODE_CONNECTOR_DisplayPort, 1);
+	if (x->crtc == NULL || enc == NULL || conn == NULL)
+		goto fail;
+	conn->status = XDRM_CONNECTED;
+	conn->mm_width = x->p.hdisplay * 254 / 960;	/* 96 dpi: no EDID yet */
+	conn->mm_height = x->p.vdisplay * 254 / 960;
+	conn->nmodes = 1;
+	fill_mode(&conn->modes[0], &x->p);
+	error = xdrm_device_init(dev);
+	if (error != 0)
+		goto fail;
+	*out = dev;
+	return (0);
+fail:
+	xdrm_device_free(dev);	/* release frees x */
+	return (error);
+}

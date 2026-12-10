@@ -185,6 +185,7 @@ struct xdrm_vblank {
 	bool flip_pending;
 	uint64_t flip_seq;		/* completes at this vblank */
 	uint64_t last_ts;		/* time of `base` while off */
+	uint64_t retry_ns;		/* hardware was not there yet: when to look again */
 	struct xdrm_atomic_state *flip_state;	/* freed when it completes */
 	TAILQ_HEAD(, xdrm_pending_event) waiting;	/* by target sequence */
 };
@@ -255,6 +256,12 @@ struct xdrm_driver {
 	 * when this returns; flips then complete at the next vblank.
 	 */
 	void (*atomic_commit)(struct xdrm_device *dev, struct xdrm_atomic_state *st);
+	/*
+	 * Optional: how long ago (ns) the CRTC's last vblank began, from the
+	 * hardware; UINT64_MAX if it cannot tell. Keeps the software vblank
+	 * in step with the screen. Called after a commit, event_lock held.
+	 */
+	uint64_t (*vblank_elapsed)(struct xdrm_device *dev, struct xdrm_crtc *c);
 	/* Optional: DIRTYFB on a visible framebuffer (rects clipped by caller). */
 	void (*dirty)(struct xdrm_device *dev, struct xdrm_framebuffer *fb,
 	    const struct drm_clip_rect *clips, unsigned nclips);
@@ -292,6 +299,7 @@ struct xdrm_device {
 	uint32_t min_width, min_height, max_width, max_height;
 	uint32_t cursor_width, cursor_height;
 	uint32_t preferred_depth;
+	bool wc_buffers;		/* the display scans buffers out of memory */
 
 	TAILQ_HEAD(, xdrm_file) files;
 	unsigned nfiles;
@@ -353,6 +361,7 @@ bool xdrm_file_readable(struct xdrm_file *f);	/* event_lock held */
 /* GEM object behind an mmap offset this file may map (+1 ref), or NULL. */
 struct xdrm_gem *xdrm_gem_lookup_mmap(struct xdrm_file *f, uint64_t offset,
     size_t size);
+void xdrm_gem_get(struct xdrm_gem *g);	/* dev->lock held */
 void xdrm_gem_put(struct xdrm_gem *g);	/* dev->lock held */
 struct xdrm_mem *xdrm_gem_mem(struct xdrm_gem *g);
 

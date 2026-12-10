@@ -88,10 +88,14 @@ void xdrm_timer_destroy(struct xdrm_timer *t);	/* lock not held; waits */
 /*
  * Buffer memory for GEM objects: pageable-but-wired system memory, mapped
  * into the kernel (kva) and mappable by user processes (os glue). The memory
- * lives on while a user mapping exists, even after xdrm_mem_free.
+ * lives on while a user mapping exists, even after xdrm_mem_free. With wc,
+ * every mapping is write-combining, for hardware that does not see the CPU's
+ * caches (a display engine).
  */
 struct xdrm_mem;
-struct xdrm_mem *xdrm_mem_alloc(size_t size, void **kva);
+struct xdrm_mem *xdrm_mem_alloc(size_t size, bool wc, void **kva);
+/* Bus address of its i-th 4 KB page. */
+uint64_t xdrm_mem_paddr(struct xdrm_mem *m, size_t i);
 void xdrm_mem_free(struct xdrm_mem *m);
 
 /* Tell pollers / readers of a file that events are waiting (event lock held). */

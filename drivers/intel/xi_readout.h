@@ -45,6 +45,7 @@ struct xi_pipe {
 	uint32_t plane_ctl, ggtt, stride;	/* stride in bytes, linear only */
 	uint32_t plane_w, plane_h;
 	bool cursor_on;
+	bool extra_planes, scaler, psr, fbc;
 };
 
 struct xi_state {

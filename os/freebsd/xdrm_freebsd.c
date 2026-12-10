@@ -241,7 +241,7 @@ struct xdrm_mem {
 };
 
 struct xdrm_mem *
-xdrm_mem_alloc(size_t size, void **kva)
+xdrm_mem_alloc(size_t size, bool wc, void **kva)
 {
 	struct xdrm_mem *m;
 	size_t i;
@@ -258,6 +258,9 @@ xdrm_mem_alloc(size_t size, void **kva)
 	m->pages = malloc(m->npages * sizeof(vm_page_t), M_XDRM,
 	    M_WAITOK | M_ZERO);
 	VM_OBJECT_WLOCK(m->obj);
+	/* Before it has pages: each takes the attribute when allocated. */
+	if (wc)
+		(void)vm_object_set_memattr(m->obj, VM_MEMATTR_WRITE_COMBINING);
 	for (i = 0; i < m->npages; i++) {
 		if (vm_page_grab_valid(&m->pages[i], m->obj, i,
 		    VM_ALLOC_NORMAL | VM_ALLOC_NOBUSY | VM_ALLOC_WIRED) !=
@@ -281,6 +284,12 @@ fail:
 	free(m->pages, M_XDRM);
 	xdrm_free(m);
 	return (NULL);
+}
+
+uint64_t
+xdrm_mem_paddr(struct xdrm_mem *m, size_t i)
+{
+	return (VM_PAGE_TO_PHYS(m->pages[i]));
 }
 
 void

@@ -55,6 +55,13 @@ xdrm_test_fb_device(const struct xdrm_test_screen *s)
 	return (xdrm_fbdrv_create(&so, &dev));
 }
 
+void
+xdrm_test_set_device(struct xdrm_device *d)
+{
+
+	dev = d;
+}
+
 unsigned
 xdrm_test_console_restores(void)
 {

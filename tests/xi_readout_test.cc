@@ -130,6 +130,10 @@ TEST(XiReadout, TakeoverIsRefusedWhenThePictureIsUnusual) {
     EXPECT_EQ("tiled framebuffer",
               why(0x70180, 0x80000000 | (4u << 24) | (1 << 10)));
     EXPECT_EQ("rotated framebuffer", why(0x70180, 0x80000000 | (4u << 24) | 2));
+    EXPECT_EQ("another plane is on", why(0x70280, 0x80000000));
+    EXPECT_EQ("a scaler is on", why(0x68280, 0x80000000));
+    EXPECT_EQ("panel self-refresh is on", why(0x6f800, 0x80000000));
+    EXPECT_EQ("framebuffer compression is on", why(0x43208, 0x80000000));
     EXPECT_EQ("framebuffer is not 32-bit RGB",
               why(0x70180, 0x80000000 | (14u << 24)));
 }

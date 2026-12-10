@@ -136,6 +136,15 @@ read_pipe(xi_read_fn rd, void *arg, struct xi_pipe *p, unsigned pipe,
 			    64;
 	}
 	p->cursor_on = XI_CUR_MODE(rd(arg, XI_CURCNTR(pipe))) != 0;
+	p->extra_planes = ((rd(arg, XI_PLANE2_CTL(pipe)) |
+	    rd(arg, XI_PLANE3_CTL(pipe))) & XI_PLANE_ENABLE) != 0;
+	p->scaler = ((rd(arg, XI_PS_CTRL(pipe, 0)) |
+	    (pipe < 2 ? rd(arg, XI_PS_CTRL(pipe, 1)) : 0)) & XI_PS_ENABLE) != 0;
+	if (trans == XI_TRANS_EDP)
+		p->psr = ((rd(arg, XI_PSR_CTL(trans)) |
+		    rd(arg, XI_PSR2_CTL(trans))) & XI_ON) != 0;
+	if (pipe == 0)	/* compression only works on pipe A */
+		p->fbc = (rd(arg, XI_FBC_CTL) & XI_ON) != 0;
 }
 
 void
@@ -186,5 +195,13 @@ xi_takeover_blocker(const struct xi_pipe *p)
 		return ("rotated framebuffer");
 	if (XI_PLANE_FORMAT(p->plane_ctl) != XI_PLANE_FMT_8888)
 		return ("framebuffer is not 32-bit RGB");
+	if (p->extra_planes)
+		return ("another plane is on");
+	if (p->scaler)
+		return ("a scaler is on");
+	if (p->psr)
+		return ("panel self-refresh is on");
+	if (p->fbc)
+		return ("framebuffer compression is on");
 	return (NULL);
 }

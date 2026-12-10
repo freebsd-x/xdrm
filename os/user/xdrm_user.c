@@ -279,10 +279,11 @@ struct xdrm_mem {
 };
 
 struct xdrm_mem *
-xdrm_mem_alloc(size_t size, void **kva)
+xdrm_mem_alloc(size_t size, bool wc, void **kva)
 {
 	struct xdrm_mem *m = xdrm_zalloc(sizeof(*m));
 
+	(void)wc;
 	if (m == NULL)
 		return (NULL);
 	m->p = aligned_alloc(4096, size);
@@ -293,6 +294,12 @@ xdrm_mem_alloc(size_t size, void **kva)
 	memset(m->p, 0, size);
 	*kva = m->p;
 	return (m);
+}
+
+uint64_t
+xdrm_mem_paddr(struct xdrm_mem *m, size_t i)
+{
+	return ((uintptr_t)m->p + i * 4096);
 }
 
 void

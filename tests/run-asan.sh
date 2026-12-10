@@ -12,12 +12,14 @@ O=${XDRM_ASAN_DIR:-/tmp/xdrm-asan.$(id -u)}
 mkdir -p "$O"
 S="-fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer -fno-sanitize-recover=undefined -g"
 objs=""
-for f in "$X"/core/*.c "$X"/drivers/fb/xdrm_fbdrv.c "$X"/os/user/xdrm_user.c "$X"/tests/xdrm_harness.c; do
+for f in "$X"/core/*.c "$X"/drivers/fb/xdrm_fbdrv.c "$X"/drivers/intel/xi_readout.c "$X"/drivers/intel/xi_drv.c "$X"/tests/xi_sim.c "$X"/os/user/xdrm_user.c "$X"/tests/xdrm_harness.c; do
 	o="$O/$(basename "$f" .c).o"
 	cc -std=c11 -D_DEFAULT_SOURCE -fPIC $S -Wall -Werror -I"$X/include" -I"$X/contrib" -I"$X/os/user" -I"$X/core" -c "$f" -o "$o"
 	objs="$objs $o"
 done
 cc -shared -o "$O/libxdrmtest.so" $objs -lpthread
-c++ -std=c++17 $S $(pkg-config --cflags libdrm gtest) -c "$X/tests/xdrm_libdrm_test.cc" -o "$O/t.o"
-c++ $S -o "$O/xdrm_test" "$O/t.o" -L"$O" -Wl,-rpath,"$O" -lxdrmtest $(pkg-config --libs libdrm gtest_main) -lpthread
-exec "$O/xdrm_test" "$@"
+for t in xdrm_libdrm_test xi_drv_test; do
+	c++ -std=c++17 $S $(pkg-config --cflags libdrm gtest) -c "$X/tests/$t.cc" -o "$O/$t.o"
+	c++ $S -o "$O/$t" "$O/$t.o" -L"$O" -Wl,-rpath,"$O" -lxdrmtest $(pkg-config --libs libdrm gtest_main) -lpthread
+	"$O/$t" "$@"
+done

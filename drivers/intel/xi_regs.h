@@ -43,6 +43,7 @@
 /* Pipe. */
 #define XI_PIPESRC(p)		XI_PIPE(p, 0x6001c)
 #define XI_PIPEDSL(p)		XI_PIPE(p, 0x70000)
+#define   XI_DSL_MASK		0xfffffu
 #define XI_FRMCOUNT(p)		XI_PIPE(p, 0x70040)
 #define XI_CURCNTR(p)		XI_PIPE(p, 0x70080)
 #define   XI_CUR_MODE(v)	((v) & 0x27)
@@ -65,6 +66,41 @@
 #define XI_PLANE_OFFSET(p)	XI_PIPE(p, 0x701a4)
 #define XI_PLANE_SURFLIVE(p)	XI_PIPE(p, 0x701ac)
 
+#define XI_PLANE2_CTL(p)	XI_PIPE(p, 0x70280)
+#define XI_PLANE3_CTL(p)	XI_PIPE(p, 0x70380)
+#define XI_PS_CTRL(p, n)	((uint32_t)(0x68180 + (p) * 0x800 + (n) * 0x100))
+#define   XI_PS_ENABLE		(1u << 31)
+
+/* Cursor. */
+#define   XI_CUR_64_ARGB	0x27
+#define   XI_CUR_128_ARGB	0x22
+#define   XI_CUR_256_ARGB	0x23
+#define XI_CURBASE(p)		XI_PIPE(p, 0x70084)	/* written last: arms */
+#define XI_CURPOS(p)		XI_PIPE(p, 0x70088)
+#define   XI_CURPOS_FIELD(v)	((v) < 0 ? 0x8000u | (uint32_t)-(v) : (uint32_t)(v))
+#define XI_CUR_FBC_CTL(p)	XI_PIPE(p, 0x700a0)
+
+/* The display buffer, shared out in 512-byte blocks, and watermarks. */
+#define XI_PLANE_BUF_CFG(p)	XI_PIPE(p, 0x7027c)
+#define XI_CUR_BUF_CFG(p)	XI_PIPE(p, 0x7017c)
+#define   XI_BUF_START(v)	((v) & 0x1fff)
+#define   XI_BUF_END(v)		(((v) >> 16) & 0x1fff)	/* inclusive */
+#define   XI_BUF_CFG(s, e)	((uint32_t)(e) << 16 | (uint32_t)(s))
+#define XI_WM_LEVELS		8
+#define XI_PLANE_WM(p, l)	(XI_PIPE(p, 0x70240) + (uint32_t)(l) * 4)
+#define XI_PLANE_WM_TRANS(p)	XI_PIPE(p, 0x70268)
+#define XI_CUR_WM(p, l)		(XI_PIPE(p, 0x70140) + (uint32_t)(l) * 4)
+#define XI_CUR_WM_TRANS(p)	XI_PIPE(p, 0x70168)
+#define   XI_WM_ENABLE		(1u << 31)
+#define   XI_WM_LINES(n)	((uint32_t)(n) << 14)
+#define   XI_WM_BLOCKS(v)	((v) & 0xfff)
+
+/* Things that change what is on the screen behind a driver's back. */
+#define XI_PSR_CTL(t)		XI_TRANS(t, 0x60800)
+#define XI_PSR2_CTL(t)		XI_TRANS(t, 0x60900)
+#define XI_FBC_CTL		0x43208
+#define   XI_ON			(1u << 31)
+
 /* Clocks: which DPLL feeds a port, and the DP link rate it makes. */
 #define XI_DPLL_CTRL1		0x6c058
 #define   XI_CTRL1_RATE(v, id)	(((v) >> ((id) * 6 + 1)) & 7)
@@ -80,6 +116,8 @@
 
 /* The GGTT: 8-byte entries in the upper half of BAR 0. */
 #define XI_MMIO_SIZE		0x800000u
+#define   XI_PTE_PRESENT	1u
+#define XI_GFX_FLSH		0x101008	/* written after PTEs */
 #define XI_GGTT_PTE(ggtt)	(XI_MMIO_SIZE + ((ggtt) >> 12) * 8)
 
 #endif
