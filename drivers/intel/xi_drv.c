@@ -9,6 +9,9 @@
  * anything the firmware uses, and a flip is a write to PLANE_SURF, which
  * the hardware takes over at its next vblank.
  *
+ * The firmware's picture may be a small one, scaled up to the panel. Ours is
+ * the panel's size: the scaler goes off, and on again for the console.
+ *
  * No interrupts: the scanline counter says where in the frame the screen
  * is, which keeps the core's software vblank in step with it.
  *
@@ -33,6 +36,11 @@
 #define CUR_WM0_BLOCKS	8
 #define CUR_WM0_LINES	8
 #define PLANE_MIN_BLOCKS 160
+/*
+ * The plane's watermark when the firmware's is for a small picture. Far more
+ * than it needs: too high only costs power, too low flickers.
+ */
+#define PLANE_WM0_BLOCKS 128
 
 struct slot {
 	struct xdrm_gem *gem;	/* what the PTEs map (+1 ref), or NULL */
@@ -45,12 +53,14 @@ struct xi {
 	unsigned pipe;
 	struct {
 		uint32_t ctl, stride, pos, size, offset, surf;
+		uint32_t src, ps_ctl, ps_pos, ps_size;
 	} fw;
 	struct xdrm_crtc *crtc;
 	struct xdrm_plane *primary, *cursor;	/* cursor may be NULL */
 	struct slot surf[SURF_SLOTS], cur[CUR_SLOTS];
 	unsigned surf_now, cur_now;	/* slots last shown */
 	bool showing;		/* the plane shows our buffers */
+	bool wm_ready;		/* watermarks suit a whole panel */
 	bool cursor_ready;	/* it has display buffer space */
 	bool cursor_on;
 	uint64_t line_ps;	/* one scanline, picoseconds */
@@ -153,6 +163,63 @@ wait_frame(struct xi *x)
 		x->hw.delay_us(x->hw.arg, 1000);
 }
 
+/*
+ * Wait for the first half of a frame, so that what is written next all takes
+ * effect at the same vblank.
+ */
+static void
+early_in_frame(struct xi *x)
+{
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		if ((rd(x, XI_PIPEDSL(x->pipe)) & XI_DSL_MASK) <
+		    x->p.vdisplay / 2)
+			break;
+		x->hw.delay_us(x->hw.arg, 500);
+	}
+}
+
+/* ── The firmware's scaling ──────────────────────────────────────────── */
+
+static void
+raise_watermark(struct xi *x)
+{
+	uint32_t buf = rd(x, XI_PLANE_BUF_CFG(x->pipe));
+	uint32_t size = XI_BUF_END(buf) - XI_BUF_START(buf) + 1;
+	uint32_t per_line = (x->p.hdisplay * 4 + 511) / 512;
+	uint32_t blocks = PLANE_WM0_BLOCKS;
+
+	x->wm_ready = true;
+	if (blocks + per_line > size)
+		blocks = size > per_line ? size - per_line : 1;
+	if (XI_WM_BLOCKS(rd(x, XI_PLANE_WM(x->pipe, 0))) < blocks)
+		wr(x, XI_PLANE_WM(x->pipe, 0), XI_WM_ENABLE |
+		    XI_WM_LINES((blocks + per_line - 1) / per_line) | blocks);
+}
+
+/* Both: with the plane's registers, in the same frame. */
+static void
+scaler_off(struct xi *x)
+{
+
+	wr(x, XI_PIPESRC(x->pipe), (x->p.hdisplay - 1) << 16 |
+	    (x->p.vdisplay - 1));
+	wr(x, XI_PS_CTRL(x->pipe, 0), 0);
+	wr(x, XI_PS_WIN_POS(x->pipe, 0), 0);
+	wr(x, XI_PS_WIN_SZ(x->pipe, 0), 0);	/* arms */
+}
+
+static void
+scaler_on(struct xi *x)
+{
+
+	wr(x, XI_PIPESRC(x->pipe), x->fw.src);
+	wr(x, XI_PS_CTRL(x->pipe, 0), x->fw.ps_ctl);
+	wr(x, XI_PS_WIN_POS(x->pipe, 0), x->fw.ps_pos);
+	wr(x, XI_PS_WIN_SZ(x->pipe, 0), x->fw.ps_size);
+}
+
 /* ── Cursor buffer space ─────────────────────────────────────────────── */
 
 static bool
@@ -224,7 +291,7 @@ cursor_make_space(struct xi *x)
 /* ── Planes ──────────────────────────────────────────────────────────── */
 
 static void
-show_primary(struct xi *x, const struct xdrm_plane_state *s)
+show_primary(struct xi *x, const struct xdrm_plane_state *s, bool first)
 {
 	const struct xdrm_framebuffer *fb = s->fb;
 	unsigned pipe = x->pipe;
@@ -235,9 +302,14 @@ show_primary(struct xi *x, const struct xdrm_plane_state *s)
 	ctl = x->fw.ctl & ~XI_PLANE_RGBX;
 	if (fb->format == DRM_FORMAT_XBGR8888)
 		ctl |= XI_PLANE_RGBX;
+	if (first && x->p.fit) {
+		early_in_frame(x);
+		scaler_off(x);
+	}
 	wr(x, XI_PLANE_STRIDE(pipe), fb->pitches[0] / 64);
 	wr(x, XI_PLANE_POS(pipe), 0);
-	wr(x, XI_PLANE_SIZE(pipe), x->fw.size);
+	wr(x, XI_PLANE_SIZE(pipe), (x->p.vdisplay - 1) << 16 |
+	    (x->p.hdisplay - 1));
 	wr(x, XI_PLANE_OFFSET(pipe), (s->src_y >> 16) << 16 | s->src_x >> 16);
 	wr(x, XI_PLANE_CTL(pipe), ctl);
 	wr(x, XI_PLANE_SURF(pipe), addr);	/* arms all of it */
@@ -293,6 +365,10 @@ show_firmware(struct xi *x)
 	hide_cursor(x);
 	if (x->hw.fw_fb != NULL)
 		memset(x->hw.fw_fb, 0, x->hw.fw_fb_size);
+	if (x->p.fit) {
+		early_in_frame(x);
+		scaler_on(x);
+	}
 	wr(x, XI_PLANE_STRIDE(pipe), x->fw.stride);
 	wr(x, XI_PLANE_POS(pipe), x->fw.pos);
 	wr(x, XI_PLANE_SIZE(pipe), x->fw.size);
@@ -370,10 +446,12 @@ xi_commit(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 	}
 	first = !x->showing;
 	x->showing = true;
+	if (first && x->p.fit && !x->wm_ready)
+		raise_watermark(x);
 	if (first && x->cursor != NULL && !x->cursor_ready)
 		cursor_make_space(x);
 	if (first || st->planes[x->primary->index] != NULL)
-		show_primary(x, x->primary->state);
+		show_primary(x, x->primary->state, first);
 	if (x->cursor != NULL &&
 	    (first || st->planes[x->cursor->index] != NULL))
 		show_cursor(x);
@@ -464,6 +542,12 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	x->fw.size = rd(x, XI_PLANE_SIZE(pipe));
 	x->fw.offset = rd(x, XI_PLANE_OFFSET(pipe));
 	x->fw.surf = rd(x, XI_PLANE_SURF(pipe));
+	if (x->p.fit) {
+		x->fw.src = rd(x, XI_PIPESRC(pipe));
+		x->fw.ps_ctl = rd(x, XI_PS_CTRL(pipe, 0));
+		x->fw.ps_pos = rd(x, XI_PS_WIN_POS(pipe, 0));
+		x->fw.ps_size = rd(x, XI_PS_WIN_SZ(pipe, 0));
+	}
 	edp = x->p.trans == XI_TRANS_EDP;
 
 	dev = xdrm_device_alloc(&xi_driver, x);

@@ -138,6 +138,51 @@ TEST(XiReadout, TakeoverIsRefusedWhenThePictureIsUnusual) {
               why(0x70180, 0x80000000 | (14u << 24)));
 }
 
+// What the firmware of the first laptop sets up (2026-12-10, xi_dump).
+TEST(XiReadout, ALaptopWhoseFirmwareScales) {
+    Regs r;
+    r.v = {
+        {0x45404, 0x50000005}, {0x6f400, 0x82000002},
+        {0x7f008, 0xc0000000}, {0x6f000, 0x0837077f},
+        {0x6f008, 0x079f078f}, {0x6f00c, 0x045b0437},
+        {0x6f014, 0x0448043a}, {0x6001c, 0x031f0257},
+        {0x6c05c, 0x00a70001}, {0x6c058, 0x00000003},
+        {0x6f040, 0x00042d82}, {0x6f044, 0x00080000},
+        {0x70180, 0x84000000}, {0x7019c, 0x00000000},
+        {0x70190, 0x0257031f}, {0x70188, 0x00000032},
+        {0x70080, 0x00000000}, {0x70280, 0x00000000},
+        {0x70380, 0x00000000}, {0x68180, 0x90800000},
+        {0x68280, 0x00000000}, {0x6f800, 0x00100001},
+        {0x6f900, 0x00002811}, {0x43208, 0x00000000},
+        {0x61400, 0x00030000}, {0x62400, 0x00030000},
+        {0xc7200, 0x80000008}, {0xc7204, 0x00000007},
+        {0xc7208, 0x00000000}, {0xc720c, 0x01f40000},
+        {0xc7210, 0x0004af06}, {0xc8250, 0x80000000},
+        {0xc8254, 0x1d4c1d4c}, {0xc8258, 0x000000fd},
+        {0xc2014, 0x00000004}, {0x64000, 0x84000003},
+        {0x64010, 0x0410023f}, {0x7027c, 0x01bd0000},
+        {0x7017c, 0x00000000}, {0x70240, 0x80004004},
+        {0x70244, 0x00004007}, {0x70248, 0x00004007},
+        {0x7024c, 0x00004007}, {0x70250, 0x00004007},
+        {0x70254, 0x00004007}, {0x70258, 0x00004007},
+        {0x7025c, 0x00004007}, {0x70268, 0x00004007},
+        {0x70000, 0x000001bf}, {0x70040, 0x000009dc},
+
+    };
+    xi_state st = r.readout();
+    const xi_pipe& p = st.pipe[0];
+    ASSERT_TRUE(p.active);
+    EXPECT_EQ(1920u, p.hdisplay);
+    EXPECT_EQ(1080u, p.vdisplay);
+    EXPECT_EQ(800u, p.src_w);
+    EXPECT_EQ(600u, p.src_h);
+    EXPECT_EQ(60049u, p.refresh_mhz);
+    EXPECT_TRUE(p.fit);
+    EXPECT_FALSE(p.psr);
+    EXPECT_FALSE(st.pipe[1].active || st.pipe[2].active);
+    EXPECT_STREQ("", xi_takeover_blocker(&p) ? xi_takeover_blocker(&p) : "");
+}
+
 TEST(XiReadout, AllOffAndAllOnesSurvive) {
     Regs none;
     xi_state st = none.readout();

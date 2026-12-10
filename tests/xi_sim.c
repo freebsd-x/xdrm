@@ -27,6 +27,8 @@ struct plane {
 static struct plane shown, armed;
 static struct { uint32_t cntl, pos, base; } cshown, carmed;
 static uint32_t buf_shown;
+static struct { uint32_t ctl, pos, size; } ps_shown, ps_armed;
+static uint32_t src_shown;
 static uint64_t last_frame;	/* vblanks handled */
 static uint64_t ggtt_size;
 static bool hw_cursor;
@@ -70,6 +72,8 @@ catch_up(void)
 		shown = armed;
 		cshown = carmed;
 		buf_shown = regs[0x7027c / 4];
+		ps_shown = ps_armed;
+		src_shown = regs[0x6001c / 4];
 	}
 }
 
@@ -115,12 +119,34 @@ sim_reset(void)
 	shown = armed;
 	memset(&cshown, 0, sizeof(cshown));
 	carmed = cshown;
+	memset(&ps_armed, 0, sizeof(ps_armed));
+	ps_shown = ps_armed;
+	src_shown = regs[0x6001c / 4];
 	drift_ppm = 0;
 	buf_shown = regs[0x7027c / 4];
 	{ uint64_t s; last_frame = vblanks(&s); }
 	ggtt_size = (uint64_t)NPTES * 4096;
 	hw_cursor = true;
 	restores = writes = bad = 0;
+}
+
+void
+sim_reset_scaled(void)
+{
+
+	sim_reset();
+	regs[0x6001c / 4] = ((SIM_W / 2 - 1u) << 16) | (SIM_H / 2 - 1);
+	regs[0x70190 / 4] = ((SIM_H / 2 - 1u) << 16) | (SIM_W / 2 - 1);
+	regs[0x70188 / 4] = SIM_W / 2 * 4 / 64;
+	regs[0x68180 / 4] = ps_armed.ctl = 0x90800000;
+	regs[0x68174 / 4] = ps_armed.size = (uint32_t)SIM_W << 16 | SIM_H;
+	ps_shown = ps_armed;
+	regs[0x7027c / 4] = buf_shown = 445u << 16;
+	for (unsigned l = 0; l < 8; l++)
+		regs[0x70240 / 4 + l] = l == 0 ? 0x80004004 : 0x4007;
+	latch_plane(&armed);
+	shown = armed;
+	src_shown = regs[0x6001c / 4];
 }
 
 static uint32_t
@@ -163,6 +189,15 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		if (val & 0x3ffff)
 			bad++;		/* surfaces are 256 KB aligned */
 		latch_plane(&armed);
+		return;
+	case 0x6001c: case 0x68180: case 0x68170:
+		regs[reg / 4] = val;
+		return;
+	case 0x68174:
+		regs[reg / 4] = val;
+		ps_armed.ctl = regs[0x68180 / 4];
+		ps_armed.pos = regs[0x68170 / 4];
+		ps_armed.size = val;
 		return;
 	case 0x70084:
 		regs[reg / 4] = val;
@@ -258,6 +293,16 @@ sim_pixel(uint32_t x, uint32_t y)
 	int cx, cy, n;
 
 	catch_up();
+	if (ps_shown.ctl & 0x80000000) {
+		uint32_t px = ps_shown.pos >> 16, py = ps_shown.pos & 0xffff;
+		uint32_t w = ps_shown.size >> 16, h = ps_shown.size & 0xffff;
+
+		if (x < px || y < py || x >= px + w || y >= py + h)
+			return (0);
+		x = (x - px) * ((src_shown >> 16) + 1) / w;
+		y = (y - py) * ((src_shown & 0xffff) + 1) / h;
+	} else if (x > src_shown >> 16 || y > (src_shown & 0xffff))
+		return (0);
 	if (!(shown.ctl & 0x80000000))
 		return (0);
 	if (x < (shown.pos & 0xffff) || y < shown.pos >> 16 ||

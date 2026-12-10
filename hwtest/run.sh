@@ -35,8 +35,11 @@ if [ ! -c /dev/dri/card0 ]; then
 	exit 1
 fi
 echo "Colour bars on the laptop's screen now, for 10 seconds..."
+(sleep 5; timeout 5 "$D/xi_dump" > "$D/during.txt" 2>&1; sync) &
 run timeout -k 5 40 "$D/xdrm_try" --show 10; OK=$?
 sleep 1
+wait
+say "== the display while the bars showed"; cat "$D/during.txt" >> "$R"
 say "== kernel messages"
 dmesg | tail -n +$((N + 1)) >> "$R"
 if [ "${1:-}" != keep ]; then run unload; fi

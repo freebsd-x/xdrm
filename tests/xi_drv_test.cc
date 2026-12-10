@@ -297,6 +297,41 @@ TEST_F(Intel, RefusesWhatItCannotShow) {
     EXPECT_EQ(0u, sim_writes());
 }
 
+// The laptop this was written for: 800x600 scaled up to 1920x1080.
+TEST_F(Intel, TurnsTheFirmwaresScalingOff) {
+    sim_reset_scaled();
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(639, 479));
+    const uint32_t regs[] = {0x6001c, 0x68180, 0x68170, 0x68174,
+                             0x70180, 0x70188, 0x7018c, 0x70190, 0x7019c, 0x701a4};
+    uint32_t before[10];
+    for (int i = 0; i < 10; i++) before[i] = sim_reg(regs[i]);
+    start();
+    EXPECT_EQ(SIM_W, mode.hdisplay);
+    EXPECT_EQ(SIM_H, mode.vdisplay);
+    for (int round = 0; round < 8; round++) {
+        Dumb d = screenful(0x112233);
+        d.px[479 * d.pitch / 4 + 639] = 0xabcdef;
+        xdrm_test_advance(round * 2111111);  // any point of a frame
+        ASSERT_EQ(0, on(d)) << strerror(errno);
+        // One picture or the other: never a frame of both.
+        for (int ms = 0; ms < 40; ms++) {
+            uint32_t a = sim_pixel(2, 1), b = sim_pixel(639, 479);
+            EXPECT_TRUE((a == SIM_FIRMWARE && b == SIM_FIRMWARE) ||
+                        (a == 0x112233 && b == 0xabcdef)) << std::hex << a << " " << b;
+            xdrm_test_advance(1000000);
+        }
+        EXPECT_EQ(0xabcdefu, sim_pixel(639, 479));
+        ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+        EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+        EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(639, 479));
+        for (int i = 0; i < 10; i++) EXPECT_EQ(before[i], sim_reg(regs[i])) << i;
+    }
+    // Enough watermark, within the plane's share of the buffer.
+    EXPECT_EQ(0x80000000u | 26u << 14 | 128, sim_reg(0x70240));
+    EXPECT_EQ(413u << 16, sim_reg(0x7027c));
+    EXPECT_EQ((445u << 16) | 414, sim_reg(0x7017c));
+}
+
 TEST_F(Intel, DpmsOffAndOn) {
     start();
     ASSERT_EQ(0, on(screenful(0x55)));

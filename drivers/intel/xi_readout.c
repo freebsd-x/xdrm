@@ -138,8 +138,14 @@ read_pipe(xi_read_fn rd, void *arg, struct xi_pipe *p, unsigned pipe,
 	p->cursor_on = XI_CUR_MODE(rd(arg, XI_CURCNTR(pipe))) != 0;
 	p->extra_planes = ((rd(arg, XI_PLANE2_CTL(pipe)) |
 	    rd(arg, XI_PLANE3_CTL(pipe))) & XI_PLANE_ENABLE) != 0;
-	p->scaler = ((rd(arg, XI_PS_CTRL(pipe, 0)) |
-	    (pipe < 2 ? rd(arg, XI_PS_CTRL(pipe, 1)) : 0)) & XI_PS_ENABLE) != 0;
+	v = rd(arg, XI_PS_CTRL(pipe, 0));
+	p->scaler = (v & XI_PS_ENABLE) != 0;
+	if (pipe < 2 && (rd(arg, XI_PS_CTRL(pipe, 1)) & XI_PS_ENABLE) != 0)
+		p->scaler = true;
+	else if (p->scaler && XI_PS_BINDING(v) == 0) {
+		p->scaler = false;
+		p->fit = true;
+	}
 	if (trans == XI_TRANS_EDP)
 		p->psr = ((rd(arg, XI_PSR_CTL(trans)) |
 		    rd(arg, XI_PSR2_CTL(trans))) & XI_ON) != 0;
@@ -181,7 +187,8 @@ xi_takeover_blocker(const struct xi_pipe *p)
 		return ("the pipe is off");
 	if (p->interlaced)
 		return ("interlaced mode");
-	if (p->src_w != p->hdisplay || p->src_h != p->vdisplay)
+	if ((p->src_w != p->hdisplay || p->src_h != p->vdisplay) &&
+	    (!p->fit || p->src_w > p->hdisplay || p->src_h > p->vdisplay))
 		return ("the picture is scaled to the panel");
 	if (p->refresh_mhz == 0)
 		return ("unknown pixel clock");

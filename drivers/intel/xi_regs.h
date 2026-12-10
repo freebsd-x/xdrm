@@ -70,6 +70,9 @@
 #define XI_PLANE3_CTL(p)	XI_PIPE(p, 0x70380)
 #define XI_PS_CTRL(p, n)	((uint32_t)(0x68180 + (p) * 0x800 + (n) * 0x100))
 #define   XI_PS_ENABLE		(1u << 31)
+#define   XI_PS_BINDING(v)	(((v) >> 25) & 7)	/* 0: whole pipe */
+#define XI_PS_WIN_POS(p, n)	((uint32_t)(0x68170 + (p) * 0x800 + (n) * 0x100))
+#define XI_PS_WIN_SZ(p, n)	((uint32_t)(0x68174 + (p) * 0x800 + (n) * 0x100))
 
 /* Cursor. */
 #define   XI_CUR_64_ARGB	0x27
