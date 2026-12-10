@@ -114,6 +114,17 @@ main(int argc, char **argv)
 	}
 	printf("Intel 8086:%04x, power well 2 %s\n", conf.pc_device,
 	    st.pw2 ? "on" : "off");
+	/* For later: panel power sequencer, backlight (both in the south
+	 * display, always powered), port A. */
+	{
+		static const uint32_t extra[] = {
+			0xc7200, 0xc7204, 0xc7208, 0xc720c, 0xc7210,
+			0xc8250, 0xc8254, 0xc8258, 0xc2014, 0x64000, 0x64010,
+		};
+
+		for (i = 0; i < sizeof(extra) / sizeof(extra[0]); i++)
+			(void)rd(NULL, extra[i]);
+	}
 	/* What the driver goes by besides: display buffer and watermarks. */
 	for (i = 0; i < XI_PIPES; i++) {
 		unsigned l;
