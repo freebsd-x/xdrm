@@ -1,0 +1,68 @@
+#!/bin/sh
+# Runs as root in the guest at first boot: the whole FreeBSD-X desktop on
+# xdrm_fb, no GPU. Output goes to the serial port; "XDRM-VM:" lines are the
+# results. "wait:" steps are where the host takes screenshots.
+exec > /dev/ttyu0 2>&1
+conscontrol add ttyu0 2>/dev/null
+step() { echo "XDRM-VM: $*"; }
+
+step begin
+mkdir -p /xdrm /home/wheel /usr/local
+mount -t cd9660 /dev/iso9660/CIDATA /xdrm || step FAIL mount-cidata
+mount -t ufs /dev/vtbd1 /home/wheel || step FAIL mount-desktop
+mount -t nullfs /home/wheel/usrlocal /usr/local || step FAIL mount-usrlocal
+mount -t procfs proc /proc
+ldconfig -m /usr/local/lib /usr/local/llvm19/lib
+U=$(id -un 1001 2>/dev/null) || { U=fbx; pw useradd fbx -u 1001 -d /home/wheel -s /bin/sh; }
+chown 1001 /home/wheel
+echo "user $U, memory $(sysctl -n hw.physmem), cpus $(sysctl -n hw.ncpu)"
+
+kldload /xdrm/xdrm.ko && kldload /xdrm/xdrm_fb.ko && step load ok || step FAIL load
+R=/home/wheel/freebsd-x
+asuser() { su -m "$U" -c "cd $R && export HOME=/home/wheel LD_LIBRARY_PATH=$R/out XBUS_SOCKET=/tmp/freebsdx.sock; $1"; }
+
+XSESSIOND_COMPOSITOR=$R/out/freebsdx /usr/local/bin/xsessiond > /tmp/xsessiond.log 2>&1 &
+sleep 1
+[ -S /var/run/xsessiond.sock ] && step xsessiond ok || step FAIL xsessiond
+
+asuser "unset XBUS_SOCKET; exec ./out/freebsdx --no-greeter" > /tmp/freebsdx.log 2>&1 &
+i=0; while [ ! -S /tmp/freebsdx.sock ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done
+[ -S /tmp/freebsdx.sock ] && step compositor ok "(${i}s)" || step FAIL compositor
+i=0; while ! pgrep -x xshell >/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+pgrep -x xshell >/dev/null && step shell ok || step FAIL shell
+sleep 15
+step wait: desktop
+sleep 8
+
+for a in calculator settings_app; do
+	asuser "exec ./out/$a" > /tmp/$a.log 2>&1 &
+	sleep 6
+done
+for a in calculator settings_app; do
+	pgrep -x $a >/dev/null && step app $a ok || step FAIL app $a
+done
+step wait: apps
+sleep 8
+step wait: input
+sleep 15
+
+top -b -d 2 -s 3 | tail -14
+asuser "exec ./out/freebsdx-headless-capture /tmp/shot.ppm" && ls -l /tmp/shot.ppm
+
+# A clean exit gives the console back.
+pkill -TERM -x freebsdx
+i=0; while pgrep -x freebsdx >/dev/null && [ $i -lt 15 ]; do sleep 1; i=$((i+1)); done
+pgrep -x freebsdx >/dev/null && step FAIL exit || step exit ok "(${i}s)"
+sleep 3
+step wait: console
+sleep 6
+pkill -x xsessiond; sleep 2
+kldunload xdrm_fb && kldunload xdrm && step unload ok || step FAIL unload
+
+for f in freebsdx xsessiond xshell-boot calculator settings_app; do
+	echo "==== $f.log"; tail -80 /tmp/$f.log
+done
+echo "==== dmesg"; dmesg | tail -30
+step end
+sync
+poweroff
