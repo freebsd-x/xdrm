@@ -57,8 +57,10 @@ def main():
     for name, src in programs.items():
         libs.update(needed(src))
         subprocess.check_call(["strip", "-o", f"{sout}/{name}", src])
-    libs.update(needed(f"{out}/xsessiond"))
-    subprocess.check_call(["strip", "-o", f"{slocal}/bin/xsessiond", f"{out}/xsessiond"])
+    # The session daemon from the compositor's own build; fontconfig's tool to look with.
+    for src in (os.path.join(os.path.dirname(compositor), "xsessiond"), "/usr/local/bin/fc-match"):
+        libs.update(needed(src))
+        subprocess.check_call(["strip", "-o", f"{slocal}/bin/{os.path.basename(src)}", src])
     for p in PLUGINS:
         libs.add(p)
         libs.update(needed(p))

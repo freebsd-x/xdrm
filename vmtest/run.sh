@@ -70,12 +70,14 @@ if [ "$MODE" = desktop ]; then
     if wait_for begin 240; then
         wait_for "wait: desktop" 150 && { sleep 2; snap 1-desktop; }
         wait_for "wait: apps" 60 && { sleep 2; snap 2-apps; }
-        if wait_for "wait: input" 60; then
+        if wait_for "wait: input" 90; then
             # Move the pointer, click, and type: does input reach the desktop?
-            python3 "$X/vmtest/vncinput.py" $VNC 500 400 2>>"$OUT/snap.err"
+            python3 "$X/vmtest/vncinput.py" $VNC 203 346 2>>"$OUT/snap.err"
             sleep 2; snap 3-input
         fi
-        wait_for "wait: console" 60 && { sleep 2; snap 4-console; }
+        wait_for "wait: away" 60 && { sleep 2; snap 4-away; }
+        wait_for "wait: back" 60 && { sleep 2; snap 5-back; }
+        wait_for "wait: console" 60 && { sleep 2; snap 6-console; }
         wait_for end 120
     else
         echo "guest never reached the test script"; snap 0-stuck

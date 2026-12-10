@@ -12,7 +12,7 @@ mount -t cd9660 /dev/iso9660/CIDATA /xdrm || step FAIL mount-cidata
 mount -t ufs /dev/vtbd1 /home/wheel || step FAIL mount-desktop
 mount -t nullfs /home/wheel/usrlocal /usr/local || step FAIL mount-usrlocal
 mount -t procfs proc /proc
-ldconfig -m /usr/local/lib /usr/local/llvm19/lib
+ldconfig -i -m /usr/local/lib /usr/local/llvm19/lib
 U=$(id -un 1001 2>/dev/null) || { U=fbx; pw useradd fbx -u 1001 -d /home/wheel -s /bin/sh; }
 chown 1001 /home/wheel
 echo "user $U, memory $(sysctl -n hw.physmem), cpus $(sysctl -n hw.ncpu)"
@@ -34,7 +34,7 @@ sleep 15
 step wait: desktop
 sleep 8
 
-for a in calculator settings_app; do
+for a in settings_app calculator; do
 	asuser "exec ./out/$a" > /tmp/$a.log 2>&1 &
 	sleep 6
 done
@@ -43,11 +43,24 @@ for a in calculator settings_app; do
 done
 step wait: apps
 sleep 8
+echo "==== before input"
+top -b -d 2 -s 3 | tail -14
+ls -l /dev/input; dmesg | grep -E 'hms|psm|kbd'
+asuser "fc-match sans-serif; fc-match sans-serif file"
+# The host clicks Calculator's 7 and types 42: it must show 742, and no key may
+# reach this console (the 2 key's code is Ctrl+C, which would end this script).
 step wait: input
 sleep 15
+pgrep -x freebsdx >/dev/null && step input ok || step FAIL input
 
-top -b -d 2 -s 3 | tail -14
-asuser "exec ./out/freebsdx-headless-capture /tmp/shot.ppm" && ls -l /tmp/shot.ppm
+# To the console and back (the desktop has a VT of its own).
+D=$(sed -n 's/.*took VT //p' /tmp/xsessiond.log); step desktop-vt "$D"
+vidcontrol -s 1 < /dev/ttyv0 && sleep 2
+step wait: away
+sleep 6
+vidcontrol -s "${D:-1}" < /dev/ttyv0; sleep 2
+step wait: back
+sleep 6
 
 # A clean exit gives the console back.
 pkill -TERM -x freebsdx
