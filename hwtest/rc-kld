@@ -1,0 +1,12 @@
+# /etc/rc.conf.d/kld — installed by FreeBSD-X's kernel/xdrm/hwtest/arm.sh.
+# Without /etc/fbx-testboot this does nothing. With it, this one boot skips
+# the usual graphics driver. The file goes away first, so whatever happens
+# next, the boot after that is a normal one.
+if [ -f /etc/fbx-testboot ] && rm -f /etc/fbx-testboot &&
+    [ ! -f /etc/fbx-testboot ]; then
+	sync
+	kld_list=""
+	kenv fbx_testboot=1 > /dev/null
+	kenv devmatch_blocklist="i915kms drm amdgpu radeonkms" > /dev/null
+	echo "FreeBSD-X: test boot, without i915kms (this time only)"
+fi

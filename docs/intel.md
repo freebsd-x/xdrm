@@ -18,5 +18,7 @@ Native Intel display driver, no LinuxKPI. First target: Kaby Lake-R UHD 620
    external screens over HDMI and DP.
 
 Testing on hardware needs a boot without i915kms; only one driver can own
-the GPU. Register offsets and sequences follow Linux 7.4-rc6 i915/display
+the GPU. `hwtest/`: `prepare.sh` builds (no root), `arm.sh` makes the next
+boot, and only that one, skip i915kms, `run.sh` then shows colour bars for
+10 s and records everything in `~/vm/xdrm/hw/result.txt`. Register offsets and sequences follow Linux 7.4-rc6 i915/display
 (MIT).

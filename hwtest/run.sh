@@ -1,0 +1,46 @@
+#!/bin/sh
+# xdrm_intel on this machine, after a test boot (arm.sh). As root:
+#   run.sh          10 s of moving colour bars, then back to the console
+#   run.sh keep     the same, and leave the driver loaded for a desktop
+#   run.sh unload   take the driver out again
+# Works over ssh too. Everything goes to result.txt, saved before each step.
+D=$(cd "$(dirname "$0")" && pwd)
+R=$D/result.txt
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+loaded() { kldstat -q -n "$1"; }
+unload() { kldunload xdrm_intel && kldunload xdrm; }
+if [ "${1:-}" = unload ]; then unload; exit; fi
+for m in i915kms amdgpu radeonkms; do
+	if loaded $m; then
+		echo "$m is loaded: this needs a test boot (testboot.sh, then reboot)."
+		exit 1
+	fi
+done
+dmesg_at() { dmesg | wc -l; }
+say() { echo "$*" | tee -a "$R"; sync; }
+run() { say "== $*"; sync; "$@" >> "$R" 2>&1; rc=$?; say "-- exit $rc"; return $rc; }
+[ -s "$R" ] && mv "$R" "$R.prev"
+: > "$R"; chown "$(stat -f %u:%g "$D")" "$R"
+say "$(date) $(uname -r)"
+N=$(dmesg_at)
+run timeout 10 "$D/xi_dump"
+if loaded xdrm_intel; then unload || { say "FAILED: an earlier xdrm_intel is in use"; exit 1; }; fi
+loaded xdrm || run kldload "$D/xdrm.ko" || { say "FAILED: kldload xdrm"; exit 1; }
+run kldload "$D/xdrm_intel.ko" || { say "FAILED: kldload xdrm_intel"; exit 1; }
+sleep 1
+if [ ! -c /dev/dri/card0 ]; then
+	say "FAILED: the driver did not take the screen. It said:"
+	dmesg | tail -n +$((N + 1)) | tee -a "$R"
+	unload
+	exit 1
+fi
+echo "Colour bars on the laptop's screen now, for 10 seconds..."
+run timeout -k 5 40 "$D/xdrm_try" --show 10; OK=$?
+sleep 1
+say "== kernel messages"
+dmesg | tail -n +$((N + 1)) >> "$R"
+if [ "${1:-}" != keep ]; then run unload; fi
+sync
+[ $OK = 0 ] && say "PASSED" || say "FAILED: xdrm_try"
+grep -E 'flips in|^pipe|takeover' "$R"
+echo "Details: $R"
