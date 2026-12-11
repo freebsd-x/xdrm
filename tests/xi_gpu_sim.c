@@ -473,7 +473,8 @@ woken(bool is)
 				regs[i / 4] = 0;
 		}
 	} else if (!is && asleep_since == 0 &&
-	    (regs[0xa090 / 4] & 0x80040000) == 0x80040000)
+	    /* (Left to itself, it may, or not.) */
+	    regs[0xa090 / 4] == 0x40000 && regs[0xa094 / 4] == 0x40000)
 		asleep_since = xdrm_now_ns();
 }
 

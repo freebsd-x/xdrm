@@ -608,6 +608,9 @@ idle_tick(void *arg)
 	struct xi_gt *gt = arg;
 
 	if (gt->may_sleep && gt->awake) {
+		/* Now: by itself, it sometimes does not for long. */
+		wr(gt, XI_RC_CONTROL, XI_RC_NOW);
+		wr(gt, XI_RC_STATE, XI_RC_STATE_RC6);
 		let_sleep(gt);
 		gt->awake = false;
 		gt->n_sleeps++;
@@ -732,6 +735,8 @@ power_up(struct xi_gt *gt)
 		xdrm_lock_unlock(gt->idle_lock);
 		return (false);
 	}
+	if (gt->may_sleep)
+		wr(gt, XI_RC_CONTROL, XI_RC_ON);
 	if (gt->may_sleep && rd(gt, XI_RC6_CTX_INFO) == 0) {
 		say(gt, "GPU sleep: its state got lost; no more of that");
 		sleep_stop(gt);

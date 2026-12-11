@@ -28,7 +28,9 @@
 #define XI_RC6_CTX_INFO		0x8504		/* 0: cannot save its state */
 #define XI_RC_CONTROL		0xa090
 #define   XI_RC_ON		(XI_BIT(31) | XI_BIT(27) | XI_BIT(18))
+#define   XI_RC_NOW		XI_BIT(18)	/* as XI_RC_STATE says */
 #define XI_RC_STATE		0xa094
+#define   XI_RC_STATE_RC6	(4u << 16)
 #define XI_RC6_WAKE_LIMIT	0xa09c
 #define XI_RC_INTERVAL		0xa0a8		/* in 1.28 us */
 #define XI_RC_HYSTERESIS	0xa0ac

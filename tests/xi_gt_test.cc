@@ -278,6 +278,7 @@ TEST_F(Gt, SleepsWhenIdle) {
             u.store(kVa + 4096, 100 + i);
             ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
             EXPECT_EQ(100 + i, u.p[1024]);
+            EXPECT_EQ(0x88040000u, gpu_reg(0xa090));
             EXPECT_EQ(kFast, gpu_reg(0xa008));
             xdrm_test_advance(20'000'000);
         }
