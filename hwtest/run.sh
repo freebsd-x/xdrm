@@ -21,13 +21,13 @@ for m in i915kms amdgpu radeonkms; do
 		exit 1
 	fi
 done
-dmesg_at() { dmesg | wc -l; }
+# What the driver said since it was loaded. (The buffer is a ring: no counting.)
+said() { dmesg | grep -E '^(drmn|xdrm|vgapci)' | awk '/Intel Gen9 display/ { t = "" } { t = t $0 "\n" } END { printf "%s", t }'; }
 say() { echo "$*" | tee -a "$R"; sync; }
 run() { say "== $*"; sync; "$@" >> "$R" 2>&1; rc=$?; say "-- exit $rc"; return $rc; }
 [ -s "$R" ] && mv "$R" "$R.prev"
 : > "$R"; chown "$(stat -f %u:%g "$D")" "$R"
 say "$(date) $(uname -r)"
-N=$(dmesg_at)
 run timeout 10 "$D/xi_dump"
 if loaded xdrm_intel; then unload || { say "FAILED: an earlier xdrm_intel is in use"; exit 1; }; fi
 loaded xdrm || run kldload "$D/xdrm.ko" || { say "FAILED: kldload xdrm"; exit 1; }
@@ -42,7 +42,7 @@ run kldload "$D/xdrm_intel.ko" || { say "FAILED: kldload xdrm_intel"; exit 1; }
 sleep 1
 if [ ! -c /dev/dri/card0 ]; then
 	say "FAILED: the driver did not take the screen. It said:"
-	dmesg | tail -n +$((N + 1)) | tee -a "$R"
+	said | tee -a "$R"
 	unload
 	exit 1
 fi
@@ -58,9 +58,9 @@ if [ -n "$VK" ]; then
 	echo "Vulkan..."
 	run timeout -k 5 60 "$D/vk_try" || OK=1
 fi
-say "== interrupts"; vmstat -i | grep -i drmn >> "$R"
+say "== interrupts"; vmstat -i | grep -iE 'drmn|vgapci' >> "$R"
 say "== kernel messages"
-dmesg | tail -n +$((N + 1)) >> "$R"
+said >> "$R"
 case "${1:-}" in
 keep) ;;
 desktop) [ $OK = 0 ] || run unload ;;	# not on that
