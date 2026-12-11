@@ -3,6 +3,8 @@
 #   run.sh          10 s of moving colour bars, then back to the console
 #   run.sh keep     the same, and leave the driver loaded for a desktop
 #   run.sh keep paneloff   ...and let it turn a dark panel's power off
+#   run.sh gpu      set up the render engine too, and try it
+#   run.sh gpuhang  ...and hang it on purpose: does it recover?
 #   run.sh unload   take the driver out again
 # Works over ssh too. Everything goes to result.txt, saved before each step.
 D=$(cd "$(dirname "$0")" && pwd)
@@ -28,7 +30,10 @@ run timeout 10 "$D/xi_dump"
 if loaded xdrm_intel; then unload || { say "FAILED: an earlier xdrm_intel is in use"; exit 1; }; fi
 loaded xdrm || run kldload "$D/xdrm.ko" || { say "FAILED: kldload xdrm"; exit 1; }
 kenv -q -u hw.xdrm_intel.panel_off > /dev/null 2>&1
+kenv -q -u hw.xdrm_intel.gt > /dev/null 2>&1
 [ "${2:-}" = paneloff ] && run kenv hw.xdrm_intel.panel_off=1
+[ "${1:-}" = gpu ] && run kenv hw.xdrm_intel.gt=1
+[ "${1:-}" = gpuhang ] && run kenv hw.xdrm_intel.gt=2
 run kldload "$D/xdrm_intel.ko" || { say "FAILED: kldload xdrm_intel"; exit 1; }
 sleep 1
 if [ ! -c /dev/dri/card0 ]; then
@@ -48,5 +53,5 @@ dmesg | tail -n +$((N + 1)) >> "$R"
 if [ "${1:-}" != keep ]; then run unload; fi
 sync
 [ $OK = 0 ] && say "PASSED" || say "FAILED: xdrm_try"
-grep -E 'flips in|^pipe|takeover' "$R"
+grep -E 'flips in|^pipe|takeover|GPU |no 3D' "$R"
 echo "Details: $R"

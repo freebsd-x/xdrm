@@ -1,0 +1,562 @@
+/*
+ * A simulated Gen9 render engine.
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
+ *
+ * Offsets and commands are spelled out, not taken from xi_gt_regs.h, so
+ * that a wrong definition there fails the tests. A physical address is a
+ * pointer here (see os/user).
+ */
+#include <stdarg.h>
+
+#include "xdrm/xdrm.h"
+#include "../drivers/intel/xi_gt.h"
+#include "../os/user/xdrm_test.h"
+#include "xi_gpu_sim.h"
+
+#define PTE_AT	0x800000u
+#define NPTES	0x80000u		/* 2 GB */
+#define FUSES	0x9120u
+
+static uint32_t regs[0x200000 / 4];
+static uint64_t ptes[NPTES];
+static int mode;
+static unsigned bad, denied, batches, elsp_n;
+static char why[128], last_log[128];
+static uint32_t elsp[4];
+static bool hung, reset_ready;
+
+/* Translations it remembers until told not to. */
+#define NTLB 256
+static struct { uint64_t root, va, pte; } tlb[NTLB];
+static unsigned ntlb;
+
+static void __attribute__((format(printf, 1, 2)))
+oops(const char *fmt, ...)
+{
+	va_list ap;
+
+	if (bad++ > 0)
+		return;
+	va_start(ap, fmt);
+	vsnprintf(why, sizeof(why), fmt, ap);
+	va_end(ap);
+}
+
+static uint32_t *
+at_phys(uint64_t pte, uint64_t addr)
+{
+
+	return ((uint32_t *)(uintptr_t)((pte & 0xfffffffff000ull) |
+	    (addr & 0xffc)));
+}
+
+static uint32_t *
+at_ggtt(uint32_t addr)
+{
+	uint64_t pte = addr / 4096 < NPTES ? ptes[addr / 4096] : 0;
+
+	if (!(pte & 1) || pte == 0xdead0001) {
+		oops("GGTT %08x: nothing there", addr);
+		return (NULL);
+	}
+	return (at_phys(pte, addr));
+}
+
+static uint32_t *
+at_va(uint64_t root, uint64_t va)
+{
+	uint64_t pte = root;
+	unsigned i;
+	int l;
+
+	for (i = 0; i < ntlb; i++)
+		if (tlb[i].root == root && tlb[i].va == va >> 12)
+			return (at_phys(tlb[i].pte, va));
+	for (l = 3; l >= 0; l--) {
+		pte = ((uint64_t *)(uintptr_t)(pte & 0xfffffffff000ull))
+		    [(va >> (12 + 9 * l)) & 511];
+		if ((pte & 3) != 3) {
+			oops("%#llx: page table entry %#llx",
+			    (unsigned long long)va, (unsigned long long)pte);
+			return (NULL);
+		}
+	}
+	if (ntlb < NTLB) {
+		tlb[ntlb].root = root;
+		tlb[ntlb].va = va >> 12;
+		tlb[ntlb++].pte = pte;
+	}
+	return (at_phys(pte, va));
+}
+
+static bool
+may_write(uint32_t reg)
+{
+	unsigned i;
+
+	if (reg >= 0x2600 && reg < 0x2680)
+		return (true);		/* its general registers */
+	for (i = 0; i < 12; i++)
+		if (regs[0x24d0 / 4 + i] == reg)
+			return (true);
+	return (false);
+}
+
+static void
+set_reg(uint32_t reg, uint32_t val)
+{
+
+	if (reg < sizeof(regs))
+		regs[reg / 4] = val;
+}
+
+/* Where commands come from. */
+struct stream {
+	uint64_t root;
+	uint32_t hwsp;
+	bool user;		/* batch: in the address space, unprivileged */
+	uint64_t at;
+	unsigned steps;
+};
+
+static uint32_t
+fetch(struct stream *s)
+{
+	uint32_t *p = s->user ? at_va(s->root, s->at) :
+	    at_ggtt((uint32_t)s->at);
+
+	s->at += 4;
+	return (p != NULL ? *p : 0xffffffff);
+}
+
+static void
+store(struct stream *s, bool ggtt, uint64_t addr, uint32_t val)
+{
+	uint32_t *p;
+
+	if (ggtt && s->user) {
+		denied++;
+		return;
+	}
+	p = ggtt ? at_ggtt((uint32_t)addr) : at_va(s->root, addr);
+	if (p != NULL)
+		*p = val;
+}
+
+/* Run from s->at: until end (a ring) or the batch's end. False: hangs. */
+static bool
+run(struct stream *s, uint64_t end)
+{
+
+	while (s->user || s->at != end) {
+		uint32_t op, a, b, v;
+		unsigned n;
+
+		/* A ring goes round. */
+		if (!s->user && s->at == (uint64_t)regs[0x2038 / 4] +
+		    (regs[0x203c / 4] & 0x1ff000) + 4096) {
+			s->at = regs[0x2038 / 4];
+			if (s->at == end)
+				break;
+		}
+		op = fetch(s);
+		if (++s->steps > 20000)
+			return (false);
+		if (op == 0 || op == 0x04000000 || op == 0x04000001 ||
+		    op == 0x02800000)
+			continue;
+		if (op == 0x05000000) {
+			if (!s->user)
+				oops("a batch end in the ring");
+			return (true);
+		}
+		if ((op & ~0x1000u & 0xffffff00) == 0x11000000) {
+			for (n = ((op & 0xff) + 1) / 2; n > 0; n--) {
+				a = fetch(s);
+				v = fetch(s);
+				if (s->user && !may_write(a))
+					denied++;
+				else
+					set_reg(a, v);
+			}
+		} else if ((op & ~0x400000u) == 0x10000002) {
+			a = fetch(s);
+			b = fetch(s);
+			v = fetch(s);
+			store(s, (op & 0x400000) != 0,
+			    (uint64_t)b << 32 | a, v);
+		} else if (op == 0x12400002) {	/* register to memory */
+			v = fetch(s);
+			a = fetch(s);
+			b = fetch(s);
+			store(s, true, (uint64_t)b << 32 | a, gpu_reg(v));
+		} else if (op == 0x14c00002) {	/* and back */
+			uint32_t *p;
+
+			v = fetch(s);
+			a = fetch(s);
+			(void)fetch(s);
+			p = s->user ? NULL : at_ggtt(a);
+			if (p != NULL)
+				set_reg(v, *p);
+		} else if (op == 0x7a000004) {
+			uint32_t f = fetch(s);
+
+			a = fetch(s);
+			b = fetch(s);
+			v = fetch(s);
+			(void)fetch(s);
+			if (f & 1u << 18)
+				ntlb = 0;
+			if ((f & 3u << 14) == 1u << 14) {
+				if (a % 8 != 0)
+					oops("unaligned post-sync write");
+				if (f & 1u << 21)
+					store(s, true, s->hwsp + a, v);
+				else
+					store(s, (f & 1u << 24) != 0,
+					    (uint64_t)b << 32 | a, v);
+			}
+		} else if (op == 0x18800101) {
+			struct stream sub = *s;
+
+			a = fetch(s);
+			b = fetch(s);
+			if (s->user) {		/* a jump */
+				s->at = (uint64_t)b << 32 | a;
+				continue;
+			}
+			sub.user = true;
+			sub.at = (uint64_t)b << 32 | a;
+			batches++;
+			if (!run(&sub, 0))
+				return (false);
+			s->steps = sub.steps;
+		} else {
+			oops("command %08x at %#llx", op,
+			    (unsigned long long)s->at - 4);
+			return (false);
+		}
+	}
+	return (true);
+}
+
+static void
+csb(uint32_t status, uint32_t id)
+{
+	unsigned to = regs[0x23a0 / 4] & 7;
+
+	to = to >= 5 ? 0 : to + 1;
+	regs[0x2370 / 4 + 2 * to] = status;
+	regs[0x2374 / 4 + 2 * to] = id;
+	regs[0x23a0 / 4] = (regs[0x23a0 / 4] & ~7u) | to;
+}
+
+static const uint16_t image_regs[] = {
+	0x244, 0x34, 0x30, 0x38, 0x3c, 0x168, 0x140, 0x110, 0x11c, 0x114,
+	0x118, 0x1c0, 0x1c4, 0x1c8, 0x3a8, 0x28c, 0x288, 0x284, 0x280, 0x27c,
+	0x278, 0x274, 0x270, 0xc8,
+};
+
+static void
+execute(uint32_t id, uint32_t desc)
+{
+	uint32_t base = desc & 0xfffff000, *r, i, n = 0, ring, size;
+	uint32_t seen[sizeof(image_regs) / sizeof(image_regs[0])];
+	struct stream s;
+
+	if ((desc & 0xfff & ~4u) != 0x119 || id == 0)
+		oops("descriptor %08x %08x", id, desc);
+	for (i = 0; i < 22; i++)
+		if (at_ggtt(base + i * 4096) == NULL)
+			return;
+	r = at_ggtt(base + 4096);
+	if (r == NULL)
+		return;
+	/* The load commands, up to the power register's. */
+	for (i = 0; i < 0x44; ) {
+		uint32_t op = r[i++], k;
+
+		if (op == 0)
+			continue;
+		if ((op & ~0x1000u & 0xffffff00) != 0x11000000) {
+			oops("context image: %08x at %x", op, i - 1);
+			return;
+		}
+		for (k = ((op & 0xff) + 1) / 2; k > 0; k--, i += 2) {
+			if (n >= sizeof(seen) / sizeof(seen[0]) ||
+			    r[i] != 0x2000u + image_regs[n]) {
+				oops("context image: register %08x at %x",
+				    r[i], i);
+				return;
+			}
+			seen[n++] = i;
+			set_reg(r[i], r[i + 1]);
+		}
+	}
+	if (n != sizeof(seen) / sizeof(seen[0])) {
+		oops("context image: %u registers", n);
+		return;
+	}
+	/* Nothing was ever saved to it: it must not be loaded whole. */
+	if (r[0x400 - 1] == 0 && (regs[0x2244 / 4] & 0x10001) != 0x10001)
+		oops("loads a context that was never saved");
+	if ((regs[0x229c / 4] & 0x8000) == 0)
+		oops("no run list mode");
+	ring = regs[0x2038 / 4];
+	size = (regs[0x203c / 4] & 0x1ff000) + 4096;
+	if (!(regs[0x203c / 4] & 1) || regs[0x2030 / 4] >= size ||
+	    regs[0x2034 / 4] >= size || regs[0x2030 / 4] % 8 != 0) {
+		oops("ring %08x, %08x to %08x", regs[0x203c / 4],
+		    regs[0x2034 / 4], regs[0x2030 / 4]);
+		return;
+	}
+	csb(1, id);
+	memset(&s, 0, sizeof(s));
+	s.root = (uint64_t)regs[0x2274 / 4] << 32 | regs[0x2270 / 4];
+	s.hwsp = base;
+	/* What to run at a context switch. */
+	i = regs[0x21c4 / 4];
+	if (regs[0x21c8 / 4] != 0x26 << 6 || (i & 0x3f) == 0)
+		oops("context switch batch %08x at %08x", i,
+		    regs[0x21c8 / 4]);
+	s.at = i & ~0x3fu;
+	if (!run(&s, s.at + (i & 0x3f) * 64)) {
+		hung = true;
+		return;
+	}
+	s.at = ring + regs[0x2034 / 4];
+	if (mode == GPU_DEAF || !run(&s, ring + regs[0x2030 / 4])) {
+		regs[0x2074 / 4] = (uint32_t)s.at;
+		hung = true;
+		return;
+	}
+	/* Saved: what it holds now is all good. */
+	for (i = 0; i < n; i++)
+		if (image_regs[i] == 0x34)
+			r[seen[i] + 1] = regs[0x2030 / 4];
+		else if (image_regs[i] == 0x244)
+			r[seen[i] + 1] = 0x00090008;
+	r[0x400 - 1] = 1;
+	if (mode != GPU_NEVER_IDLE)
+		csb(0x18, id);
+}
+
+/* ── Registers ── */
+
+static bool
+needs_wake(uint32_t reg)
+{
+
+	return ((reg >= 0x2000 && reg < 0x2700) || (reg >= 0x4000 &&
+	    reg < 0x5000) || (reg >= 0x7000 && reg < 0x8000) ||
+	    (reg >= 0xb000 && reg < 0xb480) || (reg >= 0xc800 &&
+	    reg < 0xd000) || (reg >= 0xe000 && reg < 0xe900));
+}
+
+static uint32_t
+rd(void *arg, uint32_t reg)
+{
+
+	(void)arg;
+	if (reg >= PTE_AT)
+		return ((uint32_t)(ptes[(reg - PTE_AT) / 8] >>
+		    (reg % 8 * 8)));
+	if (needs_wake(reg) && (regs[0xd84 / 4] & regs[0x130044 / 4] &
+	    regs[0xd88 / 4] & 1) == 0)
+		oops("read of %x asleep", reg);
+	return (regs[reg / 4]);
+}
+
+static void
+reset(uint32_t val)
+{
+	static const uint32_t kept[] = { 0x23a0 };
+	unsigned i;
+
+	regs[0x941c / 4] = 0;
+	if (mode == GPU_NO_RESET ||
+	    (mode == GPU_ONLY_FULL_RESET && val != 1)) {
+		regs[0x941c / 4] = val;
+		return;
+	}
+	if (!reset_ready)
+		oops("reset without asking");
+	for (i = 0x2000; i < 0x2700; i += 4)
+		if (i != kept[0])
+			regs[i / 4] = 0;
+	regs[0x23a0 / 4] = 7;		/* what it starts with */
+	reset_ready = false;
+	hung = false;
+	ntlb = 0;
+}
+
+static void
+wr(void *arg, uint32_t reg, uint32_t val)
+{
+	uint32_t set = val & (val >> 16), clear = ~val & (val >> 16);
+
+	(void)arg;
+	if (needs_wake(reg) && (regs[0xd84 / 4] & regs[0x130044 / 4] &
+	    regs[0xd88 / 4] & 1) == 0)
+		oops("write of %x asleep", reg);
+	switch (reg) {
+	case 0xa278: case 0xa188: case 0xa270: {
+		uint32_t ack = reg == 0xa278 ? 0xd84 : reg == 0xa188 ?
+		    0x130044 : 0xd88;
+
+		if (mode != GPU_ASLEEP)
+			regs[ack / 4] = (regs[ack / 4] & ~clear) | set;
+		break;
+	}
+	case 0x941c:
+		reset(val);
+		break;
+	case 0x20d0:
+		regs[reg / 4] = (regs[reg / 4] & ~clear) | set;
+		if (regs[reg / 4] & 1) {
+			regs[reg / 4] |= 2;
+			reset_ready = true;
+		}
+		break;
+	case 0x209c:
+		regs[reg / 4] = (regs[reg / 4] & ~clear) | set;
+		if (!hung)
+			regs[reg / 4] |= 0x200;
+		break;
+	case 0x229c: case 0x20e0: case 0x20d4: case 0x23a0:
+		regs[reg / 4] = (regs[reg / 4] & ~clear) | set;
+		break;
+	case 0x2230:
+		elsp[elsp_n++] = val;
+		if (elsp_n < 4)
+			break;
+		elsp_n = 0;
+		if (elsp[0] != 0 || elsp[1] != 0)
+			oops("two contexts");
+		if (hung)
+			oops("submitted to a hung engine");
+		else
+			execute(elsp[2], elsp[3]);
+		break;
+	default:
+		if (reg < sizeof(regs))
+			regs[reg / 4] = val;
+	}
+}
+
+static void
+wr64(void *arg, uint32_t reg, uint64_t val)
+{
+
+	(void)arg;
+	if (reg < PTE_AT || (reg - PTE_AT) / 8 >= NPTES)
+		oops("64-bit write of %x", reg);
+	else if ((reg - PTE_AT) / 8 < 0x30000 || (reg - PTE_AT) / 8 >= 0x31000)
+		oops("GGTT entry %x is not ours", (reg - PTE_AT) / 8);
+	else
+		ptes[(reg - PTE_AT) / 8] = val;
+}
+
+static void
+delay(void *arg, unsigned us)
+{
+
+	(void)arg;
+	xdrm_test_advance((uint64_t)us * 1000);
+}
+
+static void
+logs(void *arg, const char *line)
+{
+
+	(void)arg;
+	snprintf(last_log, sizeof(last_log), "%s", line);
+}
+
+void
+gpu_hw(struct xi_hw *hw)
+{
+
+	memset(hw, 0, sizeof(*hw));
+	hw->rd = rd;
+	hw->wr = wr;
+	hw->wr64 = wr64;
+	hw->delay_us = delay;
+	hw->log = logs;
+	hw->ggtt_size = (uint64_t)NPTES * 4096;
+}
+
+void
+gpu_reset(int how)
+{
+	unsigned i;
+
+	memset(regs, 0, sizeof(regs));
+	for (i = 0; i < NPTES; i++)
+		ptes[i] = 0xdead0001;	/* the firmware's */
+	mode = how;
+	bad = denied = batches = elsp_n = ntlb = 0;
+	hung = reset_ready = false;
+	why[0] = last_log[0] = '\0';
+	/* One slice; subslice 3 of 4 is not there; each 8 EUs. */
+	regs[FUSES / 4] = 1u << 25 | 1u << 23;
+	regs[0x23a0 / 4] = 7;
+}
+
+void
+gpu_set_mode(int how)
+{
+
+	mode = how;
+}
+
+uint32_t
+gpu_reg(uint32_t reg)
+{
+
+	return (reg < sizeof(regs) ? regs[reg / 4] : 0);
+}
+
+uint64_t
+gpu_ggtt(uint32_t addr)
+{
+
+	return (ptes[addr / 4096]);
+}
+
+unsigned
+gpu_bad(void)
+{
+
+	return (bad);
+}
+
+const char *
+gpu_bad_why(void)
+{
+
+	return (why);
+}
+
+unsigned
+gpu_denied(void)
+{
+
+	return (denied);
+}
+
+unsigned
+gpu_batches(void)
+{
+
+	return (batches);
+}
+
+const char *
+gpu_log(void)
+{
+
+	return (last_log);
+}

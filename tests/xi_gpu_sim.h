@@ -1,0 +1,39 @@
+/*
+ * A simulated Gen9 render engine, for xdrm_intel's tests.
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
+ *
+ * Loads contexts written to ELSP, walks their page tables, and runs the few
+ * commands it knows. What real hardware would choke on, it counts as bad.
+ */
+#ifndef XI_GPU_SIM_H
+#define XI_GPU_SIM_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct xi_hw;
+
+enum { GPU_OK, GPU_ASLEEP, GPU_NO_RESET, GPU_ONLY_FULL_RESET, GPU_DEAF,
+	GPU_NEVER_IDLE };
+
+void gpu_reset(int mode);
+void gpu_set_mode(int mode);
+void gpu_hw(struct xi_hw *hw);		/* an xi_hw that drives it */
+uint32_t gpu_reg(uint32_t reg);
+uint64_t gpu_ggtt(uint32_t addr);	/* the entry for an address */
+unsigned gpu_bad(void);
+const char *gpu_bad_why(void);
+unsigned gpu_denied(void);	/* things a batch may not do, and did not */
+unsigned gpu_batches(void);
+const char *gpu_log(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

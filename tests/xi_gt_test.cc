@@ -1,0 +1,300 @@
+// xdrm_intel's render engine, on a simulated one (xi_gpu_sim.c).
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026 The FreeBSD-X Project
+#include <gtest/gtest.h>
+
+#include <cerrno>
+#include <cstring>
+
+#include "../drivers/intel/xi_gt.h"
+#include "../os/user/xdrm_test.h"
+#include "xi_gpu_sim.h"
+
+namespace {
+
+constexpr uint32_t kGgtt = 0x30000000, kGgttEnd = 0x31000000;
+constexpr uint64_t kVa = 0x7ff8'1234'5000;
+
+class Gt : public ::testing::Test {
+protected:
+    xi_gt* gt = nullptr;
+    const char* why = nullptr;
+    long before = 0;
+
+    int start(int mode = GPU_OK, uint32_t end = kGgttEnd) {
+        before = xdrm_test_allocations();
+        gpu_reset(mode);
+        xi_hw hw;
+        gpu_hw(&hw);
+        return xi_gt_create(&hw, kGgtt, end, &gt, &why);
+    }
+    void stop() {
+        xi_gt_destroy(gt);
+        gt = nullptr;
+    }
+    void TearDown() override {
+        if (gt != nullptr) stop();
+        EXPECT_EQ(0u, gpu_bad()) << gpu_bad_why();
+    }
+};
+
+// An address space with a few pages at kVa, and a context.
+struct User {
+    xi_vm* vm;
+    xi_ctx* ctx;
+    xdrm_mem* mem;
+    uint32_t* p = nullptr;
+
+    explicit User(xi_gt* gt, uint64_t va = kVa) {
+        vm = xi_vm_create(gt);
+        ctx = xi_ctx_create(gt, vm);
+        mem = xdrm_mem_alloc(4 * 4096, false, reinterpret_cast<void**>(&p));
+        EXPECT_EQ(0, xi_vm_map(vm, va, mem, 0, 4, true));
+    }
+    ~User() {
+        xi_ctx_destroy(ctx);
+        xi_vm_destroy(vm);
+        xdrm_mem_free(mem);
+    }
+    // Batch at the start: store val at `to`.
+    void store(uint64_t to, uint32_t val, uint32_t op = 0x10000002) {
+        const uint32_t b[] = {op, uint32_t(to), uint32_t(to >> 32), val,
+                              0x05000000, 0};
+        memcpy(p, b, sizeof(b));
+    }
+};
+
+TEST_F(Gt, RunsABatch) {
+    ASSERT_EQ(0, start());
+    User u(gt);
+    u.store(kVa + 4096, 0x12345678);
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_EQ(0x12345678u, u.p[1024]);
+    EXPECT_EQ(1u, gpu_batches());
+}
+
+TEST_F(Gt, ManyBatchesGoRoundTheRing) {
+    ASSERT_EQ(0, start());
+    User u(gt);
+    for (uint32_t i = 0; i < 1000; i++) {
+        u.store(kVa + 4096, i);
+        ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100)) << i;
+        ASSERT_EQ(i, u.p[1024]);
+    }
+    EXPECT_EQ(1000u, gpu_batches());
+}
+
+TEST_F(Gt, AddressSpacesAreApart) {
+    ASSERT_EQ(0, start());
+    User a(gt), b(gt);
+    a.store(kVa + 4096, 1);
+    b.store(kVa + 4096, 2);
+    ASSERT_EQ(0, xi_ctx_run(a.ctx, kVa, 100));
+    EXPECT_EQ(0u, b.p[1024]);
+    ASSERT_EQ(0, xi_ctx_run(b.ctx, kVa, 100));
+    EXPECT_EQ(1u, a.p[1024]);
+    EXPECT_EQ(2u, b.p[1024]);
+}
+
+TEST_F(Gt, UnmappedGoesNowhere) {
+    ASSERT_EQ(0, start());
+    User u(gt);
+    for (uint64_t va : {uint64_t(0), kVa + (1 << 30), kVa + 4 * 4096,
+                        uint64_t(0xffff'ffff'f000)}) {
+        u.store(va, 77);
+        ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    }
+}
+
+TEST_F(Gt, RemappedIsSeen) {
+    ASSERT_EQ(0, start());
+    User u(gt);
+    u.store(kVa + 4096, 1);
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    uint32_t* other;
+    xdrm_mem* m = xdrm_mem_alloc(4096, false, (void**)&other);
+    ASSERT_EQ(0, xi_vm_map(u.vm, kVa + 4096, m, 0, 1, true));
+    u.store(kVa + 4096, 2);
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_EQ(1u, u.p[1024]);
+    EXPECT_EQ(2u, other[0]);
+    xi_vm_unmap(u.vm, kVa + 4096, 1);
+    u.store(kVa + 4096, 3);
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_EQ(2u, other[0]);
+    xdrm_mem_free(m);
+}
+
+TEST_F(Gt, MapChecksItsArguments) {
+    ASSERT_EQ(0, start());
+    User u(gt);
+    EXPECT_EQ(EINVAL, xi_vm_map(u.vm, kVa + 1, u.mem, 0, 1, true));
+    EXPECT_EQ(EINVAL, xi_vm_map(u.vm, 1ull << 48, u.mem, 0, 1, true));
+    EXPECT_EQ(EINVAL, xi_vm_map(u.vm, (1ull << 48) - 4096, u.mem, 0, 2, true));
+    EXPECT_EQ(EINVAL, xi_vm_map(u.vm, ~0xfffull, u.mem, 0, 1, true));
+    EXPECT_EQ(EINVAL, xi_vm_map(u.vm, 0, u.mem, 0, SIZE_MAX, true));
+    EXPECT_EQ(0, xi_vm_map(u.vm, (1ull << 48) - 4096, u.mem, 0, 1, false));
+    xi_vm_unmap(u.vm, (1ull << 48) - 4096, 1);
+    xi_vm_unmap(u.vm, 1ull << 40, 3);  // nothing there
+}
+
+TEST_F(Gt, ABatchIsNotTrusted) {
+    ASSERT_EQ(0, start());
+    User u(gt);
+    // The kernel's memory, through the GGTT.
+    u.store(kGgtt, 0x666, 0x10400002);
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_EQ(1u, gpu_denied());
+    // A register: where the status page is.
+    const uint32_t b[] = {0x11000001, 0x2080, 0, 0x05000000};
+    memcpy(u.p, b, sizeof(b));
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_EQ(2u, gpu_denied());
+    // One it is allowed.
+    u.p[1] = 0x7014;
+    u.p[2] = 0x10001;
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_EQ(2u, gpu_denied());
+}
+
+TEST_F(Gt, AHangEndsOnlyItsContext) {
+    ASSERT_EQ(0, start());
+    User a(gt), b(gt);
+    const uint32_t loop[] = {0x18800101, uint32_t(kVa), uint32_t(kVa >> 32)};
+    memcpy(a.p, loop, sizeof(loop));
+    EXPECT_EQ(ETIMEDOUT, xi_ctx_run(a.ctx, kVa, 50));
+    EXPECT_NE(nullptr, strstr(gpu_log(), "GPU hang")) << gpu_log();
+    EXPECT_EQ(EIO, xi_ctx_run(a.ctx, kVa, 50));
+    for (uint32_t i = 0; i < 20; i++) {
+        b.store(kVa + 4096, i);
+        ASSERT_EQ(0, xi_ctx_run(b.ctx, kVa, 50));
+        ASSERT_EQ(i, b.p[1024]);
+    }
+}
+
+TEST_F(Gt, AContextNeverSavedIsAHang) {
+    ASSERT_EQ(0, start(GPU_NEVER_IDLE));
+    User u(gt);
+    u.store(kVa + 4096, 1);
+    EXPECT_EQ(ETIMEDOUT, xi_ctx_run(u.ctx, kVa, 50));
+}
+
+TEST_F(Gt, FullResetIfNeedBe) {
+    ASSERT_EQ(0, start(GPU_ONLY_FULL_RESET));
+    EXPECT_EQ(0, xi_gt_selftest(gt, false));
+}
+
+TEST_F(Gt, DoesNotWakeUp) {
+    EXPECT_EQ(EIO, start(GPU_ASLEEP));
+    EXPECT_STREQ("the GPU does not wake up", why);
+    EXPECT_EQ(before, xdrm_test_allocations());
+    gt = nullptr;
+}
+
+// Then it may still be writing: no memory it knows may be used for other
+// things, ever.
+TEST_F(Gt, NoResetNoFree) {
+    EXPECT_EQ(EIO, start(GPU_NO_RESET));
+    EXPECT_STREQ("the render engine does not reset", why);
+    EXPECT_GT(xdrm_test_allocations(), before);
+    gt = nullptr;
+}
+
+TEST_F(Gt, LostWhileRunning) {
+    ASSERT_EQ(0, start());
+    xi_vm* vm = xi_vm_create(gt);
+    xi_ctx* ctx = xi_ctx_create(gt, vm);
+    uint32_t* p;
+    xdrm_mem* mem = xdrm_mem_alloc(4096, false, (void**)&p);
+    ASSERT_EQ(0, xi_vm_map(vm, kVa, mem, 0, 1, true));
+    const uint32_t loop[] = {0x18800101, uint32_t(kVa), uint32_t(kVa >> 32)};
+    memcpy(p, loop, sizeof(loop));
+    gpu_set_mode(GPU_NO_RESET);
+    EXPECT_EQ(ETIMEDOUT, xi_ctx_run(ctx, kVa, 50));
+    EXPECT_TRUE(xi_gt_lost(gt));
+    EXPECT_EQ(EIO, xi_ctx_run(ctx, kVa, 50));
+    const long n = xdrm_test_allocations();
+    xi_ctx_destroy(ctx);
+    xi_vm_destroy(vm);
+    stop();
+    EXPECT_EQ(n - 3, xdrm_test_allocations());  // only their own structs
+}
+
+TEST_F(Gt, NoRoom) {
+    EXPECT_EQ(ENOSPC, start(GPU_OK, kGgtt + 4096));
+    EXPECT_EQ(before, xdrm_test_allocations());
+    gt = nullptr;
+    ASSERT_EQ(0, start(GPU_OK, kGgtt + 8 * 4096));
+    xi_vm* vm = xi_vm_create(gt);
+    EXPECT_EQ(nullptr, xi_ctx_create(gt, vm));
+    xi_vm_destroy(vm);
+}
+
+TEST_F(Gt, LeavesNothingBehind) {
+    ASSERT_EQ(0, start());
+    for (int i = 0; i < 300; i++) {  // more than there is room for at once
+        User u(gt);
+        u.store(kVa + 4096, 5);
+        ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    }
+    stop();
+    EXPECT_EQ(before, xdrm_test_allocations());
+    for (uint32_t a = kGgtt; a < kGgttEnd; a += 4096)
+        ASSERT_EQ(0xdead0001u, gpu_ggtt(a)) << std::hex << a;
+    EXPECT_EQ(0u, gpu_reg(0xd84) & 1);  // asleep again
+    EXPECT_EQ(0u, gpu_reg(0x130044) & 1);
+    EXPECT_EQ(0u, gpu_reg(0xd88) & 1);
+}
+
+TEST_F(Gt, SetsUpTheEngine) {
+    ASSERT_EQ(0, start());
+    EXPECT_EQ(0x00030907u, gpu_reg(0x40e0));  // what Linux writes here
+    EXPECT_EQ(0x3b2b1b0bu, gpu_reg(0x40e4));
+    EXPECT_EQ(0x09u, gpu_reg(0xc800));
+    EXPECT_EQ(0x30u, gpu_reg(0xc804));
+    EXPECT_EQ(0x3bu, gpu_reg(0xc808));
+    EXPECT_EQ(0x30u, gpu_reg(0xc80c));
+    EXPECT_EQ(0x37u, gpu_reg(0xc8fc));
+    EXPECT_EQ(0x00300010u, gpu_reg(0xb020));
+    EXPECT_EQ(0x00300030u, gpu_reg(0xb024));
+    EXPECT_EQ(0x00100030u, gpu_reg(0xb09c));
+    EXPECT_EQ(0x8000u, gpu_reg(0x229c) & 0x8000);
+    EXPECT_EQ(0xffffffffu, gpu_reg(0x20a8));  // no interrupts
+}
+
+// What the machine's UHD 620 says of itself: one slice, 3 x 8 EUs, all on.
+TEST_F(Gt, AsksForAllEus) {
+    ASSERT_EQ(0, start());
+    User u(gt);
+    u.store(kVa + 4096, 1);
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_EQ(0x80000088u, gpu_reg(0x20c8));
+}
+
+TEST_F(Gt, ContextGetsItsWorkarounds) {
+    ASSERT_EQ(0, start());
+    User u(gt);
+    u.store(kVa + 4096, 1);
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_EQ(0x21002100u, gpu_reg(0x7014));
+    EXPECT_EQ(0x80308030u, gpu_reg(0x7300));
+    EXPECT_EQ(0x00070004u, gpu_reg(0x2580));
+    // The switch batch saved L3SQCREG4, changed it, and put it back.
+    EXPECT_EQ(1u << 21, gpu_reg(0xb118));
+}
+
+TEST_F(Gt, Selftest) {
+    ASSERT_EQ(0, start());
+    EXPECT_EQ(0, xi_gt_selftest(gt, true));
+    EXPECT_STREQ("GPU test: passed", gpu_log());
+}
+
+TEST_F(Gt, SelftestOnADeadEngine) {
+    ASSERT_EQ(0, start(GPU_DEAF));
+    EXPECT_EQ(ETIMEDOUT, xi_gt_selftest(gt, true));
+    EXPECT_STREQ("GPU test: FAILED", gpu_log());
+    stop();
+    EXPECT_EQ(before, xdrm_test_allocations());
+}
+
+}  // namespace
