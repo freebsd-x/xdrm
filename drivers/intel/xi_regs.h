@@ -117,6 +117,24 @@
 #define   XI_PW1_ON		(1u << 28)
 #define   XI_PW2_ON		(1u << 30)
 
+/*
+ * The panel's light: switched by the panel power sequencer, its brightness a
+ * PWM signal. Both are in the south display. (From Cannon Point on the PWM's
+ * registers are others.)
+ */
+#define XI_PP_STATUS		0xc7200
+#define   XI_PP_ON		(1u << 31)
+#define XI_PP_CONTROL		0xc7204
+#define   XI_PP_LIGHT		(1u << 2)
+#define   XI_PP_POWER		(1u << 0)
+#define XI_PP_OFF_DELAYS	0xc720c
+#define   XI_PP_LIGHT_OFF(v)	((v) & 0x1fff)		/* 100 us */
+#define XI_PWM_CTL1		0xc8250
+#define   XI_PWM_ENABLE		(1u << 31)
+#define XI_PWM_CTL2		0xc8254
+#define   XI_PWM_PERIOD(v)	((v) >> 16)
+#define   XI_PWM_DUTY(v)	((v) & 0xffff)
+
 /* The GGTT: 8-byte entries in the upper half of BAR 0. */
 #define XI_MMIO_SIZE		0x800000u
 #define   XI_PTE_PRESENT	1u

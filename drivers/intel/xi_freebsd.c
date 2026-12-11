@@ -20,9 +20,12 @@
 #include <machine/bus.h>
 #include <machine/resource.h>
 
+#include <dev/backlight/backlight.h>
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
 #include <dev/vt/vt.h>
+
+#include "backlight_if.h"
 
 #include "xi_drv.h"
 #include "xi_regs.h"
@@ -33,6 +36,7 @@ struct xi_softc {
 	struct resource *bar;
 	int rid;
 	struct xdrm_device *dev;
+	struct cdev *light;		/* /dev/backlight */
 };
 
 static const char *const native_drivers[] = {
@@ -156,6 +160,13 @@ xi_attach(device_t dev)
 	hw.console_restore = console_restore;
 	hw.hw_cursor = true;
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.hw_cursor", &hw.hw_cursor);
+	/*
+	 * Sunrise Point's PWM, found with Sky Lake and Kaby Lake. (Later ones
+	 * can come with Cannon Point: those are left alone.)
+	 */
+	hw.pch_pwm = pci_get_device(dev) >> 8 == 0x19 ||
+	    pci_get_device(dev) >> 8 == 0x59;
+	TUNABLE_BOOL_FETCH("hw.xdrm_intel.backlight", &hw.pch_pwm);
 	error = xi_create(&hw, &sc->dev, &why);
 	if (error != 0) {
 		device_printf(dev, "cannot take over the screen: %s\n",
@@ -168,6 +179,8 @@ xi_attach(device_t dev)
 		sc->dev = NULL;
 		goto fail;
 	}
+	if (xi_brightness(sc->dev) >= 0)
+		sc->light = backlight_register("intel_backlight", dev);
 	return (0);
 fail:
 	bus_release_resource(dev, SYS_RES_MEMORY, sc->rid, sc->bar);
@@ -183,6 +196,9 @@ xi_detach(device_t dev)
 	if (sc->dev != NULL) {
 		if (xdrm_device_busy(sc->dev))
 			return (EBUSY);
+		if (sc->light != NULL)
+			backlight_destroy(sc->light);
+		sc->light = NULL;
 		xdrm_device_unregister(sc->dev);
 		xdrm_device_free(sc->dev);
 		sc->dev = NULL;
@@ -201,11 +217,45 @@ xi_suspend(device_t dev)
 	return (EOPNOTSUPP);	/* nothing could set the mode again */
 }
 
+static int
+xi_light_get(device_t dev, struct backlight_props *props)
+{
+	struct xi_softc *sc = device_get_softc(dev);
+	int percent = xi_brightness(sc->dev);
+
+	if (percent < 0)
+		return (ENXIO);
+	props->brightness = (uint32_t)percent;
+	props->nlevels = 0;
+	return (0);
+}
+
+static int
+xi_light_set(device_t dev, struct backlight_props *props)
+{
+	struct xi_softc *sc = device_get_softc(dev);
+
+	return (xi_set_brightness(sc->dev, props->brightness));
+}
+
+static int
+xi_light_info(device_t dev, struct backlight_info *info)
+{
+
+	(void)dev;
+	info->type = BACKLIGHT_TYPE_PANEL;
+	strlcpy(info->name, "Intel panel", sizeof(info->name));
+	return (0);
+}
+
 static device_method_t xi_methods[] = {
 	DEVMETHOD(device_probe, xi_probe),
 	DEVMETHOD(device_attach, xi_attach),
 	DEVMETHOD(device_detach, xi_detach),
 	DEVMETHOD(device_suspend, xi_suspend),
+	DEVMETHOD(backlight_get_status, xi_light_get),
+	DEVMETHOD(backlight_update_status, xi_light_set),
+	DEVMETHOD(backlight_get_info, xi_light_info),
 	DEVMETHOD_END
 };
 
@@ -216,4 +266,5 @@ static driver_t xi_pci_driver = {
 
 DRIVER_MODULE(xdrm_intel, vgapci, xi_pci_driver, NULL, NULL);
 MODULE_DEPEND(xdrm_intel, xdrm, 1, 1, 1);
+MODULE_DEPEND(xdrm_intel, backlight, 1, 1, 1);
 MODULE_VERSION(xdrm_intel, 1);

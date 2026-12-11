@@ -33,6 +33,7 @@ static uint64_t last_frame;	/* vblanks handled */
 static uint64_t ggtt_size;
 static bool hw_cursor;
 static int drift_ppm;
+static uint64_t unlit;		/* when the light went out */
 static unsigned restores, writes, bad;
 
 static uint64_t
@@ -111,6 +112,12 @@ sim_reset(void)
 	regs[0x70188 / 4] = SIM_W * 4 / 64;
 	regs[0x70190 / 4] = ((SIM_H - 1u) << 16) | (SIM_W - 1);
 	regs[0x7019c / 4] = FW_SURF;
+	regs[0xc7200 / 4] = 0x80000008;
+	regs[0xc7204 / 4] = 7;
+	regs[0xc720c / 4] = 0x01f40014;	/* light off 2 ms */
+	regs[0xc8250 / 4] = 0x80000000;
+	regs[0xc8254 / 4] = (uint32_t)SIM_LIGHT_MAX << 16 | SIM_LIGHT_MAX;
+	unlit = 0;
 	/* All of the display buffer to the plane; watermarks 0..7. */
 	regs[0x7027c / 4] = 891u << 16;
 	for (unsigned l = 0; l < 8; l++)
@@ -205,6 +212,31 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		carmed.pos = regs[0x70088 / 4];
 		carmed.base = val;
 		return;
+	case 0xc7204:
+		/* Only the light; and only with its PWM running. */
+		if ((val ^ regs[reg / 4]) & ~4u ||
+		    ((val & 4) && !(regs[0xc8250 / 4] & 0x80000000)))
+			bad++;
+		if (!(val & 4))
+			unlit = xdrm_test_now();
+		regs[reg / 4] = val;
+		return;
+	case 0xc8250:
+		if ((val ^ regs[reg / 4]) & 0x7fffffff)
+			bad++;
+		/* Off only when the light has been, for as long as it needs. */
+		if (!(val & 0x80000000) && ((regs[0xc7204 / 4] & 4) ||
+		    xdrm_test_now() - unlit < 2000000))
+			bad++;
+		regs[reg / 4] = val;
+		return;
+	case 0xc8254:
+		if (val >> 16 != SIM_LIGHT_MAX || (val & 0xffff) > SIM_LIGHT_MAX)
+			bad++;
+		/* The duty does not take while the PWM is off. */
+		regs[reg / 4] = regs[0xc8250 / 4] & 0x80000000 ? val :
+		    val & 0xffff0000;
+		return;
 	case 0x7017c:
 		regs[reg / 4] = val;
 		/* Not while the plane still reads into those blocks. */
@@ -267,6 +299,7 @@ sim_create(const char **why)
 	hw.ggtt_size = ggtt_size;
 	hw.console_restore = sim_console;
 	hw.hw_cursor = hw_cursor;
+	hw.pch_pwm = true;
 	error = xi_create(&hw, &dev, why);
 	xdrm_test_set_device(error == 0 ? dev : NULL);
 	return (error);
@@ -339,6 +372,15 @@ sim_pixel(uint32_t x, uint32_t y)
 		c = (c & ~(0xffu << i)) | v << i;
 	}
 	return (c);
+}
+
+unsigned
+sim_light(void)
+{
+
+	if (!(regs[0xc7204 / 4] & 4) || !(regs[0xc8250 / 4] & 0x80000000))
+		return (0);
+	return (regs[0xc8254 / 4] & 0xffff);
 }
 
 uint32_t sim_surface(void) { catch_up(); return (shown.surf); }

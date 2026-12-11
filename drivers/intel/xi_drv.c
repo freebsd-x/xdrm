@@ -16,8 +16,10 @@
  * is, which keeps the core's software vblank in step with it.
  *
  * Turning the display off gives the plane back to the firmware's
- * framebuffer, which is the console's. (The panel itself stays on: panel
- * power is a later step.) Register use follows Linux's i915 (MIT).
+ * framebuffer, which is the console's; so does a client that gives up
+ * being master, as on a VT switch. DPMS off turns the panel's light off.
+ * (The panel's power and its link stay on: to turn those on again takes
+ * link training, a later step.) Register use follows Linux's i915 (MIT).
  */
 #include "xi_drv.h"
 #include "xi_readout.h"
@@ -63,6 +65,11 @@ struct xi {
 	bool wm_ready;		/* watermarks suit a whole panel */
 	bool cursor_ready;	/* it has display buffer space */
 	bool cursor_on;
+	struct {
+		bool ours;	/* a light we know how to switch */
+		bool off;
+		uint32_t period, duty;
+	} light;
 	uint64_t line_ps;	/* one scanline, picoseconds */
 };
 
@@ -178,6 +185,100 @@ early_in_frame(struct xi *x)
 			break;
 		x->hw.delay_us(x->hw.arg, 500);
 	}
+}
+
+/* ── The panel's light ───────────────────────────────────────────────── */
+
+/* Take it over, if it is lit in the way we know. */
+static void
+light_init(struct xi *x)
+{
+	uint32_t pp = rd(x, XI_PP_CONTROL), pwm = rd(x, XI_PWM_CTL2);
+
+	if (!x->hw.pch_pwm || x->p.trans != XI_TRANS_EDP ||
+	    (rd(x, XI_PP_STATUS) & XI_PP_ON) == 0 ||
+	    (pp & (XI_PP_POWER | XI_PP_LIGHT)) != (XI_PP_POWER | XI_PP_LIGHT) ||
+	    (rd(x, XI_PWM_CTL1) & XI_PWM_ENABLE) == 0 ||
+	    XI_PWM_PERIOD(pwm) < 200 || XI_PWM_DUTY(pwm) > XI_PWM_PERIOD(pwm))
+		return;
+	x->light.ours = true;
+	x->light.period = XI_PWM_PERIOD(pwm);
+	x->light.duty = XI_PWM_DUTY(pwm);
+}
+
+static void
+light_duty(struct xi *x)
+{
+
+	wr(x, XI_PWM_CTL2, x->light.period << 16 | x->light.duty);
+}
+
+static void
+light_off(struct xi *x)
+{
+
+	if (!x->light.ours || x->light.off)
+		return;
+	x->light.off = true;
+	wr(x, XI_PP_CONTROL, rd(x, XI_PP_CONTROL) & ~XI_PP_LIGHT);
+	x->hw.delay_us(x->hw.arg,
+	    (XI_PP_LIGHT_OFF(rd(x, XI_PP_OFF_DELAYS)) + 10) * 100);
+	wr(x, XI_PWM_CTL1, rd(x, XI_PWM_CTL1) & ~XI_PWM_ENABLE);
+}
+
+static void
+light_on(struct xi *x)
+{
+
+	if (!x->light.off)
+		return;
+	x->light.off = false;
+	wr(x, XI_PWM_CTL1, rd(x, XI_PWM_CTL1) | XI_PWM_ENABLE);
+	light_duty(x);		/* does not take while the PWM is off */
+	(void)rd(x, XI_PWM_CTL2);
+	x->hw.delay_us(x->hw.arg, 1000);
+	wr(x, XI_PP_CONTROL, rd(x, XI_PP_CONTROL) | XI_PP_LIGHT);
+}
+
+/* The least is still enough to see by. */
+static uint32_t
+light_min(const struct xi *x)
+{
+
+	return (x->light.period / 50);
+}
+
+int
+xi_brightness(struct xdrm_device *dev)
+{
+	struct xi *x = dev->priv;
+	uint32_t min = light_min(x), range = x->light.period - min;
+	int percent = -1;
+
+	xdrm_lock_lock(dev->lock);
+	if (x->light.ours)
+		percent = x->light.duty <= min ? 0 :
+		    (int)(((x->light.duty - min) * 100 + range / 2) / range);
+	xdrm_lock_unlock(dev->lock);
+	return (percent);
+}
+
+int
+xi_set_brightness(struct xdrm_device *dev, unsigned percent)
+{
+	struct xi *x = dev->priv;
+	uint32_t min = light_min(x), range = x->light.period - min;
+
+	if (!x->light.ours)
+		return (ENXIO);
+	if (percent > 100)
+		percent = 100;
+	xdrm_lock_lock(dev->lock);
+	x->light.duty = min + (range * percent + 50) / 100;
+	if (!x->light.off)
+		light_duty(x);
+	xdrm_lock_unlock(dev->lock);
+	return (0);
 }
 
 /* ── The firmware's scaling ──────────────────────────────────────────── */
@@ -381,6 +482,7 @@ show_firmware(struct xi *x)
 		slot_clear(&x->surf[i]);
 	for (i = 0; i < CUR_SLOTS; i++)
 		slot_clear(&x->cur[i]);
+	light_on(x);
 	if (x->hw.console_restore != NULL)
 		x->hw.console_restore(x->hw.arg);
 }
@@ -434,27 +536,59 @@ xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 	return (0);
 }
 
+/* st: what changed, or NULL for all of it. */
 static void
-xi_commit(struct xdrm_device *dev, struct xdrm_atomic_state *st)
+show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 {
 	struct xi *x = dev->priv;
-	bool first;
+	const struct xdrm_crtc_state *cs = x->crtc->state;
+	bool first, all;
 
-	if (!x->crtc->state->active) {
+	if (dev->master == NULL)
+		return;		/* the screen is the console's */
+	if (cs->enable && !cs->active && x->showing && x->light.ours) {
+		light_off(x);
+		return;
+	}
+	if (!cs->active) {
 		show_firmware(x);
 		return;
 	}
 	first = !x->showing;
+	/* What changed in the dark was not shown. */
+	all = first || x->light.off || st == NULL;
 	x->showing = true;
 	if (first && x->p.fit && !x->wm_ready)
 		raise_watermark(x);
 	if (first && x->cursor != NULL && !x->cursor_ready)
 		cursor_make_space(x);
-	if (first || st->planes[x->primary->index] != NULL)
+	if (all || st->planes[x->primary->index] != NULL)
 		show_primary(x, x->primary->state, first);
 	if (x->cursor != NULL &&
-	    (first || st->planes[x->cursor->index] != NULL))
+	    (all || st->planes[x->cursor->index] != NULL))
 		show_cursor(x);
+	if (x->light.off) {
+		wait_frame(x);
+		light_on(x);
+	}
+}
+
+static void
+xi_commit(struct xdrm_device *dev, struct xdrm_atomic_state *st)
+{
+
+	show(dev, st);
+}
+
+/* Without a master nobody draws: on a VT switch, say. */
+static void
+xi_master(struct xdrm_device *dev, bool there)
+{
+
+	if (there)
+		show(dev, NULL);
+	else
+		show_firmware(dev->priv);
 }
 
 static void
@@ -477,6 +611,7 @@ static const struct xdrm_driver xi_driver = {
 	.patchlevel = 0,
 	.atomic_check = xi_check,
 	.atomic_commit = xi_commit,
+	.master_changed = xi_master,
 	.vblank_elapsed = xi_vblank_elapsed,
 	.release = xi_release,
 };
@@ -549,6 +684,7 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 		x->fw.ps_size = rd(x, XI_PS_WIN_SZ(pipe, 0));
 	}
 	edp = x->p.trans == XI_TRANS_EDP;
+	light_init(x);
 
 	dev = xdrm_device_alloc(&xi_driver, x);
 	if (dev == NULL) {

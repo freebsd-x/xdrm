@@ -14,6 +14,11 @@
 #include "../os/user/xdrm_test.h"
 #include "xi_sim.h"
 
+extern "C" {  // xi_drv.h, which is not for C++ with libdrm's headers
+int xi_brightness(struct xdrm_device*);
+int xi_set_brightness(struct xdrm_device*, unsigned percent);
+}
+
 namespace {
 
 constexpr uint64_t kFrame = 16666667;
@@ -99,6 +104,17 @@ protected:
             drmHandleEvent(fd, &ctx);
         }
         return g_event.n == 1;
+    }
+    int dpms(uint64_t v) {
+        drmModeObjectProperties* ps = drmModeObjectGetProperties(fd, conn, DRM_MODE_OBJECT_CONNECTOR);
+        uint32_t id = 0;
+        for (uint32_t i = 0; i < ps->count_props; i++) {
+            drmModePropertyRes* p = drmModeGetProperty(fd, ps->props[i]);
+            if (std::string(p->name) == "DPMS") id = p->prop_id;
+            drmModeFreeProperty(p);
+        }
+        drmModeFreeObjectProperties(ps);
+        return drmModeConnectorSetProperty(fd, conn, id, v);
     }
     void frames(int n) { xdrm_test_advance(n * kFrame); }
 };
@@ -334,21 +350,105 @@ TEST_F(Intel, TurnsTheFirmwaresScalingOff) {
 
 TEST_F(Intel, DpmsOffAndOn) {
     start();
-    ASSERT_EQ(0, on(screenful(0x55)));
-    drmModeObjectProperties* ps = drmModeObjectGetProperties(fd, conn, DRM_MODE_OBJECT_CONNECTOR);
-    uint32_t dpms = 0;
-    for (uint32_t i = 0; i < ps->count_props; i++) {
-        drmModePropertyRes* p = drmModeGetProperty(fd, ps->props[i]);
-        if (std::string(p->name) == "DPMS") dpms = p->prop_id;
-        drmModeFreeProperty(p);
-    }
-    drmModeFreeObjectProperties(ps);
-    ASSERT_EQ(0, drmModeConnectorSetProperty(fd, conn, dpms, DRM_MODE_DPMS_OFF));
-    frames(1);
-    EXPECT_NE(0x55u, sim_pixel(0, 0));
-    ASSERT_EQ(0, drmModeConnectorSetProperty(fd, conn, dpms, DRM_MODE_DPMS_ON));
+    Dumb d = screenful(0x55), other = screenful(0x66);
+    ASSERT_EQ(0, on(d));
+    EXPECT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+    EXPECT_EQ(0u, sim_light());
+    frames(5);
+    EXPECT_EQ(0u, sim_light());
+    EXPECT_EQ(0u, sim_console_restores()) << "dark, not the console";
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
+    EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
     frames(1);
     EXPECT_EQ(0x55u, sim_pixel(0, 0));
+    // Lit by a mode set too, and not before the new picture is there.
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+    ASSERT_EQ(0, on(other));
+    frames(1);
+    EXPECT_EQ(0x66u, sim_pixel(0, 0));
+    EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
+}
+
+TEST_F(Intel, NobodyIsLeftInTheDark) {
+    start();
+    ASSERT_EQ(0, on(screenful(0x55)));
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+    EXPECT_EQ(0u, sim_light());
+    xdrm_test_close(fd);  // the client died
+    fd = -1;
+    EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+}
+
+TEST_F(Intel, Brightness) {
+    start();
+    xdrm_device* dev = xdrm_test_device();
+    EXPECT_EQ(100, xi_brightness(dev));
+    for (int p = 0; p <= 100; p++) {
+        ASSERT_EQ(0, xi_set_brightness(dev, p));
+        ASSERT_EQ(p, xi_brightness(dev));
+    }
+    EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
+    xi_set_brightness(dev, 0);
+    EXPECT_EQ(SIM_LIGHT_MAX / 50u, sim_light()) << "never quite dark";
+    // Set in the dark, it counts once there is light.
+    ASSERT_EQ(0, on(screenful(1)));
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+    EXPECT_EQ(0, xi_set_brightness(dev, 50));
+    EXPECT_EQ(0u, sim_light());
+    EXPECT_EQ(50, xi_brightness(dev));
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
+    EXPECT_EQ(3825u, sim_light());
+}
+
+// A light that is off, or done some other way: not ours.
+TEST_F(Intel, LeavesAStrangeLightAlone) {
+    for (auto [reg, val] : {std::pair{0xc8250u, 0u}, {0xc7204u, 3u}, {0xc7200u, 0u}, {0xc8254u, 0u}}) {
+        sim_reset();
+        sim_set_reg(reg, val);
+        start();
+        EXPECT_EQ(-1, xi_brightness(xdrm_test_device()));
+        EXPECT_NE(0, xi_set_brightness(xdrm_test_device(), 50));
+        ASSERT_EQ(0, on(screenful(0x55)));
+        ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+        EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+        ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
+        frames(1);
+        EXPECT_EQ(0x55u, sim_pixel(0, 0));
+        EXPECT_EQ(val, sim_reg(reg));
+        xdrm_test_close(fd);
+        fd = -1;
+        xdrm_test_destroy_device();
+        created = false;
+    }
+}
+
+// What a VT switch does: the console's picture while nobody is master.
+TEST_F(Intel, AVtSwitchShowsTheConsole) {
+    start();
+    Dumb d = screenful(0x55);
+    ASSERT_EQ(0, on(d));
+    frames(1);
+    for (int dark = 0; dark < 2; dark++) {
+        if (dark) ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+        ASSERT_EQ(0, drmDropMaster(fd));
+        frames(1);
+        EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+        EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
+        EXPECT_EQ(unsigned(dark + 1), sim_console_restores());
+        // Somebody has a look at the device meanwhile.
+        int other = xdrm_test_open();
+        EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+        xdrm_test_close(other);
+        ASSERT_EQ(0, drmSetMaster(fd));
+        if (dark) ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
+        frames(1);
+        EXPECT_EQ(0x55u, sim_pixel(0, 0));
+    }
+    Dumb e = screenful(0x77);
+    ASSERT_EQ(0, flip(e));
+    ASSERT_TRUE(waitFlip());
+    EXPECT_EQ(0x77u, sim_pixel(0, 0));
 }
 
 TEST_F(Intel, DoesNotTakeWhatItCannotKeep) {

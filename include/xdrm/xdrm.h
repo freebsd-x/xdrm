@@ -262,6 +262,12 @@ struct xdrm_driver {
 	 * in step with the screen. Called after a commit, event_lock held.
 	 */
 	uint64_t (*vblank_elapsed)(struct xdrm_device *dev, struct xdrm_crtc *c);
+	/*
+	 * Optional: the master gave it up or is gone, or a client asked to be
+	 * it (again). Not called for one that is master by opening the device:
+	 * it may only be looking. dev->lock held.
+	 */
+	void (*master_changed)(struct xdrm_device *dev, bool there);
 	/* Optional: DIRTYFB on a visible framebuffer (rects clipped by caller). */
 	void (*dirty)(struct xdrm_device *dev, struct xdrm_framebuffer *fb,
 	    const struct drm_clip_rect *clips, unsigned nclips);

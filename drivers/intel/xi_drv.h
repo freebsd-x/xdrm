@@ -26,6 +26,7 @@ struct xi_hw {
 	/* The screen is the console's again: repaint it. Optional. */
 	void (*console_restore)(void *arg);
 	bool hw_cursor;
+	bool pch_pwm;			/* its south display has XI_PWM_* */
 };
 
 /*
@@ -35,6 +36,13 @@ struct xi_hw {
  */
 int xi_create(const struct xi_hw *hw, struct xdrm_device **out,
     const char **why);
+
+/*
+ * The panel's brightness, 0 to 100: at 0 it can still be read. Off is the
+ * display's business. -1 / ENXIO if it is not ours to change.
+ */
+int xi_brightness(struct xdrm_device *dev);
+int xi_set_brightness(struct xdrm_device *dev, unsigned percent);
 
 #ifdef __cplusplus
 }

@@ -28,6 +28,7 @@ int xdrm_test_fb_device(const struct xdrm_test_screen *s);
 /* Use this device (made by the test) instead. */
 struct xdrm_device;
 void xdrm_test_set_device(struct xdrm_device *d);
+struct xdrm_device *xdrm_test_device(void);
 /* How often xdrm_fb gave the screen back to the console. */
 unsigned xdrm_test_console_restores(void);
 void xdrm_test_destroy_device(void);

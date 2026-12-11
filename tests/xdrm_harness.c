@@ -62,6 +62,13 @@ xdrm_test_set_device(struct xdrm_device *d)
 	dev = d;
 }
 
+struct xdrm_device *
+xdrm_test_device(void)
+{
+
+	return (dev);
+}
+
 unsigned
 xdrm_test_console_restores(void)
 {

@@ -56,8 +56,11 @@ xdrm_file_close(struct xdrm_file *f)
 	}
 	xdrm_gem_file_release(f);
 	xdrm_file_events_release(f);
-	if (dev->master == f)
+	if (dev->master == f) {
 		dev->master = NULL;
+		if (dev->driver->master_changed != NULL)
+			dev->driver->master_changed(dev, false);
+	}
 	TAILQ_REMOVE(&dev->files, f, link);
 	dev->nfiles--;
 	xdrm_run_cleanup(dev);
@@ -211,16 +214,22 @@ ioctl_set_master(struct xdrm_file *f, void *data)
 	dev->master = f;
 	f->was_master = true;
 	f->authenticated = true;
+	if (dev->driver->master_changed != NULL)
+		dev->driver->master_changed(dev, true);
 	return (0);
 }
 
 static int
 ioctl_drop_master(struct xdrm_file *f, void *data)
 {
+	struct xdrm_device *dev = f->dev;
+
 	(void)data;
-	if (f->dev->master != f)
+	if (dev->master != f)
 		return (EINVAL);
-	f->dev->master = NULL;
+	dev->master = NULL;
+	if (dev->driver->master_changed != NULL)
+		dev->driver->master_changed(dev, false);
 	return (0);
 }
 

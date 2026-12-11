@@ -4,7 +4,7 @@ X=	${.CURDIR}/../..
 
 KMOD=	xdrm_intel
 SRCS=	xi_readout.c xi_drv.c xi_freebsd.c \
-	device_if.h bus_if.h pci_if.h opt_syscons.h opt_splash.h opt_teken.h
+	device_if.h bus_if.h pci_if.h backlight_if.h opt_syscons.h opt_splash.h opt_teken.h
 
 CFLAGS+= -I${X}/include -I${X}/contrib -I${X}/compat -I${X}/drivers/intel
 

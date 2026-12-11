@@ -124,8 +124,9 @@ TEST_F(IntelDesktop, SleepAndWake) {
     untilFlip();
     EXPECT_TRUE(drm->setDpms(false));
     xdrm_test_advance(50'000'000);
-    EXPECT_NE(want(9, 7, 7), sim_pixel(7, 7));
+    EXPECT_EQ(0u, sim_light());
     EXPECT_TRUE(drm->setDpms(true));
+    EXPECT_NE(0u, sim_light());
     xdrm_test_advance(50'000'000);
     drm->handleEvent();
     EXPECT_EQ(want(9, 7, 7), sim_pixel(7, 7));
