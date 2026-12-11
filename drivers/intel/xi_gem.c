@@ -7,12 +7,15 @@
  * addresses of its buffers itself ("softpin"); each context has an address
  * space of its own.
  *
- * EXECBUFFER2 waits for its batch: when it returns, all is done. So nothing
- * is ever busy, as far as a file can tell.
+ * EXECBUFFER2 queues its batch. All files' go into one queue, and a thread
+ * runs them one after the other: so one that uses what another drew comes
+ * after it, if it was asked for after it. Batches are numbered as they come
+ * (dev->gpu_queued); what has to wait for one waits for its number
+ * (dev->gpu_done).
  *
- * Locks: gpu->lock, for all in here and for the engine, then dev->lock. The
- * ioctls come with the latter: enter() makes it both. The engine runs with
- * gpu->lock only, so the display goes on.
+ * Locks: gpu->lock, for all in here, then dev->lock, for the queue. The
+ * ioctls come with the latter: enter() makes it both. The thread takes only
+ * dev->lock, and no lock to run one: so it can be waited for with both.
  */
 #include "xi_gem.h"
 
@@ -22,16 +25,27 @@
 #define MAX_CONTEXTS	64	/* per file */
 #define MAX_FENCES	4096	/* per batch */
 #define MAX_OBJECTS	16384	/* per batch */
+#define MAX_QUEUED	4	/* per file */
 #define BATCH_MS	5000
 #define RENDER_CLOCK	12000000	/* Hz */
 #define REG_TIMESTAMP	0x2358
 
 struct gpu {
+	struct xdrm_device *dev;
 	struct xi_gt *gt;
 	struct xdrm_lock *lock;
 	unsigned chip, rev;
 	uint64_t serial;	/* of the batch */
 	LIST_HEAD(, client) clients;
+	TAILQ_HEAD(, binding) going;
+	struct xdrm_worker *worker;
+	STAILQ_HEAD(, job) jobs;	/* dev->lock */
+};
+
+struct job {
+	STAILQ_ENTRY(job) link;
+	struct context *c;
+	uint64_t start, batch;
 };
 
 /* A buffer at an address. Holds a reference to it. */
@@ -40,6 +54,13 @@ struct binding {
 	uint64_t va, size;
 	struct xdrm_gem *gem;
 	uint64_t used;		/* by this batch */
+	/* No longer wanted, on gpu->going. The GPU may still be using it: when
+	 * batch `until` is done, what is there is unmapped, and after the
+	 * ones that may have looked before that, it can be let go of. */
+	TAILQ_ENTRY(binding) going;
+	struct context *c;
+	bool gone, unmapped;
+	uint64_t until;
 };
 
 RB_HEAD(bindings, binding);
@@ -50,7 +71,8 @@ struct context {
 	struct xi_vm *vm;
 	struct xi_ctx *ctx;
 	struct bindings bound;
-	bool hung, unrecoverable;
+	uint64_t last;		/* batch of it */
+	bool hung, unrecoverable;	/* hung: dev->lock */
 	int64_t priority;
 };
 
@@ -59,6 +81,8 @@ struct client {
 	LIST_HEAD(, context) contexts;
 	unsigned ncontexts;
 	uint32_t next_id;
+	uint64_t recent[MAX_QUEUED];	/* batches; dev->lock */
+	unsigned oldest;
 };
 
 static int
@@ -102,12 +126,37 @@ static void
 unbind(struct gpu *gpu, struct context *c, struct binding *b)
 {
 
-	RB_REMOVE(bindings, &c->bound, b);
-	xi_vm_unmap(c->vm, b->va, b->size / 4096);
-	/* An engine that cannot be stopped may be using it, forever. */
-	if (!xi_gt_lost(gpu->gt))
-		xdrm_gem_put(b->gem);
-	xdrm_free(b);
+	if (b->gone)
+		return;
+	b->gone = true;
+	b->c = c;
+	b->until = c->last;
+	TAILQ_INSERT_TAIL(&gpu->going, b, going);
+}
+
+/* Let go of what the GPU is done with. */
+static void
+reap(struct gpu *gpu, struct xdrm_device *dev)
+{
+	struct binding *b, *next;
+
+	TAILQ_FOREACH_SAFE(b, &gpu->going, going, next) {
+		if (b->until > dev->gpu_done)
+			continue;
+		if (!b->unmapped) {
+			RB_REMOVE(bindings, &b->c->bound, b);
+			xi_vm_unmap(b->c->vm, b->va, b->size / 4096);
+			b->unmapped = true;
+			b->until = b->c->last;
+			if (b->until > dev->gpu_done)
+				continue;
+		}
+		TAILQ_REMOVE(&gpu->going, b, going);
+		/* An engine that cannot be stopped may use it, forever. */
+		if (!xi_gt_lost(gpu->gt))
+			xdrm_gem_put(b->gem);
+		xdrm_free(b);
+	}
 }
 
 static void
@@ -115,9 +164,12 @@ context_free(struct gpu *gpu, struct context *c)
 {
 	struct binding *b;
 
+	/* (Nobody can find it any more.) */
+	(void)xdrm_gpu_wait(gpu->dev, c->last, 0, false);
 	xi_ctx_destroy(c->ctx);
-	while ((b = RB_MIN(bindings, &c->bound)) != NULL)
+	RB_FOREACH(b, bindings, &c->bound)
 		unbind(gpu, c, b);
+	reap(gpu, gpu->dev);
 	xi_vm_destroy(c->vm);
 	xdrm_free(c);
 }
@@ -209,11 +261,11 @@ gem_file_close(struct xdrm_file *f)
 static void
 unbind_everywhere(struct gpu *gpu, struct client *cl, struct xdrm_gem *g)
 {
-	struct binding *b, *next;
+	struct binding *b;
 	struct context *c;
 
 	LIST_FOREACH(c, &cl->contexts, link)
-		RB_FOREACH_SAFE(b, bindings, &c->bound, next)
+		RB_FOREACH(b, bindings, &c->bound)
 			if (b->gem == g)
 				unbind(gpu, c, b);
 }
@@ -226,8 +278,9 @@ gem_handle_close(struct xdrm_file *f, struct xdrm_gem *g)
 
 	if (cl == NULL)
 		return;
-	gpu = enter(f);		/* so no batch is using it */
+	gpu = enter(f);
 	unbind_everywhere(gpu, cl, g);
+	reap(gpu, gpu->dev);
 	leave(gpu);
 }
 
@@ -249,8 +302,11 @@ gem_scanout(struct xdrm_file *f, struct xdrm_gem *g)
 	gpu = enter(f);
 	if (!g->scanout) {
 		g->scanout = true;
+		/* (Nobody can queue one now.) */
+		(void)xdrm_gpu_wait(gpu->dev, g->last_batch, 0, false);
 		LIST_FOREACH(cl, &gpu->clients, link)
 			unbind_everywhere(gpu, cl, g);
+		reap(gpu, gpu->dev);
 		xdrm_mem_flush(xdrm_gem_mem(g));
 	}
 	leave(gpu);
@@ -261,6 +317,7 @@ gem_destroy(struct xdrm_device *dev)
 {
 	struct gpu *gpu = dev->gpu_priv;
 
+	xdrm_worker_destroy(gpu->worker);
 	xi_gt_destroy(gpu->gt);
 	xdrm_lock_destroy(gpu->lock);
 	xdrm_free(gpu);
@@ -448,32 +505,48 @@ address(uint64_t in, uint64_t *va)
 	return ((uint64_t)((int64_t)(in << 16) >> 16) == in);
 }
 
+/* Some binding that has some of these addresses. */
+static struct binding *
+overlap(struct context *c, uint64_t va, uint64_t size)
+{
+	struct binding key, *b, *prev;
+
+	key.va = va;
+	b = RB_NFIND(bindings, &c->bound, &key);
+	prev = b != NULL ? RB_PREV(bindings, &c->bound, b) :
+	    RB_MAX(bindings, &c->bound);
+	if (prev != NULL && prev->va + prev->size > va)
+		return (prev);
+	return (b != NULL && b->va < va + size ? b : NULL);
+}
+
 /* Put g at va, where it stays; what was there goes. */
 static int
 bind(struct gpu *gpu, struct context *c, struct xdrm_gem *g, uint64_t va)
 {
-	struct binding key, *b, *next;
+	struct binding key, *b;
 	int error;
 
 	key.va = va;
 	b = RB_FIND(bindings, &c->bound, &key);
-	if (b != NULL && b->gem == g) {
+	if (b != NULL && b->gem == g && !b->gone) {
 		if (b->used == gpu->serial)
 			return (EINVAL);	/* twice in the list */
 		b->used = gpu->serial;
 		return (0);
 	}
-	/* The first that ends after va.. */
-	b = RB_NFIND(bindings, &c->bound, &key);
-	next = b != NULL ? RB_PREV(bindings, &c->bound, b) :
-	    RB_MAX(bindings, &c->bound);
-	if (next != NULL && next->va + next->size > va)
-		b = next;
-	for (; b != NULL && b->va < va + g->size; b = next) {
-		next = RB_NEXT(bindings, &c->bound, b);
+	if (overlap(c, va, g->size) != NULL) {
+		/* Batches before this one are to see what was there. */
+		error = xdrm_gpu_wait(gpu->dev, c->last, 0, false);
+		if (error != 0)
+			return (error);
+		reap(gpu, gpu->dev);
+	}
+	while ((b = overlap(c, va, g->size)) != NULL) {
 		if (b->used == gpu->serial)
 			return (EINVAL);	/* two at one place */
 		unbind(gpu, c, b);
+		reap(gpu, gpu->dev);
 	}
 	b = xdrm_zalloc(sizeof(*b));
 	if (b == NULL)
@@ -553,9 +626,10 @@ fences_read(struct xdrm_file *f, struct fences *fs, uint64_t n, uint64_t at,
 			return (ENOENT);
 		fs->n++;
 		to->signal = (e.flags & I915_EXEC_FENCE_SIGNAL) != 0;
-		/* Nothing to wait for that could still come: it is there. */
+		/* Queued before, done before: nothing to do. But it has to be
+		 * queued. */
 		if ((e.flags & I915_EXEC_FENCE_WAIT) &&
-		    !xdrm_syncobj_done(to->s, to->point))
+		    !xdrm_syncobj_coming(to->s, to->point))
 			return (EINVAL);
 	}
 	return (0);
@@ -601,13 +675,39 @@ fences_get(struct xdrm_file *f, const struct drm_i915_gem_execbuffer2 *r,
 }
 
 static void
-fences_signal(const struct fences *fs)
+fences_signal(const struct fences *fs, uint64_t batch)
 {
 	uint32_t i;
 
 	for (i = 0; i < fs->n; i++)
 		if (fs->f[i].signal)
-			xdrm_syncobj_signal(fs->f[i].s, fs->f[i].point);
+			xdrm_syncobj_signal(fs->f[i].s, fs->f[i].point,
+			    batch);
+}
+
+/* The thread. */
+static void
+run_jobs(void *arg)
+{
+	struct gpu *gpu = arg;
+	struct xdrm_device *dev = gpu->dev;
+	struct job *j;
+	int error;
+
+	xdrm_lock_lock(dev->lock);
+	while ((j = STAILQ_FIRST(&gpu->jobs)) != NULL) {
+		STAILQ_REMOVE_HEAD(&gpu->jobs, link);
+		xdrm_lock_unlock(dev->lock);
+		error = xi_ctx_run(j->c->ctx, j->start, BATCH_MS);
+		xdrm_lock_lock(dev->lock);
+		if (error != 0)
+			j->c->hung = true;
+		/* Hung or not: nobody is to wait forever. */
+		dev->gpu_done = j->batch;
+		xdrm_wakeup(&dev->syncobjs);
+		xdrm_free(j);
+	}
+	xdrm_lock_unlock(dev->lock);
 }
 
 static int
@@ -616,8 +716,10 @@ ioctl_execbuffer2(struct xdrm_file *f, void *data)
 	struct drm_i915_gem_execbuffer2 *r = data;
 	struct xdrm_device *dev = xdrm_file_device(f);
 	struct drm_i915_gem_exec_object2 *obj;
+	struct client *cl = *xdrm_file_gpu_priv(f);
 	struct xdrm_gem **gems;
 	struct context *c;
+	struct job *job;
 	struct gpu *gpu;
 	uint64_t va, start = 0;
 	uint32_t i, n = r->buffer_count, batch;
@@ -629,14 +731,22 @@ ioctl_execbuffer2(struct xdrm_file *f, void *data)
 	    r->DR1 != 0 || r->DR4 != 0 || n == 0 || n > MAX_OBJECTS ||
 	    r->batch_start_offset % 8 != 0)
 		return (EINVAL);
+	/* Not too far ahead of the GPU. */
+	if (cl != NULL) {
+		error = xdrm_gpu_wait(dev, cl->recent[cl->oldest], 0, true);
+		if (error != 0)
+			return (error);
+	}
 	batch = r->flags & I915_EXEC_BATCH_FIRST ? 0 : n - 1;
 	obj = xdrm_zalloc(n * sizeof(*obj));
 	gems = xdrm_zalloc(n * sizeof(*gems));
-	error = obj == NULL || gems == NULL ? ENOMEM :
+	job = xdrm_zalloc(sizeof(*job));
+	error = obj == NULL || gems == NULL || job == NULL ? ENOMEM :
 	    xdrm_copyin(r->buffers_ptr, obj, n * sizeof(*obj));
 
 	gpu = enter(f);
 	gpu->serial++;
+	reap(gpu, dev);
 	memset(&fs, 0, sizeof(fs));
 	if (error == 0)
 		error = fences_get(f, r, &fs);
@@ -672,45 +782,65 @@ ioctl_execbuffer2(struct xdrm_file *f, void *data)
 		}
 	}
 	if (error == 0) {
-		xdrm_lock_unlock(dev->lock);
-		error = xi_ctx_run(c->ctx, start, BATCH_MS);
-		xdrm_lock_lock(dev->lock);
-		/* Nobody is to wait forever for one that hung. */
-		fences_signal(&fs);
-		if (error != 0) {
-			c->hung = true;
-			error = EIO;
-		}
+		job->c = c;
+		job->start = start;
+		job->batch = ++dev->gpu_queued;
+		c->last = job->batch;
+		cl = client_of(f);
+		cl->recent[cl->oldest] = job->batch;
+		cl->oldest = (cl->oldest + 1) % MAX_QUEUED;
+		for (i = 0; i < n; i++)
+			gems[i]->last_batch = job->batch;
+		fences_signal(&fs, job->batch);
+		STAILQ_INSERT_TAIL(&gpu->jobs, job, link);
+		job = NULL;
+		xdrm_worker_kick(gpu->worker);
 	}
 	for (i = 0; gems != NULL && i < n; i++)
 		if (gems[i] != NULL)
 			xdrm_gem_put(gems[i]);
 	fences_free(&fs);
 	leave(gpu);
+	xdrm_free(job);
 	xdrm_free(gems);
 	xdrm_free(obj);
 	return (error);
 }
 
-/* Batches are done when their ioctl is; another thread's may be under way. */
+/* deadline: 0 for none, 1 not to wait at all. */
 static int
-wait_idle(struct xdrm_file *f, uint32_t handle)
+wait_idle(struct xdrm_file *f, uint32_t handle, uint64_t deadline)
 {
+	struct xdrm_device *dev = xdrm_file_device(f);
 	struct xdrm_gem *g = xdrm_gem_lookup(f, handle);
+	int error;
 
 	if (g == NULL)
 		return (ENOENT);
+	error = xdrm_gpu_wait(dev, g->last_batch, deadline, true);
 	xdrm_gem_put(g);
-	leave(enter(f));
-	return (0);
+	return (error);
 }
 
 static int
 ioctl_wait(struct xdrm_file *f, void *data)
 {
 	struct drm_i915_gem_wait *r = data;
+	uint64_t now = xdrm_now_ns(), end = 0;
+	int error;
 
-	return (r->flags != 0 ? EINVAL : wait_idle(f, r->bo_handle));
+	if (r->flags != 0)
+		return (EINVAL);
+	if (r->timeout_ns == 0)
+		end = 1;
+	else if (r->timeout_ns > 0 && r->timeout_ns < 1ll << 60)
+		end = now + (uint64_t)r->timeout_ns;
+	error = wait_idle(f, r->bo_handle, end);
+	if (error == 0 && end > 1) {
+		now = xdrm_now_ns();
+		r->timeout_ns = end > now ? (int64_t)(end - now) : 0;
+	}
+	return (error);
 }
 
 static int
@@ -718,7 +848,7 @@ ioctl_set_domain(struct xdrm_file *f, void *data)
 {
 	struct drm_i915_gem_set_domain *r = data;
 
-	return (wait_idle(f, r->handle));
+	return (wait_idle(f, r->handle, 0));
 }
 
 static int
@@ -729,8 +859,9 @@ ioctl_busy(struct xdrm_file *f, void *data)
 
 	if (g == NULL)
 		return (ENOENT);
+	/* Written and read by the render engine, or neither. */
+	r->busy = g->last_batch > xdrm_file_device(f)->gpu_done ? 0x10001 : 0;
 	xdrm_gem_put(g);
-	r->busy = 0;
 	return (0);
 }
 
@@ -740,12 +871,26 @@ static int
 ioctl_create(struct xdrm_file *f, void *data)
 {
 	struct drm_i915_gem_create *r = data;
-	uint64_t size;
+	struct xdrm_device *dev = xdrm_file_device(f);
+	struct gpu *gpu;
+	uint64_t size = 0;
 	int error;
 
 	if (r->pad != 0)
 		return (EINVAL);
 	error = xdrm_gem_create(f, r->size, false, &r->handle, &size);
+	if (error == ENOMEM) {
+		/* There may be some that the GPU is about done with. */
+		gpu = enter(f);
+		error = TAILQ_EMPTY(&gpu->going) ? ENOMEM :
+		    xdrm_gpu_wait(dev, dev->gpu_queued, 0, true);
+		if (error == 0) {
+			reap(gpu, dev);
+			error = xdrm_gem_create(f, r->size, false, &r->handle,
+			    &size);
+		}
+		leave(gpu);
+	}
 	r->size = size;
 	return (error);
 }
@@ -1024,7 +1169,16 @@ xi_gem_attach(struct xdrm_device *dev, struct xi_gt *gt, unsigned chip,
 		xdrm_free(gpu);
 		return (ENOMEM);
 	}
+	gpu->dev = dev;
 	gpu->gt = gt;
+	TAILQ_INIT(&gpu->going);
+	STAILQ_INIT(&gpu->jobs);
+	gpu->worker = xdrm_worker_create("xigpu", run_jobs, gpu);
+	if (gpu->worker == NULL) {
+		xdrm_lock_destroy(gpu->lock);
+		xdrm_free(gpu);
+		return (ENOMEM);
+	}
 	LIST_INIT(&gpu->clients);
 	gpu->chip = chip;
 	gpu->rev = rev;

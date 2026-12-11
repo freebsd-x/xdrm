@@ -326,6 +326,36 @@ TEST_F(Gt, SaysWhatItIsUpTo) {
     EXPECT_STREQ("may sle", little);
 }
 
+xi_gt* g_gt;
+int g_reads;
+
+void readWhileItRuns() {
+    xi_gt_timestamp(g_gt);
+    g_reads++;
+}
+
+// Another thread reads the clock and is done, while a batch runs: the GPU is
+// not to sleep for that.
+TEST_F(Gt, DoesNotSleepWhileAnyoneIsAtIt) {
+    ASSERT_EQ(0, start());
+    User u(gt);
+    u.store(kVa + 4096, 3);
+    g_gt = gt;
+    gpu_set_mode(GPU_LONG);  // 30 ms
+    gpu_on_wait(readWhileItRuns);
+    const uint32_t was = sleptMs();
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_GE(g_reads, 1);
+    EXPECT_EQ(was, sleptMs());
+    EXPECT_EQ(3u, u.p[1024]);
+    gpu_on_wait(nullptr);
+    xdrm_test_advance(10'000'000);
+    EXPECT_EQ(0u, gpu_reg(0x130044) & 1);  // but then
+    char line[320];
+    xi_gt_status(gt, line, sizeof(line));
+    EXPECT_NE(nullptr, strstr(line, "may sleep")) << line;
+}
+
 TEST_F(Gt, AskedAgainItWakesUp) {
     ASSERT_EQ(0, start(GPU_WAKES_LATE)) << why;
     User u(gt);
@@ -352,6 +382,8 @@ TEST_F(Gt, NeverWakesUpAgain) {
     User v(gt);
     v.store(kVa + 4096, 2);
     EXPECT_EQ(0, xi_ctx_run(v.ctx, kVa, 100));
+    xdrm_test_advance(20'000'000);
+    EXPECT_EQ(0u, gpu_reg(0x130044) & 1);  // it did not lose count
 }
 
 TEST_F(Gt, NoSleepIfItForgets) {
@@ -491,7 +523,7 @@ TEST_F(Gt, LostWhileRunning) {
     xi_ctx_destroy(ctx);
     xi_vm_destroy(vm);
     stop();
-    EXPECT_EQ(n - 6, xdrm_test_allocations());  // only what the CPU alone had
+    EXPECT_EQ(n - 7, xdrm_test_allocations());  // only what the CPU alone had
 }
 
 TEST_F(Gt, NoRoom) {

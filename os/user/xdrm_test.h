@@ -46,6 +46,11 @@ void xdrm_test_advance(uint64_t ns);	/* fires due timers */
 void xdrm_test_set_privileged(bool root);
 /* Called when something sleeps on what only another process would change. */
 void xdrm_test_on_sleep(void (*fn)(void));
+/* Workers work at the end of each ioctl; if held, only when something sleeps
+ * or work() is called (did they?). */
+void xdrm_test_hold_workers(bool hold);
+bool xdrm_test_work(void);
+void xdrm_test_ioctl_over(void);
 unsigned xdrm_test_wakeups(void);	/* so far */
 unsigned xdrm_test_flushes(void);	/* of memory, so far */
 /* Live allocations of the core (leak checks). */

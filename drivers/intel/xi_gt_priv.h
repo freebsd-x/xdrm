@@ -43,6 +43,8 @@ struct xi_gt {
 	struct xdrm_lock *idle_lock;	/* spin; for what follows */
 	struct xdrm_timer *idle_timer;	/* nothing to do: save power */
 	uint64_t idle_since;
+	struct xdrm_lock *wake_lock;	/* sleep; before idle_lock */
+	unsigned users;
 	bool awake;			/* held so, by us */
 	bool may_sleep;
 	/* So far, for xi_gt_status(). */

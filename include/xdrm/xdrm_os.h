@@ -86,6 +86,16 @@ void xdrm_timer_cancel(struct xdrm_timer *t);			  /* lock held */
 void xdrm_timer_destroy(struct xdrm_timer *t);	/* lock not held; waits */
 
 /*
+ * A thread of its own that calls fn, without locks, some time after each
+ * kick (for several, maybe only once). destroy: after the last.
+ */
+struct xdrm_worker;
+struct xdrm_worker *xdrm_worker_create(const char *name, void (*fn)(void *),
+    void *arg);
+void xdrm_worker_kick(struct xdrm_worker *w);
+void xdrm_worker_destroy(struct xdrm_worker *w);
+
+/*
  * Buffer memory for GEM objects: pageable-but-wired system memory, mapped
  * into the kernel (kva) and mappable by user processes (os glue). The memory
  * lives on while a user mapping exists, even after xdrm_mem_free. With wc,

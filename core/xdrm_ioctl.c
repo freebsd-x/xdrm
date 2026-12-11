@@ -718,6 +718,7 @@ int xdrm_ioctl_conn_setproperty(struct xdrm_file *, void *);
 #define F_MASTER	XDRM_IOCTL_MASTER
 #define F_AUTH		XDRM_IOCTL_AUTH
 #define F_RENDER	XDRM_IOCTL_RENDER
+#define F_SHOWS		(XDRM_IOCTL_MASTER | XDRM_IOCTL_SHOWS)
 
 #define IOCTL(c, fl, f) { c, fl, f, #c }
 
@@ -753,8 +754,8 @@ static const struct xdrm_ioctl_desc ioctls[] = {
 	IOCTL(DRM_IOCTL_CRTC_QUEUE_SEQUENCE, 0, xdrm_ioctl_queue_sequence),
 	IOCTL(DRM_IOCTL_MODE_GETRESOURCES, 0, ioctl_getresources),
 	IOCTL(DRM_IOCTL_MODE_GETCRTC, 0, ioctl_getcrtc),
-	IOCTL(DRM_IOCTL_MODE_SETCRTC, F_MASTER, xdrm_ioctl_setcrtc),
-	IOCTL(DRM_IOCTL_MODE_CURSOR, F_MASTER, xdrm_ioctl_cursor),
+	IOCTL(DRM_IOCTL_MODE_SETCRTC, F_SHOWS, xdrm_ioctl_setcrtc),
+	IOCTL(DRM_IOCTL_MODE_CURSOR, F_SHOWS, xdrm_ioctl_cursor),
 	IOCTL(DRM_IOCTL_MODE_GETGAMMA, 0, ioctl_getgamma),
 	IOCTL(DRM_IOCTL_MODE_SETGAMMA, F_MASTER, ioctl_getgamma),
 	IOCTL(DRM_IOCTL_MODE_GETENCODER, 0, ioctl_getencoder),
@@ -765,24 +766,37 @@ static const struct xdrm_ioctl_desc ioctls[] = {
 	IOCTL(DRM_IOCTL_MODE_GETFB, 0, xdrm_ioctl_getfb),
 	IOCTL(DRM_IOCTL_MODE_ADDFB, 0, xdrm_ioctl_addfb),
 	IOCTL(DRM_IOCTL_MODE_RMFB, 0, xdrm_ioctl_rmfb),
-	IOCTL(DRM_IOCTL_MODE_PAGE_FLIP, F_MASTER, xdrm_ioctl_page_flip),
-	IOCTL(DRM_IOCTL_MODE_DIRTYFB, F_MASTER, xdrm_ioctl_dirtyfb),
+	IOCTL(DRM_IOCTL_MODE_PAGE_FLIP, F_SHOWS, xdrm_ioctl_page_flip),
+	IOCTL(DRM_IOCTL_MODE_DIRTYFB, F_SHOWS, xdrm_ioctl_dirtyfb),
 	IOCTL(DRM_IOCTL_MODE_CREATE_DUMB, 0, xdrm_ioctl_create_dumb),
 	IOCTL(DRM_IOCTL_MODE_MAP_DUMB, 0, xdrm_ioctl_map_dumb),
 	IOCTL(DRM_IOCTL_MODE_DESTROY_DUMB, 0, xdrm_ioctl_destroy_dumb),
 	IOCTL(DRM_IOCTL_MODE_GETPLANERESOURCES, 0, ioctl_getplaneresources),
 	IOCTL(DRM_IOCTL_MODE_GETPLANE, 0, ioctl_getplane),
-	IOCTL(DRM_IOCTL_MODE_SETPLANE, F_MASTER, xdrm_ioctl_setplane),
+	IOCTL(DRM_IOCTL_MODE_SETPLANE, F_SHOWS, xdrm_ioctl_setplane),
 	IOCTL(DRM_IOCTL_MODE_ADDFB2, 0, xdrm_ioctl_addfb2),
 	IOCTL(DRM_IOCTL_MODE_OBJ_GETPROPERTIES, 0, ioctl_obj_getproperties),
-	IOCTL(DRM_IOCTL_MODE_OBJ_SETPROPERTY, F_MASTER, xdrm_ioctl_obj_setproperty),
-	IOCTL(DRM_IOCTL_MODE_CURSOR2, F_MASTER, xdrm_ioctl_cursor2),
-	IOCTL(DRM_IOCTL_MODE_ATOMIC, F_MASTER, xdrm_ioctl_atomic),
+	IOCTL(DRM_IOCTL_MODE_OBJ_SETPROPERTY, F_SHOWS, xdrm_ioctl_obj_setproperty),
+	IOCTL(DRM_IOCTL_MODE_CURSOR2, F_SHOWS, xdrm_ioctl_cursor2),
+	IOCTL(DRM_IOCTL_MODE_ATOMIC, F_SHOWS, xdrm_ioctl_atomic),
 	IOCTL(DRM_IOCTL_MODE_CREATEPROPBLOB, 0, ioctl_createpropblob),
 	IOCTL(DRM_IOCTL_MODE_DESTROYPROPBLOB, 0, ioctl_destroypropblob),
 	IOCTL(DRM_IOCTL_MODE_GETFB2, 0, xdrm_ioctl_getfb2),
 	IOCTL(DRM_IOCTL_MODE_CLOSEFB, 0, xdrm_ioctl_closefb),
 };
+
+/* The GPU is done with all the file may show. */
+static int
+drawn(struct xdrm_file *f)
+{
+	struct xdrm_framebuffer *fb;
+	uint64_t last = 0;
+
+	LIST_FOREACH(fb, &f->fbs, file_link)
+		if (fb->gem[0] != NULL && fb->gem[0]->last_batch > last)
+			last = fb->gem[0]->last_batch;
+	return (xdrm_gpu_wait(f->dev, last, 0, true));
+}
 
 /* Big enough for every argument struct in the table. */
 #define XDRM_IOCTL_BUF	256
@@ -824,7 +838,12 @@ xdrm_ioctl(struct xdrm_file *f, unsigned long cmd, void *data)
 
 	xdrm_lock_lock(dev->lock);
 	xdrm_run_cleanup(dev);
-	if (f->render && !(d->flags & F_RENDER))
+	/* (First: the lock is let go of meanwhile.) */
+	error = (d->flags & XDRM_IOCTL_SHOWS) && xdrm_is_master(f) ?
+	    drawn(f) : 0;
+	if (error != 0)
+		;
+	else if (f->render && !(d->flags & F_RENDER))
 		error = EACCES;
 	else if ((d->flags & F_MASTER) && !xdrm_is_master(f))
 		error = EACCES;

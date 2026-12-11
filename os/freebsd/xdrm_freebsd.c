@@ -31,6 +31,7 @@
 #include <sys/stdarg.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
+#include <sys/taskqueue.h>
 #include <sys/time.h>
 #include <sys/callout.h>
 #include <sys/uio.h>
@@ -127,6 +128,54 @@ xdrm_now_ns(void)
 
 	nanouptime(&ts);	/* CLOCK_MONOTONIC */
 	return ((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec);
+}
+
+struct xdrm_worker {
+	struct taskqueue *tq;
+	struct task task;
+	void (*fn)(void *);
+	void *arg;
+};
+
+static void
+worker_run(void *arg, int pending)
+{
+	struct xdrm_worker *w = arg;
+
+	(void)pending;
+	w->fn(w->arg);
+}
+
+struct xdrm_worker *
+xdrm_worker_create(const char *name, void (*fn)(void *), void *arg)
+{
+	struct xdrm_worker *w = xdrm_zalloc(sizeof(*w));
+
+	w->fn = fn;
+	w->arg = arg;
+	TASK_INIT(&w->task, 0, worker_run, w);
+	w->tq = taskqueue_create(name, M_WAITOK, taskqueue_thread_enqueue,
+	    &w->tq);
+	if (taskqueue_start_threads(&w->tq, 1, PWAIT, "%s", name) != 0) {
+		taskqueue_free(w->tq);
+		xdrm_free(w);
+		return (NULL);
+	}
+	return (w);
+}
+
+void
+xdrm_worker_kick(struct xdrm_worker *w)
+{
+	taskqueue_enqueue(w->tq, &w->task);
+}
+
+void
+xdrm_worker_destroy(struct xdrm_worker *w)
+{
+	taskqueue_drain(w->tq, &w->task);
+	taskqueue_free(w->tq);
+	xdrm_free(w);
 }
 
 int

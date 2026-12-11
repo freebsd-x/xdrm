@@ -104,6 +104,7 @@ struct xdrm_gem {
 					 * draws is for the display */
 	uint32_t tiling, stride;	/* a note for userland (the GPU's) */
 	LIST_ENTRY(xdrm_gem) link;	/* dev->gems */
+	uint64_t last_batch;		/* that uses it */
 };
 
 struct xdrm_framebuffer {
@@ -253,6 +254,7 @@ struct xdrm_ioctl_desc {
 #define XDRM_IOCTL_MASTER	0x1	/* only the current master */
 #define XDRM_IOCTL_AUTH		0x2	/* authenticated clients (or root) */
 #define XDRM_IOCTL_RENDER	0x4	/* on the render node too */
+#define XDRM_IOCTL_SHOWS	0x8	/* what the file drew is to be done */
 	int (*fn)(struct xdrm_file *f, void *data);	/* dev->lock held */
 	const char *name;
 };
@@ -355,6 +357,9 @@ struct xdrm_device {
 	uint64_t gem_bytes, gem_limit;	/* limit 0: none */
 	uint64_t next_mmap_offset, next_gem_id;
 	char syncobjs;			/* (its address: waiting on any) */
+	/* The GPU's batches, in order: how many there were, how many are done.
+	 * Who waits sleeps on syncobjs. (All 0 without a GPU.) */
+	uint64_t gpu_queued, gpu_done;
 	unsigned nexports;		/* files that hold something of ours */
 
 	/* Old states of completed flips, freed at the next ioctl (event_lock). */
@@ -440,9 +445,16 @@ struct xdrm_syncobj;
 struct xdrm_syncobj *xdrm_syncobj_lookup(struct xdrm_file *f,
     uint32_t handle);	/* a reference, or NULL */
 void xdrm_syncobj_put(struct xdrm_syncobj *s);
-/* Point 0: it as a whole, not as a timeline. */
-bool xdrm_syncobj_done(const struct xdrm_syncobj *s, uint64_t point);
-void xdrm_syncobj_signal(struct xdrm_syncobj *s, uint64_t point);
+/* Point 0: it as a whole, not as a timeline. done: it has happened; coming:
+ * it has, or the batch that does it is queued. */
+bool xdrm_syncobj_done(struct xdrm_syncobj *s, uint64_t point);
+bool xdrm_syncobj_coming(struct xdrm_syncobj *s, uint64_t point);
+/* It happens when that many batches are done; 0: now. */
+void xdrm_syncobj_signal(struct xdrm_syncobj *s, uint64_t point,
+    uint64_t batch);
+/* Until that many are. deadline as for xdrm_sleep: ETIMEDOUT after it. */
+int xdrm_gpu_wait(struct xdrm_device *dev, uint64_t batch,
+    uint64_t deadline_ns, bool interruptible);
 
 /* os glue data per file (selinfo etc.) */
 struct xdrm_file_os;

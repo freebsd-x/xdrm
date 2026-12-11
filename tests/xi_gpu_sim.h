@@ -22,6 +22,7 @@ enum { GPU_OK, GPU_ASLEEP, GPU_NO_RESET, GPU_ONLY_FULL_RESET, GPU_DEAF,
 	GPU_NEVER_IDLE,
 	GPU_SLOW,		/* takes 3 ms to start */
 	GPU_SLOW_NO_IRQ,	/* ...and its interrupts get lost */
+	GPU_LONG,		/* 30 ms */
 	GPU_WAKES_LATE,		/* only answers when asked again */
 	GPU_FORGETS };		/* what it was doing, in its sleep */
 
@@ -33,6 +34,7 @@ void gpu_set_gem_limit(uint64_t bytes);
 uint32_t gpu_reg(uint32_t reg);
 uint32_t gpu_peek(uint32_t reg);	/* as the driver would read it */
 void gpu_set_reg(uint32_t reg, uint32_t val);
+void gpu_on_wait(void (*fn)(void));	/* once, when a batch is waited for */
 uint64_t gpu_ggtt(uint32_t addr);	/* the entry for an address */
 unsigned gpu_bad(void);
 const char *gpu_bad_why(void);

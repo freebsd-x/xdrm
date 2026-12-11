@@ -127,6 +127,14 @@ xdrm_fb_create(struct xdrm_file *f, const struct drm_mode_fb_cmd2 *r,
 		xdrm_free(fb);
 		return (EINVAL);
 	}
+	/* A cursor's: there is no other time to wait. (Lets go of the lock.) */
+	error = !internal ? 0 : xdrm_gpu_wait(dev, fb->gem[0]->last_batch, 0,
+	    true);
+	if (error != 0) {
+		xdrm_gem_put(fb->gem[0]);
+		xdrm_free(fb);
+		return (error);
+	}
 	/* (This may let go of the lock.) */
 	if (!internal && dev->gpu != NULL && !fb->gem[0]->wc)
 		dev->gpu->scanout(f, fb->gem[0]);

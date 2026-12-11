@@ -5,9 +5,9 @@
  *
  * Sync objects, sync files, and buffers as files (PRIME's dma-bufs).
  *
- * The GPU's work is done when the ioctl that asked for it returns, so there
- * is no fence here that still has to happen: a sync object has one, which
- * is done, or has none yet; a sync file is always done.
+ * The GPU runs its batches in the order they were queued. So a fence is only
+ * a number: it has happened when so many batches are done (dev->gpu_done).
+ * A sync file is always done: making one waits until it is.
  */
 #include "xdrm_internal.h"
 
@@ -133,11 +133,19 @@ xdrm_is_sync_file(int32_t fd)
 
 /* ── Sync objects ────────────────────────────────────────────────────── */
 
+#define MAX_COMING	16
+
 struct xdrm_syncobj {
 	struct xdrm_device *dev;
 	int refs;
-	bool done;		/* has its fence */
-	uint64_t point;		/* a timeline's latest; 0 for one that is none */
+	bool has;		/* a fence */
+	uint64_t point;		/* a timeline's latest done; 0 for none */
+	/* What is yet to happen, both in order. (One of point 0: it is no
+	 * timeline.) */
+	unsigned n;
+	struct {
+		uint64_t point, batch;
+	} coming[MAX_COMING];
 };
 
 struct xdrm_syncobj *
@@ -161,21 +169,108 @@ xdrm_syncobj_put(struct xdrm_syncobj *s)
 		xdrm_free(s);
 }
 
-bool
-xdrm_syncobj_done(const struct xdrm_syncobj *s, uint64_t point)
+static void
+drop_first(struct xdrm_syncobj *s)
 {
 
-	return (s->done && s->point >= point);
+	s->n--;
+	memmove(&s->coming[0], &s->coming[1], s->n * sizeof(s->coming[0]));
+}
+
+/* Note what has happened meanwhile. */
+static void
+update(struct xdrm_syncobj *s)
+{
+
+	while (s->n > 0 && s->coming[0].batch <= s->dev->gpu_done) {
+		s->point = s->coming[0].point;
+		drop_first(s);
+	}
+}
+
+static uint64_t
+last_point(const struct xdrm_syncobj *s)
+{
+
+	return (s->n > 0 ? s->coming[s->n - 1].point : s->point);
+}
+
+bool
+xdrm_syncobj_coming(struct xdrm_syncobj *s, uint64_t point)
+{
+
+	return (s->has && last_point(s) >= point);
+}
+
+/* The batch that point waits for, if it is coming; 0: none any more. */
+static uint64_t
+batch_of(struct xdrm_syncobj *s, uint64_t point)
+{
+	unsigned i;
+
+	update(s);
+	if (s->n == 0 || (point != 0 && s->point >= point))
+		return (0);
+	for (i = 0; i < s->n - 1; i++)
+		if (point != 0 && s->coming[i].point >= point)
+			break;
+	return (s->coming[i].batch);
+}
+
+bool
+xdrm_syncobj_done(struct xdrm_syncobj *s, uint64_t point)
+{
+
+	return (xdrm_syncobj_coming(s, point) && batch_of(s, point) == 0);
 }
 
 void
-xdrm_syncobj_signal(struct xdrm_syncobj *s, uint64_t point)
+xdrm_syncobj_signal(struct xdrm_syncobj *s, uint64_t point, uint64_t batch)
 {
 
-	s->done = true;
-	if (point == 0 || point > s->point)
+	if (batch <= s->dev->gpu_done)
+		batch = 0;
+	update(s);
+	if (point == 0)		/* instead of what there was */
+		s->n = 0;
+	if (s->n > 0) {
+		/* Never back; and not before what comes before. */
+		if (point < last_point(s))
+			point = last_point(s);
+		if (batch < s->coming[s->n - 1].batch)
+			batch = s->coming[s->n - 1].batch;
+	} else if (point != 0 && point < s->point)
+		point = s->point;
+	s->has = true;
+	if (batch == 0 || point == 0)
 		s->point = point;
+	if (batch != 0) {
+		/* Full: the first one's waiters wait for the second. */
+		if (s->n == MAX_COMING)
+			drop_first(s);
+		s->coming[s->n].point = point;
+		s->coming[s->n++].batch = batch;
+	}
 	xdrm_wakeup(&s->dev->syncobjs);
+}
+
+int
+xdrm_gpu_wait(struct xdrm_device *dev, uint64_t batch, uint64_t deadline_ns,
+    bool interruptible)
+{
+	int error;
+
+	while (dev->gpu_done < batch) {
+		if (deadline_ns != 0 && deadline_ns <= xdrm_now_ns())
+			return (ETIMEDOUT);
+		error = xdrm_sleep(&dev->syncobjs, dev->lock, deadline_ns,
+		    interruptible);
+		if (error == EWOULDBLOCK && deadline_ns != 0)
+			error = 0;	/* look once more */
+		if (error != 0)
+			return (error);
+	}
+	return (0);
 }
 
 static int
@@ -260,7 +355,7 @@ xdrm_ioctl_syncobj_create(struct xdrm_file *f, void *data)
 		return (ENOMEM);
 	s->dev = f->dev;
 	s->refs = 1;
-	s->done = (r->flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0;
+	s->has = (r->flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0;
 	error = handle_new(f, s, &r->handle);
 	xdrm_syncobj_put(s);
 	return (error);
@@ -301,8 +396,10 @@ xdrm_ioctl_syncobj_to_fd(struct xdrm_file *f, void *data)
 	if (s == NULL)
 		return (ENOENT);
 	if (file) {
-		error = xdrm_syncobj_done(s, r->point) ?
-		    xdrm_sync_file_create(&r->fd) : EINVAL;
+		error = !xdrm_syncobj_coming(s, r->point) ? EINVAL :
+		    xdrm_gpu_wait(f->dev, batch_of(s, r->point), 0, true);
+		if (error == 0)
+			error = xdrm_sync_file_create(&r->fd);
 		xdrm_syncobj_put(s);
 		return (error);
 	}
@@ -341,7 +438,7 @@ xdrm_ioctl_syncobj_from_fd(struct xdrm_file *f, void *data)
 			error = 0;
 		xdrm_lock_lock(dev->lock);
 		if (error == 0)
-			xdrm_syncobj_signal(s, r->point);
+			xdrm_syncobj_signal(s, r->point, 0);
 		xdrm_syncobj_put(s);
 		return (error);
 	}
@@ -406,17 +503,20 @@ list_get(struct xdrm_file *f, struct list *l, uint32_t n, uint64_t handles,
 /* until: monotonic ns, 0 or less to only look. */
 static int
 list_wait(struct xdrm_device *dev, struct list *l, int64_t until, bool all,
-    bool submit, uint32_t *first)
+    bool submit, bool coming, uint32_t *first)
 {
 	uint32_t i, n;
 	int error = 0;
 
 	for (;;) {
 		for (i = n = 0; i < l->n; i++) {
-			if (xdrm_syncobj_done(l->s[i], l->points[i])) {
+			bool there = xdrm_syncobj_coming(l->s[i], l->points[i]);
+
+			if (coming ? there : xdrm_syncobj_done(l->s[i],
+			    l->points[i])) {
 				if (n++ == 0)
 					*first = i;
-			} else if (!submit)
+			} else if (!submit && !there)
 				return (EINVAL);
 		}
 		if (n == l->n || (n > 0 && !all))
@@ -448,7 +548,8 @@ do_wait(struct xdrm_file *f, struct drm_syncobj_timeline_wait *r,
 	error = list_wait(f->dev, &l, r->timeout_nsec,
 	    (r->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0,
 	    (r->flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
-	    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)) != 0, &r->first_signaled);
+	    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)) != 0,
+	    (r->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) != 0, &r->first_signaled);
 	list_free(&l);
 	return (error);
 }
@@ -498,8 +599,9 @@ xdrm_ioctl_syncobj_reset(struct xdrm_file *f, void *data)
 	if (error != 0)
 		return (error);
 	for (i = 0; i < l.n; i++) {
-		l.s[i]->done = false;
+		l.s[i]->has = false;
 		l.s[i]->point = 0;
+		l.s[i]->n = 0;
 	}
 	list_free(&l);
 	return (0);
@@ -516,7 +618,7 @@ signal_all(struct xdrm_file *f, uint32_t n, uint64_t handles, uint64_t points)
 	if (error != 0)
 		return (error);
 	for (i = 0; i < l.n; i++)
-		xdrm_syncobj_signal(l.s[i], l.points[i]);
+		xdrm_syncobj_signal(l.s[i], l.points[i], 0);
 	list_free(&l);
 	return (0);
 }
@@ -552,8 +654,11 @@ xdrm_ioctl_syncobj_query(struct xdrm_file *f, void *data)
 	error = list_get(f, &l, r->count_handles, r->handles, 0);
 	if (error != 0)
 		return (error);
-	for (i = 0; i < l.n; i++)
-		l.points[i] = l.s[i]->point;
+	for (i = 0; i < l.n; i++) {
+		update(l.s[i]);
+		l.points[i] = r->flags != 0 ? last_point(l.s[i]) :
+		    l.s[i]->point;
+	}
 	error = xdrm_copyout(l.points, r->points, l.n * sizeof(*l.points));
 	list_free(&l);
 	return (error);
@@ -580,10 +685,11 @@ xdrm_ioctl_syncobj_transfer(struct xdrm_file *f, void *data)
 		l.points = &r->src_point;
 		error = list_wait(f->dev, &l,
 		    (int64_t)(xdrm_now_ns() + 5000000000ull), true, r->flags != 0,
-		    &first);
+		    true, &first);
 	}
 	if (error == 0)
-		xdrm_syncobj_signal(dst, r->dst_point);
+		xdrm_syncobj_signal(dst, r->dst_point,
+		    batch_of(src, r->src_point));
 	xdrm_syncobj_put(src);
 	xdrm_syncobj_put(dst);
 	return (error);
@@ -617,18 +723,31 @@ buf_close(void *obj)
 }
 
 static int
+buf_idle(struct xdrm_gem *g)
+{
+	int error;
+
+	xdrm_lock_lock(g->dev->lock);
+	error = xdrm_gpu_wait(g->dev, g->last_batch, 0, true);
+	xdrm_lock_unlock(g->dev->lock);
+	return (error);
+}
+
+static int
 buf_ioctl(void *obj, unsigned long cmd, void *data)
 {
 	struct dma_buf_sync_file *r = data;
 	uint64_t flags;
+	int error;
 
-	(void)obj;
 	switch (cmd) {
 	case DMA_BUF_SYNC:	/* (the CPU and the GPU share their caches) */
 		memcpy(&flags, data, sizeof(flags));
-		return ((flags & ~(uint64_t)(DMA_BUF_READ | DMA_BUF_WRITE |
+		if ((flags & ~(uint64_t)(DMA_BUF_READ | DMA_BUF_WRITE |
 		    DMA_BUF_END)) != 0 ||
-		    (flags & (DMA_BUF_READ | DMA_BUF_WRITE)) == 0 ? EINVAL : 0);
+		    (flags & (DMA_BUF_READ | DMA_BUF_WRITE)) == 0)
+			return (EINVAL);
+		return (flags & DMA_BUF_END ? 0 : buf_idle(obj));
 	case DMA_BUF_SET_NAME_A:
 	case DMA_BUF_SET_NAME_B:
 		return (0);
@@ -637,8 +756,11 @@ buf_ioctl(void *obj, unsigned long cmd, void *data)
 		if ((r->flags & ~(uint32_t)(DMA_BUF_READ | DMA_BUF_WRITE)) != 0 ||
 		    r->flags == 0)
 			return (EINVAL);
-		if (cmd == DMA_BUF_EXPORT_SYNC)
-			return (xdrm_sync_file_create(&r->fd));
+		if (cmd == DMA_BUF_EXPORT_SYNC) {
+			error = buf_idle(obj);
+			return (error != 0 ? error :
+			    xdrm_sync_file_create(&r->fd));
+		}
 		return (xdrm_is_sync_file(r->fd) ? 0 : EINVAL);
 	default:
 		return (ENOTTY);

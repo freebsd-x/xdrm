@@ -693,6 +693,13 @@ power_start(struct xi_gt *gt)
 		gt->idle_lock = NULL;
 		return (ENOMEM);
 	}
+	gt->wake_lock = xdrm_lock_create("xigpuwake", true);
+	if (gt->wake_lock == NULL) {
+		xdrm_timer_destroy(gt->idle_timer);
+		xdrm_lock_destroy(gt->idle_lock);
+		gt->idle_lock = NULL;
+		return (ENOMEM);
+	}
 	/* 100 MHz to 2 GHz, or it is not what we think. */
 	if (!gt->hw.keep_clock && (min < 2 || max <= min || max > 40)) {
 		snprintf(line, sizeof(line), "GPU clock: %08x? Left alone",
@@ -713,37 +720,42 @@ power_start(struct xi_gt *gt)
 	return (0);
 }
 
-/* Awake from here on, until let go of: see power_done(). */
+/* Awake from here on, until power_done() as often. Any thread. */
 static bool
 power_up(struct xi_gt *gt)
 {
 	bool was;
 
+	xdrm_lock_lock(gt->wake_lock);	/* whoever comes next: awake, then */
 	xdrm_lock_lock(gt->idle_lock);
+	gt->users++;
 	xdrm_timer_cancel(gt->idle_timer);
 	was = gt->awake;
 	gt->awake = true;
 	xdrm_lock_unlock(gt->idle_lock);
-	if (was)
-		return (true);
-	gt->n_wakes++;
-	if (!wake(gt)) {
-		say(gt, "the GPU does not wake up");
-		let_sleep(gt);
-		xdrm_lock_lock(gt->idle_lock);
-		gt->awake = false;
-		xdrm_lock_unlock(gt->idle_lock);
-		return (false);
+	if (!was) {
+		gt->n_wakes++;
+		if (!wake(gt)) {
+			say(gt, "the GPU does not wake up");
+			let_sleep(gt);
+			xdrm_lock_lock(gt->idle_lock);
+			gt->awake = false;
+			gt->users--;
+			xdrm_lock_unlock(gt->idle_lock);
+			xdrm_lock_unlock(gt->wake_lock);
+			return (false);
+		}
+		if (gt->may_sleep)
+			wr(gt, XI_RC_CONTROL, XI_RC_ON);
+		if (gt->may_sleep && rd(gt, XI_RC6_CTX_INFO) == 0) {
+			say(gt, "GPU sleep: its state got lost; no more of that");
+			sleep_stop(gt);
+			(void)engine_reset(gt);
+			all_init(gt);
+			power_setup(gt);
+		}
 	}
-	if (gt->may_sleep)
-		wr(gt, XI_RC_CONTROL, XI_RC_ON);
-	if (gt->may_sleep && rd(gt, XI_RC6_CTX_INFO) == 0) {
-		say(gt, "GPU sleep: its state got lost; no more of that");
-		sleep_stop(gt);
-		(void)engine_reset(gt);
-		all_init(gt);
-		power_setup(gt);
-	}
+	xdrm_lock_unlock(gt->wake_lock);
 	return (true);
 }
 
@@ -762,9 +774,11 @@ power_done(struct xi_gt *gt)
 {
 
 	xdrm_lock_lock(gt->idle_lock);
-	gt->idle_since = xdrm_now_ns();
-	xdrm_timer_arm(gt->idle_timer, gt->idle_since +
-	    (gt->may_sleep ? SLEEP_HOLD_NS : CLOCK_HOLD_NS));
+	if (--gt->users == 0) {
+		gt->idle_since = xdrm_now_ns();
+		xdrm_timer_arm(gt->idle_timer, gt->idle_since +
+		    (gt->may_sleep ? SLEEP_HOLD_NS : CLOCK_HOLD_NS));
+	}
 	xdrm_lock_unlock(gt->idle_lock);
 }
 
@@ -778,6 +792,7 @@ power_stop(struct xi_gt *gt)
 	(void)power_up(gt);
 	xdrm_timer_destroy(gt->idle_timer);
 	xdrm_lock_destroy(gt->idle_lock);
+	xdrm_lock_destroy(gt->wake_lock);
 	gt->idle_lock = NULL;
 	sleep_stop(gt);
 	if (gt->clock_min == 0)
@@ -1261,12 +1276,11 @@ xi_gt_selftest(struct xi_gt *gt, bool hang)
 	    gt->hw.irqs(gt->hw.arg) - irqs : 0, gt->polling ||
 	    !gt->irq_on ? " (polled)" : "");
 	say(gt, line);
-	if (gt->clock_min != 0) {
+	if (gt->clock_min != 0 && power_up(gt)) {
 		snprintf(line, sizeof(line), "GPU clock: %u to %u MHz, "
 		    "was %u at the end of that", gt->clock_min * 50 / 3,
 		    gt->clock_max * 50 / 3,
-		    XI_RP_ACTUAL(power_up(gt) ? rd(gt, XI_RP_STATUS) : 0) *
-		    50 / 3);
+		    XI_RP_ACTUAL(rd(gt, XI_RP_STATUS)) * 50 / 3);
 		power_done(gt);
 		say(gt, line);
 	}

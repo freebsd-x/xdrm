@@ -4,7 +4,9 @@
 // Copyright (c) 2026 The FreeBSD-X Project
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
 #include <i915_drm.h>
+#include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
@@ -27,6 +29,27 @@ struct Buf {
     uint32_t* p = nullptr;
 };
 
+int g_fd;
+uint32_t g_first, g_spare;
+uint64_t g_free;
+
+// Once the first batch is done, while the second runs: anything that lets go.
+void closeWhenFirstIsDone() {
+    drm_i915_gem_busy b = {};
+    b.handle = g_first;
+    drmIoctl(g_fd, DRM_IOCTL_I915_GEM_BUSY, &b);
+    if (b.busy != 0) {
+        gpu_on_wait(closeWhenFirstIsDone);
+        return;
+    }
+    drm_gem_close c = {};
+    c.handle = g_spare;
+    drmIoctl(g_fd, DRM_IOCTL_GEM_CLOSE, &c);
+    drm_i915_gem_get_aperture a = {};
+    drmIoctl(g_fd, DRM_IOCTL_I915_GEM_GET_APERTURE, &a);
+    g_free = a.aper_available_size;
+}
+
 class Gem : public ::testing::Test {
 protected:
     int fd = -1;
@@ -45,6 +68,7 @@ protected:
         ASSERT_GE(fd, 0);
     }
     void TearDown() override {
+        xdrm_test_hold_workers(false);
         xdrm_test_close(fd);
         xdrm_test_destroy_device();
         if (leaks)
@@ -118,6 +142,268 @@ protected:
         return e != 0 ? -e : v;
     }
 };
+
+// With the GPU held, what is queued runs when something waits for it.
+TEST_F(Gem, ABatchIsQueued) {
+    const Buf batch = make(4096), out = make(4096), other = make(4096);
+    store(batch, kB, 0xabcd);
+    xdrm_test_hold_workers(true);
+    ASSERT_EQ(0, exec({at(out, kB), at(batch, kA)}));
+    EXPECT_EQ(0u, out.p[0]);
+    drm_i915_gem_busy bu = {};
+    bu.handle = out.handle;
+    EXPECT_EQ(0, io(DRM_IOCTL_I915_GEM_BUSY, &bu));
+    EXPECT_EQ(0x10001u, bu.busy);
+    bu.handle = other.handle;
+    EXPECT_EQ(0, io(DRM_IOCTL_I915_GEM_BUSY, &bu));
+    EXPECT_EQ(0u, bu.busy);
+    drm_i915_gem_wait w = {};
+    w.bo_handle = other.handle;
+    w.timeout_ns = -1;
+    EXPECT_EQ(0, io(DRM_IOCTL_I915_GEM_WAIT, &w));
+    w.bo_handle = out.handle;
+    w.timeout_ns = 0;
+    EXPECT_EQ(ETIMEDOUT, io(DRM_IOCTL_I915_GEM_WAIT, &w));
+    EXPECT_EQ(0u, out.p[0]);
+    w.timeout_ns = 1'000'000'000;
+    EXPECT_EQ(0, io(DRM_IOCTL_I915_GEM_WAIT, &w));
+    EXPECT_EQ(0xabcdu, out.p[0]);
+    EXPECT_GT(w.timeout_ns, 0);
+    bu.handle = out.handle;
+    EXPECT_EQ(0, io(DRM_IOCTL_I915_GEM_BUSY, &bu));
+    EXPECT_EQ(0u, bu.busy);
+    store(batch, kB, 2);
+    ASSERT_EQ(0, exec({at(out, kB), at(batch, kA)}));
+    drm_i915_gem_set_domain sd = {};
+    sd.handle = out.handle;
+    EXPECT_EQ(0, io(DRM_IOCTL_I915_GEM_SET_DOMAIN, &sd));
+    EXPECT_EQ(2u, out.p[0]);
+}
+
+TEST_F(Gem, InTheOrderTheyCame) {
+    const int other = xdrm_test_open();
+    const Buf a = make(4096), a2 = make(4096), x = make(4096), y = make(4096, other),
+              b = make(4096, other);
+    xdrm_test_hold_workers(true);
+    for (uint32_t i = 1; i < 4; i++) {
+        store(a, kB, 2 * i, 64 * i);
+        store(b, kB, 2 * i + 1, 64 * i);
+        const unsigned ran = gpu_batches();
+        ASSERT_EQ(0, exec({at(x, kB), at(a, kA)}, 0, -1, 0, 64 * i));
+        ASSERT_EQ(0, exec({at(y, kB), at(b, kA)}, 0, other, 0, 64 * i));
+        EXPECT_EQ(ran, gpu_batches());
+    }
+    EXPECT_TRUE(xdrm_test_work());
+    EXPECT_EQ(6u, x.p[0]);
+    EXPECT_EQ(7u, y.p[0]);
+    // Four, and the fifth waits for the first (here: for all).
+    store(a2, kB, 9);
+    const unsigned ran = gpu_batches();
+    for (int i = 0; i < 4; i++) ASSERT_EQ(0, exec({at(x, kB), at(a2, kA)}));
+    EXPECT_EQ(ran, gpu_batches());
+    ASSERT_EQ(0, exec({at(x, kB), at(a2, kA)}));
+    EXPECT_EQ(ran + 4, gpu_batches());
+    xdrm_test_close(other);
+}
+
+// It goes when the GPU is done with it, not before; and what comes to its
+// place has it for itself.
+TEST_F(Gem, ClosedWhileInUse) {
+    const Buf batch = make(4096), batch2 = make(4096), next = make(4096);
+    Buf out = make(4096);
+    store(batch, kB, 5);
+    store(batch2, kB, 6);
+    drm_i915_gem_get_aperture a = {}, a2 = {};
+    ASSERT_EQ(0, io(DRM_IOCTL_I915_GEM_GET_APERTURE, &a));
+    xdrm_test_hold_workers(true);
+    ASSERT_EQ(0, exec({at(out, kB), at(batch, kA)}));
+    drm_gem_close c = {};
+    c.handle = out.handle;
+    ASSERT_EQ(0, io(DRM_IOCTL_GEM_CLOSE, &c));
+    ASSERT_EQ(0, io(DRM_IOCTL_I915_GEM_GET_APERTURE, &a2));
+    EXPECT_EQ(a.aper_available_size, a2.aper_available_size);
+    EXPECT_EQ(0u, out.p[0]);
+    // A batch queued meanwhile could still see it: so it stays for that.
+    const Buf batch3 = make(4096);
+    store(batch3, kB + 0x100000, 1);
+    const Buf z = make(4096);
+    ASSERT_EQ(0, exec({at(z, kB + 0x100000), at(batch3, kA + 0x100000)}));
+    EXPECT_EQ(0u, out.p[0]);
+    ASSERT_EQ(0, exec({at(next, kB), at(batch2, kA)}));  // waits for those
+    xdrm_test_work();
+    EXPECT_EQ(6u, next.p[0]);
+    EXPECT_EQ(1u, z.p[0]);
+    ASSERT_EQ(0, io(DRM_IOCTL_I915_GEM_GET_APERTURE, &a2));
+    EXPECT_EQ(a.aper_available_size - 2 * 4096 + 4096, a2.aper_available_size);
+}
+
+TEST_F(Gem, ClosedThenUnmappedThenFreed) {
+    const Buf batch = make(4096), batch2 = make(4096), out = make(4096), z = make(4096);
+    store(batch, kB, 5);
+    store(batch2, kB, 6);
+    xdrm_test_hold_workers(true);
+    ASSERT_EQ(0, exec({at(out, kB), at(batch, kA)}));
+    drm_gem_close c = {};
+    c.handle = out.handle;
+    ASSERT_EQ(0, io(DRM_IOCTL_GEM_CLOSE, &c));
+    drm_i915_gem_get_aperture a = {}, a2 = {};
+    ASSERT_EQ(0, io(DRM_IOCTL_I915_GEM_GET_APERTURE, &a));
+    // Done with it; but one more is queued when it is unmapped, which may
+    // have looked already.
+    ASSERT_EQ(0, exec({at(z, kB + 8192), at(batch2, kA + 8192)}));
+    EXPECT_EQ(0u, out.p[0]);
+    xdrm_test_work();
+    ASSERT_EQ(0, io(DRM_IOCTL_I915_GEM_GET_APERTURE, &a2));
+    EXPECT_EQ(a.aper_available_size, a2.aper_available_size);
+    c.handle = z.handle;
+    ASSERT_EQ(0, io(DRM_IOCTL_GEM_CLOSE, &c));  // any: that lets go of both
+    ASSERT_EQ(0, io(DRM_IOCTL_I915_GEM_GET_APERTURE, &a2));
+    EXPECT_EQ(a.aper_available_size + 2 * 4096, a2.aper_available_size);
+}
+
+// The batch that runs when it is unmapped may have looked already where it
+// was: until that is done too, its memory is nobody else's.
+TEST_F(Gem, NotFreedUnderTheNextBatch) {
+    const Buf one = make(4096), two = make(4096), out = make(4096), z = make(4096),
+              mark = make(4096), spare = make(4096);
+    store(one, kB, 5);
+    store(two, kB + 8192, 6);
+    xdrm_test_hold_workers(true);
+    ASSERT_EQ(0, exec({at(out, kB), at(mark, kB + 4096), at(one, kA)}));
+    drm_gem_close c = {};
+    c.handle = out.handle;
+    ASSERT_EQ(0, io(DRM_IOCTL_GEM_CLOSE, &c));
+    ASSERT_EQ(0, exec({at(z, kB + 8192), at(two, kA + 8192)}));
+    drm_i915_gem_get_aperture a = {}, a2 = {};
+    ASSERT_EQ(0, io(DRM_IOCTL_I915_GEM_GET_APERTURE, &a));
+    g_fd = fd;
+    g_first = mark.handle;
+    g_spare = spare.handle;
+    g_free = 0;
+    gpu_set_mode(GPU_SLOW);
+    gpu_on_wait(closeWhenFirstIsDone);
+    const unsigned woken = xdrm_test_wakeups();
+    xdrm_test_work();
+    EXPECT_EQ(woken + 2, xdrm_test_wakeups());
+    gpu_set_mode(GPU_OK);
+    EXPECT_EQ(a.aper_available_size + 4096, g_free);  // only the spare one
+    c.handle = z.handle;
+    ASSERT_EQ(0, io(DRM_IOCTL_GEM_CLOSE, &c));
+    ASSERT_EQ(0, io(DRM_IOCTL_I915_GEM_GET_APERTURE, &a2));
+    EXPECT_EQ(a.aper_available_size + 3 * 4096, a2.aper_available_size);
+}
+
+TEST_F(Gem, ClosedAndBack) {
+    const Buf batch = make(4096), batch2 = make(4096);
+    Buf out = make(4096);
+    store(batch, kB, 5);
+    store(batch2, kB, 6);
+    int file = -1;
+    ASSERT_EQ(0, drmPrimeHandleToFD(fd, out.handle, DRM_RDWR, &file));
+    xdrm_test_hold_workers(true);
+    ASSERT_EQ(0, exec({at(out, kB), at(batch, kA)}));
+    drm_gem_close c = {};
+    c.handle = out.handle;
+    ASSERT_EQ(0, io(DRM_IOCTL_GEM_CLOSE, &c));
+    ASSERT_EQ(0, drmPrimeFDToHandle(fd, file, &out.handle));
+    ASSERT_EQ(0, exec({at(out, kB), at(batch, kA)}));
+    xdrm_test_work();
+    ASSERT_EQ(0, exec({at(batch2, kA)}));  // it is still there
+    xdrm_test_work();
+    EXPECT_EQ(6u, out.p[0]);
+    close(file);
+}
+
+TEST_F(Gem, ACursorIsDrawnFirst) {
+    drmModeRes* res = drmModeGetResources(fd);
+    const Buf b = make(64 * 64 * 4), batch = make(4096);
+    store(batch, kB + 64, 0xff112233);
+    xdrm_test_hold_workers(true);
+    ASSERT_EQ(0, exec({at(b, kB), at(batch, kA)}));
+    drmModeSetCursor(fd, res->crtcs[0], b.handle, 64, 64);
+    EXPECT_EQ(0xff112233u, b.p[16]);
+    drmModeSetCursor(fd, res->crtcs[0], 0, 0, 0);
+    drmModeFreeResources(res);
+}
+
+TEST_F(Gem, GoneWhileQueued) {
+    const uint32_t ctx = context();
+    const int other = xdrm_test_open();
+    const Buf batch = make(4096), out = make(4096), b2 = make(4096, other), o2 = make(4096, other);
+    store(batch, kB, 5);
+    store(b2, kB, 6);
+    xdrm_test_hold_workers(true);
+    ASSERT_EQ(0, exec({at(out, kB), at(batch, kA)}, ctx));
+    drm_i915_gem_context_destroy d = {};
+    d.ctx_id = ctx;
+    ASSERT_EQ(0, io(DRM_IOCTL_I915_GEM_CONTEXT_DESTROY, &d));
+    EXPECT_EQ(5u, out.p[0]);  // it ran, with its context
+    const unsigned ran = gpu_batches();
+    ASSERT_EQ(0, exec({at(o2, kB), at(b2, kA)}, 0, other));
+    xdrm_test_close(other);
+    EXPECT_EQ(ran + 1, gpu_batches());
+}
+
+TEST_F(Gem, MemoryComesBackWhenNeeded) {
+    const Buf batch = make(4096), out = make(8 * 4096);
+    store(batch, kB, 5);
+    gpu_set_gem_limit(12 * 4096);
+    xdrm_test_hold_workers(true);
+    ASSERT_EQ(0, exec({at(out, kB), at(batch, kA)}));
+    drm_gem_close c = {};
+    c.handle = out.handle;
+    ASSERT_EQ(0, io(DRM_IOCTL_GEM_CLOSE, &c));
+    make(8 * 4096);
+}
+
+TEST_F(Gem, ShownOnlyWhenDrawn) {
+    drmModeRes* res = drmModeGetResources(fd);
+    drmModeConnector* c = drmModeGetConnector(fd, res->connectors[0]);
+    const Buf b = make(SIM_W * 4 * SIM_H), batch = make(4096);
+    xdrm_test_hold_workers(true);
+    uint32_t fb = 0;
+    // To be a framebuffer, all that was drawn is to be in memory.
+    store(batch, kB + 64, 0x112233);
+    ASSERT_EQ(0, exec({at(b, kB), at(batch, kA)}));
+    ASSERT_EQ(0, drmModeAddFB(fd, SIM_W, SIM_H, 24, 32, SIM_W * 4, b.handle, &fb));
+    EXPECT_EQ(0x112233u, b.p[16]);
+    ASSERT_EQ(0, drmModeSetCrtc(fd, res->crtcs[0], fb, 0, 0, res->connectors, 1, c->modes));
+    uint32_t val = 1;
+    auto queue = [&] {
+        store(batch, kB + 64, ++val);
+        ASSERT_EQ(0, exec({at(b, kB), at(batch, kA)}));
+        EXPECT_NE(val, b.p[16]);
+    };
+    queue();
+    ASSERT_EQ(0, drmModePageFlip(fd, res->crtcs[0], fb, 0, nullptr));
+    EXPECT_EQ(val, b.p[16]);
+    xdrm_test_advance(50'000'000);
+    queue();
+    ASSERT_EQ(0, drmModeDirtyFB(fd, fb, nullptr, 0));
+    EXPECT_EQ(val, b.p[16]);
+    queue();
+    ASSERT_EQ(0, drmModeSetCrtc(fd, res->crtcs[0], fb, 0, 0, res->connectors, 1, c->modes));
+    EXPECT_EQ(val, b.p[16]);
+    queue();
+    ASSERT_EQ(0, drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1));
+    drm_mode_atomic at_ = {};  // (libdrm sends no empty ones)
+    EXPECT_EQ(0, io(DRM_IOCTL_MODE_ATOMIC, &at_));
+    EXPECT_EQ(val, b.p[16]);
+    queue();
+    drmModePlaneRes* pl = drmModeGetPlaneResources(fd);
+    drmModeSetPlane(fd, pl->planes[0], res->crtcs[0], fb, 0, 0, 0, SIM_W, SIM_H, 0, 0,
+                    SIM_W << 16, SIM_H << 16);
+    EXPECT_EQ(val, b.p[16]);
+    drmModeFreePlaneResources(pl);
+    // Looking does not wait.
+    xdrm_test_advance(50'000'000);
+    queue();
+    drmModeFreeCrtc(drmModeGetCrtc(fd, res->crtcs[0]));
+    EXPECT_NE(val, b.p[16]);
+    xdrm_test_advance(50'000'000);
+    drmModeFreeConnector(c);
+    drmModeFreeResources(res);
+}
 
 TEST_F(Gem, RunsABatch) {
     const Buf batch = make(4096), out = make(4096);
@@ -293,7 +579,7 @@ TEST_F(Gem, AHangIsTold) {
     const uint32_t bad = context(), good = context();
     const Buf batch = make(4096), ok = make(4096), out = make(4096);
     hang(batch, kA);
-    EXPECT_EQ(EIO, exec({at(batch, kA)}, bad));
+    EXPECT_EQ(0, exec({at(batch, kA)}, bad));
     EXPECT_EQ(EIO, exec({at(batch, kA)}, bad));
     drm_i915_reset_stats s = {};
     s.ctx_id = bad;
@@ -306,6 +592,22 @@ TEST_F(Gem, AHangIsTold) {
     store(ok, kB, 3);
     ASSERT_EQ(0, exec({at(out, kB), at(ok, kA)}, good));
     EXPECT_EQ(3u, out.p[0]);
+    // Queued behind one that hangs: the context's own does not run.
+    const uint32_t bad2 = context();
+    hang(batch, kA);
+    store(ok, kB, 4);
+    xdrm_test_hold_workers(true);
+    ASSERT_EQ(0, exec({at(batch, kA)}, bad2));
+    ASSERT_EQ(0, exec({at(out, kB), at(ok, kA + 4096)}, bad2));
+    drm_i915_gem_wait w = {};
+    w.bo_handle = out.handle;
+    w.timeout_ns = -1;
+    EXPECT_EQ(0, io(DRM_IOCTL_I915_GEM_WAIT, &w));
+    EXPECT_EQ(3u, out.p[0]);
+    EXPECT_EQ(EIO, exec({at(ok, kA)}, bad2));
+    ASSERT_EQ(0, exec({at(out, kB), at(ok, kA)}, good));
+    EXPECT_EQ(0, io(DRM_IOCTL_I915_GEM_WAIT, &w));
+    EXPECT_EQ(4u, out.p[0]);
 }
 
 // The buffers it had must never be used again: that they stay (and all else
@@ -314,7 +616,7 @@ TEST_F(Gem, NoResetKeepsTheBuffers) {
     const Buf batch = make(4096);
     hang(batch, kA);
     gpu_set_mode(GPU_NO_RESET);
-    EXPECT_EQ(EIO, exec({at(batch, kA)}));
+    EXPECT_EQ(0, exec({at(batch, kA)}));
     EXPECT_EQ(EIO, exec({at(batch, kA)}, context()));
     drm_gem_close c = {};
     c.handle = batch.handle;

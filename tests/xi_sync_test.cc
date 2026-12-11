@@ -39,6 +39,7 @@ class Sync : public ::testing::Test {
 protected:
     int fd = -1;
     long before = 0;
+    uint64_t next = kA;
 
     void SetUp() override {
         before = xdrm_test_allocations();
@@ -52,6 +53,7 @@ protected:
         ASSERT_GE(fd, 0);
     }
     void TearDown() override {
+        xdrm_test_hold_workers(false);
         close(fd);
         xdrm_test_destroy_device();
         EXPECT_EQ(before, xdrm_test_allocations());
@@ -97,15 +99,16 @@ protected:
     // A batch that stores 7 to the start of `out`.
     int exec(uint32_t out, std::vector<drm_i915_gem_exec_fence> fences,
              const std::vector<uint64_t>* points = nullptr, bool hang = false) {
+        const uint64_t at = (next += 4096);  // none waits for the last one's place
         const uint32_t batch = buf();
         const uint32_t store[] = {0x10000002, uint32_t(kB), uint32_t(kB >> 32), 7, 0x05000000, 0};
-        const uint32_t loop[] = {0x18800101, uint32_t(kA), uint32_t(kA >> 32)};
+        const uint32_t loop[] = {0x18800101, uint32_t(at), uint32_t(at >> 32)};
         memcpy(map(fd, batch, 4096), hang ? loop : store, hang ? sizeof(loop) : sizeof(store));
         drm_i915_gem_exec_object2 o[2] = {};
         o[0].handle = out;
         o[0].offset = kB;
         o[1].handle = batch;
-        o[1].offset = kA;
+        o[1].offset = at;
         for (auto& x : o) x.flags = EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS;
         drm_i915_gem_execbuffer2 e = {};
         e.buffers_ptr = reinterpret_cast<uintptr_t>(o);
@@ -161,6 +164,104 @@ TEST_F(Sync, RenderNodeCannotTouchTheDisplay) {
     EXPECT_EQ(EACCES, io(fd, DRM_IOCTL_GET_MAGIC, &a));
     EXPECT_NE(0u, buf());
     close(card);
+}
+
+TEST_F(Sync, ComingIsNotDone) {
+    const uint32_t out = buf(), a = obj(), b = obj(), t = obj();
+    uint32_t* p = map(fd, out, 4096);
+    xdrm_test_hold_workers(true);
+    ASSERT_EQ(0, exec(out, {{a, I915_EXEC_FENCE_SIGNAL}}));
+    EXPECT_EQ(ETIMEDOUT, wait({a}));  // not EINVAL: it is coming
+    EXPECT_EQ(0, waitAt(a, 0, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE));
+    EXPECT_EQ(0u, p[0]);
+    // A batch may wait for one that is queued.
+    ASSERT_EQ(0, exec(out, {{a, I915_EXEC_FENCE_WAIT}, {b, I915_EXEC_FENCE_SIGNAL}}));
+    EXPECT_EQ(0u, p[0]);
+    EXPECT_EQ(0, wait({a}, INT64_MAX));
+    EXPECT_EQ(7u, p[0]);
+    EXPECT_EQ(0, wait({b}));
+    // Points.
+    std::vector<uint64_t> p1 = {10}, p2 = {20};
+    ASSERT_EQ(0, exec(out, {{t, I915_EXEC_FENCE_SIGNAL}}, &p1));
+    ASSERT_EQ(0, exec(out, {{t, I915_EXEC_FENCE_SIGNAL}}, &p2));
+    EXPECT_EQ(0u, value(t));
+    uint64_t v = 0;
+    uint32_t h = t;
+    EXPECT_EQ(0, drmSyncobjQuery2(fd, &h, &v, 1, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED));
+    EXPECT_EQ(20u, v);
+    EXPECT_EQ(ETIMEDOUT, waitAt(t, 5));
+    EXPECT_EQ(ETIMEDOUT, waitAt(t, 20));
+    EXPECT_EQ(EINVAL, waitAt(t, 21));
+    EXPECT_EQ(0, signalAt(t, 30));  // not before those before it
+    EXPECT_EQ(0u, value(t));
+    EXPECT_EQ(ETIMEDOUT, waitAt(t, 30));
+    // It goes along to another.
+    EXPECT_EQ(0, drmSyncobjTransfer(fd, a, 0, t, 10, 0));
+    EXPECT_EQ(ETIMEDOUT, wait({a}));
+    // And as a file only when it is done.
+    memset(p, 0, 4);
+    int f = -1;
+    EXPECT_EQ(0, drmSyncobjExportSyncFile(fd, a, &f));
+    EXPECT_EQ(7u, p[0]);
+    close(f);
+    EXPECT_EQ(30u, value(t));
+    EXPECT_EQ(0, waitAt(t, 30));
+    EXPECT_EQ(0, wait({a}));
+    // Reset, or signalled: the batch has no say any more.
+    ASSERT_EQ(0, exec(out, {{a, I915_EXEC_FENCE_SIGNAL}, {b, I915_EXEC_FENCE_SIGNAL}}));
+    EXPECT_EQ(0, drmSyncobjReset(fd, &a, 1));
+    EXPECT_EQ(EINVAL, wait({a}));
+    EXPECT_EQ(0, drmSyncobjSignal(fd, &b, 1));
+    EXPECT_EQ(0, wait({b}));
+    std::vector<uint64_t> p3 = {9};
+    const uint32_t t2 = obj();
+    EXPECT_EQ(0, signalAt(t2, 5));
+    ASSERT_EQ(0, exec(out, {{t2, I915_EXEC_FENCE_SIGNAL}}, &p3));
+    EXPECT_EQ(0, waitAt(t2, 5));
+    EXPECT_EQ(ETIMEDOUT, waitAt(t2, 9));
+    EXPECT_EQ(5u, value(t2));
+    EXPECT_EQ(0, drmSyncobjReset(fd, &t2, 1));
+    EXPECT_EQ(0, signalAt(t2, 1));
+    EXPECT_EQ(0, waitAt(t2, 1));
+    // Gone, with one on the way.
+    ASSERT_EQ(0, exec(out, {{a, I915_EXEC_FENCE_SIGNAL}}));
+    EXPECT_EQ(0, drmSyncobjDestroy(fd, a));
+    xdrm_test_work();
+}
+
+TEST_F(Sync, MorePointsThanItKeeps) {
+    const uint32_t out = buf(), t = obj();
+    xdrm_test_hold_workers(true);
+    std::vector<uint64_t> p = {1};
+    ASSERT_EQ(0, exec(out, {{t, I915_EXEC_FENCE_SIGNAL}}, &p));
+    for (uint64_t i = 2; i <= 40; i++) EXPECT_EQ(0, signalAt(t, i));
+    EXPECT_EQ(ETIMEDOUT, waitAt(t, 1));
+    EXPECT_EQ(ETIMEDOUT, waitAt(t, 40));
+    EXPECT_EQ(0u, value(t));
+    xdrm_test_work();
+    EXPECT_EQ(40u, value(t));
+    EXPECT_EQ(0, waitAt(t, 1));
+}
+
+TEST_F(Sync, AFileOfABufferWaits) {
+    const uint32_t out = buf();
+    uint32_t* p = map(fd, out, 4096);
+    int f = -1;
+    ASSERT_EQ(0, drmPrimeHandleToFD(fd, out, DRM_RDWR, &f));
+    xdrm_test_hold_workers(true);
+    ASSERT_EQ(0, exec(out, {}));
+    uint64_t end = 4 | 1, start = 1;
+    EXPECT_EQ(0, ioctl(f, kSync, &end));
+    EXPECT_EQ(0u, p[0]);
+    EXPECT_EQ(0, ioctl(f, kSync, &start));
+    EXPECT_EQ(7u, p[0]);
+    p[0] = 0;
+    ASSERT_EQ(0, exec(out, {}));
+    SyncFd s = {1, -1};
+    EXPECT_EQ(0, ioctl(f, kExport, &s));
+    EXPECT_EQ(7u, p[0]);
+    close(s.fd);
+    close(f);
 }
 
 TEST_F(Sync, SignalResetWait) {
@@ -356,7 +457,7 @@ TEST_F(Sync, BatchesOnTimelines) {
 
 TEST_F(Sync, AHangStillSignals) {
     const uint32_t out = buf(), done = obj();
-    EXPECT_EQ(EIO, exec(out, {{done, I915_EXEC_FENCE_SIGNAL}}, nullptr, true));
+    EXPECT_EQ(0, exec(out, {{done, I915_EXEC_FENCE_SIGNAL}}, nullptr, true));
     EXPECT_EQ(0, wait({done}));
 }
 

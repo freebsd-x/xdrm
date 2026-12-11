@@ -569,9 +569,11 @@ wr(void *arg, uint32_t reg, uint32_t val)
 			oops("two contexts");
 		if (hung)
 			oops("submitted to a hung engine");
-		else if (mode == GPU_SLOW || mode == GPU_SLOW_NO_IRQ) {
+		else if (mode == GPU_SLOW || mode == GPU_SLOW_NO_IRQ ||
+		    mode == GPU_LONG) {
 			pending = true;
-			due = xdrm_now_ns() + 3000000;
+			due = xdrm_now_ns() + (mode == GPU_LONG ? 30000000 :
+			    3000000);
 		} else
 			execute(elsp[2], elsp[3]);
 		break;
@@ -601,12 +603,27 @@ wr64(void *arg, uint32_t reg, uint64_t val)
 		ptes[(reg - PTE_AT) / 8] = val;
 }
 
+static void (*on_wait)(void);
+
+void
+gpu_on_wait(void (*fn)(void))
+{
+
+	on_wait = fn;
+}
+
 static void
 delay(void *arg, unsigned us)
 {
 
 	(void)arg;
 	waits++;
+	if (pending && on_wait != NULL) {
+		void (*fn)(void) = on_wait;
+
+		on_wait = NULL;
+		fn();
+	}
 	xdrm_test_advance((uint64_t)us * 1000);
 	if (pending && xdrm_now_ns() >= due) {
 		pending = false;

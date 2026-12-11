@@ -202,6 +202,85 @@ xdrm_test_advance(uint64_t ns)
 	now_ns = end;
 }
 
+/* ── Workers ─────────────────────────────────────────────────────────── */
+
+struct xdrm_worker {
+	void (*fn)(void *);
+	void *arg;
+	bool kicked;
+	struct xdrm_worker *next;
+};
+
+static struct xdrm_worker *workers;
+static pthread_mutex_t worker_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool workers_held;
+
+struct xdrm_worker *
+xdrm_worker_create(const char *name, void (*fn)(void *), void *arg)
+{
+	struct xdrm_worker *w = xdrm_zalloc(sizeof(*w));
+
+	(void)name;
+	if (w == NULL)
+		return (NULL);
+	w->fn = fn;
+	w->arg = arg;
+	w->next = workers;
+	workers = w;
+	return (w);
+}
+
+void
+xdrm_worker_kick(struct xdrm_worker *w)
+{
+	__atomic_store_n(&w->kicked, true, __ATOMIC_SEQ_CST);
+}
+
+/* One at a time, whichever threads call this. */
+bool
+xdrm_test_work(void)
+{
+	struct xdrm_worker *w;
+	bool did = false;
+
+	pthread_mutex_lock(&worker_lock);
+	for (w = workers; w != NULL; w = w->next)
+		while (__atomic_exchange_n(&w->kicked, false,
+		    __ATOMIC_SEQ_CST)) {
+			w->fn(w->arg);
+			did = true;
+		}
+	pthread_mutex_unlock(&worker_lock);
+	return (did);
+}
+
+void
+xdrm_worker_destroy(struct xdrm_worker *w)
+{
+	struct xdrm_worker **pp;
+
+	(void)xdrm_test_work();
+	for (pp = &workers; *pp != w; pp = &(*pp)->next)
+		;
+	*pp = w->next;
+	xdrm_free(w);
+}
+
+void
+xdrm_test_hold_workers(bool hold)
+{
+
+	workers_held = hold;
+}
+
+void
+xdrm_test_ioctl_over(void)
+{
+
+	if (!workers_held)
+		(void)xdrm_test_work();
+}
+
 static void (*on_sleep)(void);
 static unsigned wakeups;
 
@@ -220,7 +299,7 @@ xdrm_test_on_sleep(void (*fn)(void))
 }
 
 /*
- * Sleeping moves time on to the next timer or the deadline, whichever comes
+ * Sleeping lets workers work, or, if there is no work, moves time on to the next timer or the deadline, whichever comes
  * first. A sleep nothing could ever end reports EWOULDBLOCK instead of
  * hanging the test.
  */
@@ -239,6 +318,10 @@ xdrm_sleep(void *chan, struct xdrm_lock *l, uint64_t deadline_ns,
 
 		on_sleep = NULL;
 		fn();
+		xdrm_lock_lock(l);
+		return (0);
+	}
+	if (xdrm_test_work()) {
 		xdrm_lock_lock(l);
 		return (0);
 	}

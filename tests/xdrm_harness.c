@@ -251,6 +251,7 @@ ioctl(int fd, unsigned long req, ...)
 		return (real(fd, req, arg));
 	}
 	error = xdrm_ioctl(f, req, arg);
+	xdrm_test_ioctl_over();
 	if (error != 0) {
 		errno = error;
 		return (-1);
