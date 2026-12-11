@@ -449,6 +449,9 @@ TEST_F(Gem, ShownOnlyWhenDrawn) {
     queue();
     drmModeFreeCrtc(drmModeGetCrtc(fd, res->crtcs[0]));
     EXPECT_NE(val, b.p[16]);
+    // Nor does moving the mouse.
+    EXPECT_EQ(0, drmModeMoveCursor(fd, res->crtcs[0], 5, 5));
+    EXPECT_NE(val, b.p[16]);
     xdrm_test_advance(50'000'000);
     drmModeFreeConnector(c);
     drmModeFreeResources(res);

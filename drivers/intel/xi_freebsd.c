@@ -363,6 +363,12 @@ xi_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_slept_ms", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
 	    0, xi_sysctl_slept, "IU", "how long the GPU has slept");
+	/* Batches run in the order they are asked for, whoever asks. */
+	if (sc->gt != NULL)
+		SYSCTL_ADD_INT(&sc->sysctls,
+		    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+		    "in_order", CTLFLAG_RD, SYSCTL_NULL_INT_PTR, 1,
+		    "the GPU's work is done in the order it was asked for");
 	if (sc->gt != NULL)
 		SYSCTL_ADD_PROC(&sc->sysctls,
 		    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
