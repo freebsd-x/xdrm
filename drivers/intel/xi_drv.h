@@ -28,6 +28,7 @@ struct xi_hw {
 	bool hw_cursor;
 	void (*log)(void *arg, const char *line);	/* optional */
 	bool pch_pwm;			/* its south display has XI_PWM_* */
+	bool panel_off;			/* dark: the panel's power off too */
 };
 
 /*

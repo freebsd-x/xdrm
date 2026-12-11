@@ -27,6 +27,8 @@
 #define XI_DDI_FUNC_CTL(t)	XI_TRANS(t, 0x60400)
 #define   XI_DDI_ENABLE		(1u << 31)
 #define   XI_DDI_PORT(v)	(((v) >> 28) & 7)
+#define   XI_DDI_PORT_MASK	(7u << 28)
+#define   XI_DDI_MODE_MASK	(7u << 24)
 #define   XI_DDI_MODE(v)	(((v) >> 24) & 7)
 #define   XI_DDI_MODE_HDMI	0
 #define   XI_DDI_MODE_DVI	1
@@ -124,9 +126,17 @@
  */
 #define XI_PP_STATUS		0xc7200
 #define   XI_PP_ON		(1u << 31)
+#define   XI_PP_BUSY		(3u << 28)	/* going on or off */
+#define   XI_PP_WAITING	(1u << 27)	/* not to go on yet */
+#define   XI_PP_STATE		0xfu
+#define   XI_PP_STATE_ON	0x8u
 #define XI_PP_CONTROL		0xc7204
+#define   XI_PP_VDD		(1u << 3)
 #define   XI_PP_LIGHT		(1u << 2)
+#define   XI_PP_RESET		(1u << 1)	/* power off at a reset */
 #define   XI_PP_POWER		(1u << 0)
+#define XI_PP_ON_DELAYS		0xc7208
+#define   XI_PP_LIGHT_ON(v)	((v) & 0x1fff)		/* 100 us */
 #define XI_PP_OFF_DELAYS	0xc720c
 #define   XI_PP_LIGHT_OFF(v)	((v) & 0x1fff)		/* 100 us */
 #define XI_PWM_CTL1		0xc8250
@@ -147,9 +157,33 @@
 #define   XI_AUX_SIZE_OF(v)	(((v) >> 20) & 0x1f)
 #define   XI_AUX_SYNC		(17u << 5 | 31u)	/* 18 fast wake, 32 sync */
 
+/* A port's drivers, and what it sends. */
+#define XI_DDI_BUF_CTL(port)	(0x64000u + (uint32_t)(port) * 0x100)
+#define   XI_BUF_ENABLE		(1u << 31)
+#define   XI_BUF_LEVEL_MASK	(0xfu << 24)
+#define   XI_BUF_LEVEL(n)	((uint32_t)(n) << 24)
+#define   XI_BUF_LEVEL_OF(v)	(((v) >> 24) & 0xf)
+#define   XI_BUF_IDLE		(1u << 7)
+#define XI_DP_TP_CTL(port)	(0x64040u + (uint32_t)(port) * 0x100)
+#define   XI_TP_ENABLE		(1u << 31)
+#define   XI_TP_ENHANCED	(1u << 18)
+#define   XI_TP_PATTERN_MASK	(7u << 8)
+#define   XI_TP_PAT1		(0u << 8)
+#define   XI_TP_PAT2		(1u << 8)
+#define   XI_TP_IDLE		(2u << 8)
+#define   XI_TP_NORMAL		(3u << 8)
+#define   XI_TP_PAT3		(4u << 8)
+
 /* The panel's registers (DPCD). */
 #define XI_DPCD_REV		0x000	/* then: max rate, max lanes */
 #define XI_DPCD_LINK_BW		0x100	/* then: lanes in use */
+#define XI_DPCD_PATTERN		0x102
+#define XI_DPCD_LANE_SET	0x103	/* to 0x106 */
+#define XI_DPCD_DOWNSPREAD	0x107	/* then: channel coding */
+#define XI_DPCD_EDP_CONF	0x10a
+#define XI_DPCD_RATE_SET	0x115
+#define XI_DPCD_STATUS		0x202	/* to 0x207 */
+#define XI_DPCD_POWER		0x600	/* 1: on, 2: asleep */
 
 /* The GGTT: 8-byte entries in the upper half of BAR 0. */
 #define XI_MMIO_SIZE		0x800000u

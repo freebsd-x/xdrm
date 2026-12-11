@@ -18,6 +18,8 @@ struct xi_aux {
 void xi_aux_init(struct xi_aux *a, const struct xi_hw *hw, unsigned port);
 /* The panel's own registers (DPCD). 0 or errno. */
 int xi_dpcd_read(struct xi_aux *a, uint32_t addr, uint8_t *buf, size_t len);
+int xi_dpcd_write(struct xi_aux *a, uint32_t addr, const uint8_t *buf,
+    size_t len);	/* up to 16 bytes */
 /* Its EDID, up to size bytes. Returns how many are good; 0: none. */
 size_t xi_edid_read(struct xi_aux *a, uint8_t *buf, size_t size);
 

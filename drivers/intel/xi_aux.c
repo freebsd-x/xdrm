@@ -18,6 +18,7 @@
 #define CMD_I2C_WRITE	0x0
 #define CMD_I2C_READ	0x1
 #define CMD_I2C_MORE	0x4	/* the I2C transaction goes on */
+#define CMD_DPCD_WRITE	0x8
 #define CMD_DPCD_READ	0x9
 
 #define REPLY_ACK	0x0	/* high half of the first byte */
@@ -162,6 +163,14 @@ xi_dpcd_read(struct xi_aux *a, uint32_t addr, uint8_t *buf, size_t len)
 {
 
 	return (read_all(a, CMD_DPCD_READ, addr, true, buf, len) ? 0 : EIO);
+}
+
+int
+xi_dpcd_write(struct xi_aux *a, uint32_t addr, const uint8_t *buf, size_t len)
+{
+
+	return (len <= DATA_MAX && command(a, CMD_DPCD_WRITE, addr, buf, NULL,
+	    (unsigned)len) == (int)len ? 0 : EIO);
 }
 
 static bool

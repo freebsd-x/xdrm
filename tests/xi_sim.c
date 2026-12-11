@@ -114,8 +114,11 @@ sim_reset(void)
 	regs[0x70188 / 4] = SIM_W * 4 / 64;
 	regs[0x70190 / 4] = ((SIM_H - 1u) << 16) | (SIM_W - 1);
 	regs[0x7019c / 4] = FW_SURF;
+	regs[0x64000 / 4] = 0x80000012;	/* 4 lanes to be had, 2 used */
+	regs[0x64040 / 4] = 0x80040300;
 	regs[0xc7200 / 4] = 0x80000008;
 	regs[0xc7204 / 4] = 7;
+	regs[0xc7208 / 4] = 0x40000000 | 2000;
 	regs[0xc720c / 4] = 0x01f40014;	/* light off 2 ms */
 	regs[0xc8250 / 4] = 0x80000000;
 	regs[0xc8254 / 4] = (uint32_t)SIM_LIGHT_MAX << 16 | SIM_LIGHT_MAX;
@@ -161,11 +164,17 @@ sim_reset_scaled(void)
 
 /* ── The panel, at the other end of the AUX channel ── */
 
-static uint8_t edid[256], offset;
+static uint8_t edid[256], offset, dpcd[0x700];
+static bool panel_off;
 static int aux_mode;
 static unsigned aux_count, log_lines;
 static uint64_t aux_done;
 static char last_log[128];
+
+static uint64_t power_at;	/* when its last change is through */
+static int link_mode;
+static uint32_t power_status(void);
+static uint8_t link_status(uint32_t reg);
 
 static void
 edid_sum(uint8_t *b)
@@ -197,23 +206,107 @@ edid_reset(void)
 	edid_sum(edid);
 	edid_sum(edid + 128);
 	offset = 0;
+	memset(dpcd, 0, sizeof(dpcd));
+	memcpy(dpcd, "\x12\x0a\xc2", 3);
+	memcpy(dpcd + 0x100, "\x0a\x82\0\x09\x09\0\0\x10\1\0\1", 11);
+	dpcd[0x600] = 1;
+	power_at = 0;
+	panel_off = false;
+	link_mode = SIM_LINK_OK;
 	aux_mode = SIM_AUX_OK;
 	aux_count = log_lines = 0;
 	aux_done = 0;
 	last_log[0] = 0;
 }
 
+/*
+ * Its power, which takes time to change; and the link. The panel reads it at
+ * swing 1, pre-emphasis 1 and no less, and only if both ends say the same.
+ */
+
+static uint32_t
+power_status(void)
+{
+	uint64_t now = xdrm_test_now();
+
+	if (regs[0xc7200 / 4] == 0 && now >= power_at &&
+	    !(regs[0xc7204 / 4] & 1))
+		return (0);
+	if (regs[0xc7204 / 4] & 1)
+		return (now < power_at ? 0x1000000a | 0x80000000 :
+		    regs[0xc7200 / 4]);
+	if (now < power_at)
+		return (0xa0000002);
+	return (now < power_at + 500000000 ? 0x08000000 : 0);
+}
+
+static void
+panel_power(uint32_t val)
+{
+	uint32_t old = regs[0xc7204 / 4];
+
+	if (val & 1 && !(old & 1)) {
+		if (power_status() != 0)
+			bad++;		/* too soon */
+		power_at = xdrm_test_now() + 200000000;
+		regs[0xc7200 / 4] = 0x80000008;
+	} else if (!(val & 1) && old & 1) {
+		/* The link off, the light too, the supply held. */
+		if (regs[0x64000 / 4] & 0x80000000 || !(old & 8) || val & 15 ||
+		    dpcd[0x600] != 2)
+			bad++;
+		power_at = xdrm_test_now() + 50000000;
+		memset(dpcd + 0x100, 0, sizeof(dpcd) - 0x100);
+	}
+}
+
+static uint8_t
+link_status(uint32_t reg)
+{
+	static const uint8_t pat[] = { 3, 0, 1, 4 };	/* the port's code */
+	uint32_t buf = regs[0x64000 / 4], tp = regs[0x64040 / 4];
+	unsigned p = dpcd[0x102] & 3, level = buf >> 24 & 15;
+	bool good = buf & 0x80000000 && tp & 0x80000000 &&
+	    dpcd[0x600] == 1 && dpcd[0x100] == 0x0a && dpcd[0x101] == 0x82 &&
+	    dpcd[0x107] == 0x10 && dpcd[0x108] == 1 && dpcd[0x10a] == 1 &&
+	    tp & 0x40000 && level == 5 && dpcd[0x103] == 0x09 &&
+	    dpcd[0x104] == 0x09 &&
+	    (tp >> 8 & 7) == pat[p] && link_mode != SIM_LINK_DEAD;
+
+	if (link_mode == SIM_LINK_NO_SYMBOLS && reg != 0x206 && p > 1)
+		return (good && reg == 0x202 ? 0x11 : 0);
+	switch (reg) {
+	case 0x202:
+		return (!good ? 0 : p == 1 ? 0x11 : 0x77);
+	case 0x204:
+		return (good && p != 1);
+	case 0x206:
+		return (0x55);	/* swing 1, pre-emphasis 1, both */
+	}
+	return (0);
+}
+
+static bool
+link_up(void)
+{
+
+	return (power_status() == 0x80000008 &&
+	    regs[0x7f008 / 4] & 0x80000000 && regs[0x6f400 / 4] & 0x80000000 &&
+	    regs[0x64000 / 4] & 0x80000000 &&
+	    (regs[0x64040 / 4] & 0x80000700) == 0x80000300);
+}
+
 /* A message for the panel. Returns the length of its answer, 0 for none. */
 static unsigned
 aux_message(const uint8_t *m, unsigned len, uint8_t *r)
 {
-	static const uint8_t dpcd0[] = { 0x12, 0x0a, 0xc2 };
-	static const uint8_t dpcd100[] = { 0x0a, 0x82 };
 	uint32_t addr = (m[0] & 15u) << 16 | m[1] << 8 | m[2];
 	unsigned n = len > 3 ? m[3] + 1u : 0, i;
 
 	aux_count++;
 	r[0] = 0;
+	if (!(power_status() & 0x80000000))
+		return (0);
 	if (aux_mode == SIM_AUX_DEAD || (aux_mode == SIM_AUX_DEAF_EVERY_3RD &&
 	    aux_count % 3 == 0))
 		return (0);
@@ -228,10 +321,18 @@ aux_message(const uint8_t *m, unsigned len, uint8_t *r)
 	switch (m[0] >> 4) {
 	case 9:
 		for (i = 0; i < n; i++)
-			r[1 + i] = addr + i < sizeof(dpcd0) ? dpcd0[addr + i] :
-			    addr + i >= 0x100 && addr + i < 0x102 ?
-			    dpcd100[addr + i - 0x100] : 0;
+			r[1 + i] = addr + i >= 0x202 && addr + i < 0x208 ?
+			    link_status(addr + i) : addr + i < sizeof(dpcd) ?
+			    dpcd[addr + i] : 0;
 		return (n + 1);
+	case 8:
+		if (!panel_off || len != 4 + n ||
+		    !((addr >= 0x100 && addr + n <= 0x116) ||
+		    (addr == 0x600 && n == 1)))
+			bad++;
+		else
+			memcpy(dpcd + addr, m + 4, n);
+		return (1);
 	case 4:
 		if (addr != 0x50 || n != 1 || len != 5)
 			bad++;
@@ -305,6 +406,21 @@ sim_rd(void *arg, uint32_t reg)
 	if (reg == 0x64010 && (aux_mode == SIM_AUX_STUCK ||
 	    xdrm_test_now() < aux_done))
 		return (0x80000000);
+	if (reg == 0xc7200)
+		return (power_status());
+	if (reg == 0x7f008)
+		return ((regs[reg / 4] & ~0x40000000u) |
+		    (regs[reg / 4] & 0x80000000) >> 1);
+	if (reg == 0x64000)
+		return ((regs[reg / 4] & ~0x80u) |
+		    (regs[reg / 4] & 0x80000000 ? 0 : 0x80));
+	if (reg == 0x70040 || reg == 0x70000) {
+		static uint32_t stopped;
+
+		if (!(regs[0x7f008 / 4] & 0x80000000))
+			return (reg == 0x70000 ? 0 : stopped);
+		stopped = (uint32_t)n;
+	}
 	if (reg == 0x70040)
 		return ((uint32_t)n);
 	if (reg == 0x70000) {
@@ -342,7 +458,8 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		return;
 	case 0x7019c:
 		regs[reg / 4] = val;
-		if (val & 0x3ffff)
+		if (val & 0x3ffff || (regs[0x70180 / 4] & 0x80000000 &&
+		    !(regs[0x7f008 / 4] & 0x80000000)))
 			bad++;		/* surfaces are 256 KB aligned */
 		latch_plane(&armed);
 		return;
@@ -363,10 +480,12 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		return;
 	case 0xc7204:
 		/* Only the light; and only with its PWM running. */
-		if ((val ^ regs[reg / 4]) & ~4u ||
+		if (panel_off)
+			panel_power(val);
+		if (((val ^ regs[reg / 4]) & ~(panel_off ? 0xfu : 4u)) ||
 		    ((val & 4) && !(regs[0xc8250 / 4] & 0x80000000)))
 			bad++;
-		if (!(val & 4))
+		if (!(val & 4) && regs[reg / 4] & 4)
 			unlit = xdrm_test_now();
 		regs[reg / 4] = val;
 		return;
@@ -385,6 +504,31 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		/* The duty does not take while the PWM is off. */
 		regs[reg / 4] = regs[0xc8250 / 4] & 0x80000000 ? val :
 		    val & 0xffff0000;
+		return;
+	case 0x7f008:
+		/* Off without planes; on once there is a link. */
+		if (!panel_off || (val ^ regs[reg / 4]) & 0x3fffffff ||
+		    (!(val & 0x80000000) && shown.ctl & 0x80000000) ||
+		    (val & 0x80000000 && (!(regs[0x6f400 / 4] & 0x80000000) ||
+		    (regs[0x64040 / 4] & 0x80000700) != 0x80000300)))
+			bad++;
+		regs[reg / 4] = val;
+		return;
+	case 0x6f400:
+		if (!panel_off || regs[0x7f008 / 4] & 0x80000000)
+			bad++;
+		regs[reg / 4] = val;
+		return;
+	case 0x64000:
+		if (!panel_off || regs[0x7f008 / 4] & 0x80000000 ||
+		    (val & 0x00ffff7f) != 0x00000012)
+			bad++;
+		regs[reg / 4] = val & ~0x80u;
+		return;
+	case 0x64040:
+		if (!panel_off || regs[0x7f008 / 4] & 0x80000000)
+			bad++;
+		regs[reg / 4] = val;
 		return;
 	case 0x7017c:
 		regs[reg / 4] = val;
@@ -450,6 +594,7 @@ sim_create(const char **why)
 	hw.hw_cursor = hw_cursor;
 	hw.log = sim_log;
 	hw.pch_pwm = true;
+	hw.panel_off = panel_off;
 	error = xi_create(&hw, &dev, why);
 	xdrm_test_set_device(error == 0 ? dev : NULL);
 	return (error);
@@ -528,11 +673,14 @@ unsigned
 sim_light(void)
 {
 
-	if (!(regs[0xc7204 / 4] & 4) || !(regs[0xc8250 / 4] & 0x80000000))
+	if (!link_up() || !(regs[0xc7204 / 4] & 4) || !(regs[0xc8250 / 4] & 0x80000000))
 		return (0);
 	return (regs[0xc8254 / 4] & 0xffff);
 }
 
+void sim_set_panel_off(bool on) { panel_off = on; }
+bool sim_panel_has_power(void) { return (power_status() != 0 && power_status() != 0x08000000); }
+void sim_set_link(int mode) { link_mode = mode; }
 void sim_set_aux(int mode) { aux_mode = mode; }
 uint8_t *sim_edid(void) { return (edid); }
 const char *sim_log_line(void) { return (last_log); }

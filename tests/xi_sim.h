@@ -35,6 +35,12 @@ unsigned sim_light(void);
 enum { SIM_AUX_OK, SIM_AUX_DEAD, SIM_AUX_STUCK, SIM_AUX_DEFERS,
 	SIM_AUX_DEAF_EVERY_3RD, SIM_AUX_SHORT, SIM_AUX_NO_EDID };
 void sim_set_aux(int mode);
+/* Let the driver turn the panel's power off (xi_hw.panel_off). */
+void sim_set_panel_off(bool on);
+bool sim_panel_has_power(void);
+/* How its link comes up again. */
+enum { SIM_LINK_OK, SIM_LINK_DEAD, SIM_LINK_NO_SYMBOLS };
+void sim_set_link(int mode);
 uint8_t *sim_edid(void);	/* 256 bytes, to spoil */
 const char *sim_log_line(void);	/* what the driver last said */
 void sim_set_hw_cursor(bool on);

@@ -401,6 +401,110 @@ TEST_F(Intel, Brightness) {
     EXPECT_EQ(3825u, sim_light());
 }
 
+// The same with the panel's power, its link and the pipe going off too.
+TEST_F(Intel, PanelPowerOffAndOn) {
+    const uint32_t regs[] = {0x7f008, 0x6f400, 0x64000, 0x64040, 0xc7204};
+    for (int aux : {SIM_AUX_OK, SIM_AUX_DEFERS, SIM_AUX_DEAF_EVERY_3RD}) {
+        sim_reset();
+        sim_set_panel_off(true);
+        sim_set_aux(aux);
+        start();
+        Dumb d = screenful(0x55), e = screenful(0x66), cur = dumb(64, 64, 0xff00ff00, DRM_FORMAT_ARGB8888);
+        ASSERT_EQ(0, on(d));
+        ASSERT_EQ(0, drmModeSetCursor(fd, crtc, cur.handle, 64, 64));
+        frames(1);
+        uint32_t before[5];
+        for (int i = 0; i < 5; i++) before[i] = sim_reg(regs[i]);
+        for (int round = 0; round < 4; round++) {
+            ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+            ASSERT_EQ(0, dpms(DRM_MODE_DPMS_STANDBY));
+            EXPECT_FALSE(sim_panel_has_power());
+            EXPECT_EQ(0u, sim_light());
+            if (round & 1) frames(600);
+            EXPECT_EQ(0u, sim_console_restores());
+            if (round & 2) ASSERT_EQ(0, on(e));
+            else ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
+            EXPECT_TRUE(sim_panel_has_power());
+            EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light()) << aux << " " << round;
+            frames(1);
+            EXPECT_EQ(round & 2 ? 0x66u : 0x55u, sim_pixel(300, 300));
+            EXPECT_EQ(0x00ff00u, sim_pixel(0, 0));
+            for (int i = 0; i < 5; i++) {
+                uint32_t level = i == 2 ? 5u << 24 : 0;  // as the panel asked
+                EXPECT_EQ(before[i] & ~level & ~0x40000000u,
+                          sim_reg(regs[i]) & ~level & ~0x40000080u) << i;
+            }
+            ASSERT_EQ(0, flip(round & 2 ? d : e));
+            ASSERT_TRUE(waitFlip());
+            EXPECT_EQ(round & 2 ? 0x55u : 0x66u, sim_pixel(300, 300));
+            ASSERT_EQ(0, flip(round & 2 ? e : d));
+            ASSERT_TRUE(waitFlip());
+            if (round & 2) { ASSERT_EQ(0, flip(d)); ASSERT_TRUE(waitFlip()); }
+        }
+        EXPECT_STREQ("link: trained, swing 1 pre-emphasis 1 (the firmware's level 0)", sim_log_line());
+        // The console gets it back from the dark as well.
+        ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+        ASSERT_EQ(0, drmDropMaster(fd));
+        EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
+        EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+        ASSERT_EQ(0, drmSetMaster(fd));
+        xdrm_test_close(fd);
+        fd = -1;
+        EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
+        EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+        xdrm_test_destroy_device();
+        created = false;
+        EXPECT_EQ(0u, sim_bad_writes());
+    }
+}
+
+// A panel that will not train: said so, and lit anyway, in good time.
+TEST_F(Intel, PanelThatDoesNotComeBack) {
+    for (int link : {SIM_LINK_DEAD, SIM_LINK_NO_SYMBOLS}) {
+        sim_reset();
+        sim_set_panel_off(true);
+        start();
+        ASSERT_EQ(0, on(screenful(0x55)));
+        ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+        sim_set_link(link);
+        uint64_t t = xdrm_test_now();
+        ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
+        EXPECT_LT(xdrm_test_now() - t, 2500000000u);
+        EXPECT_STREQ("link: not trained", sim_log_line());
+        EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
+        frames(1);
+        EXPECT_EQ(0x55u, sim_pixel(0, 0));
+        sim_set_link(SIM_LINK_OK);
+        ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+        ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
+        EXPECT_STRNE("link: not trained", sim_log_line());
+        xdrm_test_close(fd);
+        fd = -1;
+        xdrm_test_destroy_device();
+        created = false;
+        EXPECT_EQ(0u, sim_bad_writes());
+    }
+}
+
+// Links it would not know how to bring up stay up.
+TEST_F(Intel, KeepsALinkItDoesNotKnow) {
+    for (auto [reg, val] : {std::pair{0x64000u, 0x80000010u}, {0x64040u, 0x40300u}}) {
+        sim_reset();
+        sim_set_panel_off(true);
+        sim_set_reg(reg, val);
+        start();
+        ASSERT_EQ(0, on(screenful(0x55)));
+        ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+        EXPECT_TRUE(sim_panel_has_power());
+        EXPECT_EQ(0u, sim_light());
+        EXPECT_EQ(val, sim_reg(reg));
+        xdrm_test_close(fd);
+        fd = -1;
+        xdrm_test_destroy_device();
+        created = false;
+    }
+}
+
 // A light that is off, or done some other way: not ours.
 TEST_F(Intel, LeavesAStrangeLightAlone) {
     for (auto [reg, val] : {std::pair{0xc8250u, 0u}, {0xc7204u, 3u}, {0xc7200u, 0u}, {0xc8254u, 0u}}) {

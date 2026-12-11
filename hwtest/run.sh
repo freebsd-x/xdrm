@@ -2,6 +2,7 @@
 # xdrm_intel on this machine, after a test boot (arm.sh). As root:
 #   run.sh          10 s of moving colour bars, then back to the console
 #   run.sh keep     the same, and leave the driver loaded for a desktop
+#   run.sh keep paneloff   ...and let it turn a dark panel's power off
 #   run.sh unload   take the driver out again
 # Works over ssh too. Everything goes to result.txt, saved before each step.
 D=$(cd "$(dirname "$0")" && pwd)
@@ -26,6 +27,8 @@ N=$(dmesg_at)
 run timeout 10 "$D/xi_dump"
 if loaded xdrm_intel; then unload || { say "FAILED: an earlier xdrm_intel is in use"; exit 1; }; fi
 loaded xdrm || run kldload "$D/xdrm.ko" || { say "FAILED: kldload xdrm"; exit 1; }
+kenv -q -u hw.xdrm_intel.panel_off > /dev/null 2>&1
+[ "${2:-}" = paneloff ] && run kenv hw.xdrm_intel.panel_off=1
 run kldload "$D/xdrm_intel.ko" || { say "FAILED: kldload xdrm_intel"; exit 1; }
 sleep 1
 if [ ! -c /dev/dri/card0 ]; then

@@ -18,11 +18,13 @@
  * Turning the display off gives the plane back to the firmware's
  * framebuffer, which is the console's; so does a client that gives up
  * being master, as on a VT switch. DPMS off turns the panel's light off.
- * (The panel's power and its link stay on: to turn those on again takes
- * link training, a later step.) Register use follows Linux's i915 (MIT).
+ * With
+ * xi_hw.panel_off the pipe, the link and the panel's power go off as well
+ * (xi_link.c). Register use follows Linux's i915 (MIT).
  */
 #include "xi_aux.h"
 #include "xi_drv.h"
+#include "xi_link.h"
 #include "xi_readout.h"
 
 /* GGTT addresses: one slot per buffer that can be on screen or about to be. */
@@ -71,6 +73,9 @@ struct xi {
 		bool off;
 		uint32_t period, duty;
 	} light;
+	struct xi_link link;
+	bool link_ours;		/* can be stopped and started */
+	bool asleep;		/* it is stopped */
 	uint64_t line_ps;	/* one scanline, picoseconds */
 };
 
@@ -455,6 +460,32 @@ show_cursor(struct xi *x)
 	x->cursor_on = true;
 }
 
+/* In the dark: stop everything behind the light too. */
+static void
+sleep_panel(struct xi *x)
+{
+
+	if (!x->link_ours || x->asleep)
+		return;
+	hide_cursor(x);
+	wr(x, XI_PLANE_CTL(x->pipe), 0);
+	wr(x, XI_PLANE_SURF(x->pipe), 0);
+	wait_frame(x);
+	x->asleep = true;
+	xi_link_off(&x->link);
+}
+
+/* The planes are off then. */
+static void
+wake_panel(struct xi *x)
+{
+
+	if (!x->asleep)
+		return;
+	x->asleep = false;
+	(void)xi_link_on(&x->link);
+}
+
 /* Back to the firmware's picture, for the console. */
 static void
 show_firmware(struct xi *x)
@@ -464,6 +495,7 @@ show_firmware(struct xi *x)
 	if (!x->showing)
 		return;
 	x->showing = false;
+	wake_panel(x);
 	hide_cursor(x);
 	if (x->hw.fw_fb != NULL)
 		memset(x->hw.fw_fb, 0, x->hw.fw_fb_size);
@@ -549,6 +581,7 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 		return;		/* the screen is the console's */
 	if (cs->enable && !cs->active && x->showing && x->light.ours) {
 		light_off(x);
+		sleep_panel(x);
 		return;
 	}
 	if (!cs->active) {
@@ -559,6 +592,7 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 	/* What changed in the dark was not shown. */
 	all = first || x->light.off || st == NULL;
 	x->showing = true;
+	wake_panel(x);
 	if (first && x->p.fit && !x->wm_ready)
 		raise_watermark(x);
 	if (first && x->cursor != NULL && !x->cursor_ready)
@@ -753,6 +787,8 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	conn->nmodes = 1;
 	fill_mode(&conn->modes[0], &x->p);
 	ask_panel(x, dev, conn);
+	x->link_ours = hw->panel_off && x->light.ours &&
+	    xi_link_init(&x->link, &x->hw, x->p.trans);
 	error = xdrm_device_init(dev);
 	if (error != 0)
 		goto fail;

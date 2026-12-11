@@ -178,6 +178,8 @@ xi_attach(device_t dev)
 	hw.pch_pwm = pci_get_device(dev) >> 8 == 0x19 ||
 	    pci_get_device(dev) >> 8 == 0x59;
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.backlight", &hw.pch_pwm);
+	/* Not yet tried on enough machines to be the default. */
+	TUNABLE_BOOL_FETCH("hw.xdrm_intel.panel_off", &hw.panel_off);
 	error = xi_create(&hw, &sc->dev, &why);
 	if (error != 0) {
 		device_printf(dev, "cannot take over the screen: %s\n",

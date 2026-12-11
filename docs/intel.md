@@ -15,12 +15,14 @@ Native Intel display driver, no LinuxKPI. First target: Kaby Lake-R UHD 620
 3. **Panel** (written, tested on the simulated display; not yet on hardware):
    brightness through `/dev/backlight` (Sunrise Point's PWM only:
    `hw.xdrm_intel.backlight` overrides), the light off and on for DPMS, the
-   console's picture while there is no DRM master (a VT switch). Panel power
-   stays on: after it the link needs training, which is step 4.
+   console's picture while there is no DRM master (a VT switch).
 4. **Modesetting**: first the AUX channel (written, tested on the simulated
    panel; not yet on hardware): the panel's EDID and what link it can do,
-   logged at attach. Then panel power and DP link training, clocks,
-   watermarks, hotplug, external screens over HDMI and DP.
+   logged at attach. Panel power and DP link training (also written, also
+   only simulated; off unless `hw.xdrm_intel.panel_off=1`): a dark screen's
+   pipe, link and panel power go off, and the firmware's link is trained
+   again when it lights. Then clocks, watermarks, hotplug, external screens
+   over HDMI and DP.
 
 Testing on hardware needs a boot without i915kms; only one driver can own
 the GPU. `hwtest/`: `prepare.sh` builds (no root), `arm.sh` makes the next
