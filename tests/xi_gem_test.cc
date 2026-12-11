@@ -458,18 +458,45 @@ TEST_F(Gem, BufferNotes) {
     EXPECT_EQ(0u, bu.busy);
 }
 
-// The display reads memory past the caches: a cached buffer would show
-// yesterday's picture.
-TEST_F(Gem, CachedBuffersAreNotShown) {
+// The display reads memory past the caches: from when it is to show a buffer,
+// the GPU draws past them too.
+TEST_F(Gem, WhatIsDrawnCanBeShown) {
     drmModeRes* res = drmModeGetResources(fd);
     ASSERT_NE(nullptr, res);
     drmModeConnector* c = drmModeGetConnector(fd, res->connectors[0]);
     ASSERT_NE(nullptr, c);
     const Buf b = make(SIM_W * 4 * SIM_H);
-    uint32_t fb = 0;
+    const Buf batch = make(4096);
+    store(batch, kB + 64, 0x112233);
+    ASSERT_EQ(0, exec({at(b, kB), at(batch, kA)}));
+    EXPECT_EQ(0x83u, gpu_store_pte() & 0xfff);  // cached
+    const unsigned flushes = xdrm_test_flushes();
+    uint32_t fb = 0, again = 0;
     ASSERT_EQ(0, drmModeAddFB(fd, SIM_W, SIM_H, 24, 32, SIM_W * 4, b.handle, &fb));
-    EXPECT_NE(0, drmModeSetCrtc(fd, res->crtcs[0], fb, 0, 0, res->connectors,
+    EXPECT_EQ(flushes + 1, xdrm_test_flushes());  // what was drawn before
+    ASSERT_EQ(0, drmModeAddFB(fd, SIM_W, SIM_H, 24, 32, SIM_W * 4, b.handle, &again));
+    EXPECT_EQ(flushes + 1, xdrm_test_flushes());
+    ASSERT_EQ(0, drmModeRmFB(fd, again));
+    EXPECT_EQ(0, drmModeSetCrtc(fd, res->crtcs[0], fb, 0, 0, res->connectors,
                                 1, c->modes));
+    xdrm_test_advance(50'000'000);
+    EXPECT_EQ(0x112233u, sim_pixel(16, 0));
+    // The same addresses, in the same context: not as they were.
+    store(batch, kB + 64, 0x445566);
+    ASSERT_EQ(0, exec({at(b, kB), at(batch, kA)}));
+    EXPECT_EQ(0x1bu, gpu_store_pte() & 0xfff);
+    EXPECT_EQ(0x445566u, sim_pixel(16, 0));
+    // Nor at others, or after it is not shown any more.
+    ASSERT_EQ(0, drmModeRmFB(fd, fb));
+    store(batch, kB + 0x1000000 + 64, 1);
+    ASSERT_EQ(0, exec({at(b, kB + 0x1000000), at(batch, kA)}));
+    EXPECT_EQ(0x1bu, gpu_store_pte() & 0xfff);
+    drm_i915_gem_caching ca = {};
+    ca.handle = b.handle;
+    EXPECT_EQ(0, io(DRM_IOCTL_I915_GEM_GET_CACHING, &ca));
+    EXPECT_EQ(uint32_t(I915_CACHING_NONE), ca.caching);
+    ca.caching = I915_CACHING_CACHED;
+    EXPECT_NE(0, io(DRM_IOCTL_I915_GEM_SET_CACHING, &ca));
     drmModeFreeConnector(c);
     drmModeFreeResources(res);
 }

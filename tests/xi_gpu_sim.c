@@ -267,7 +267,9 @@ run(struct stream *s, uint64_t end)
 				return (false);
 			s->steps = sub.steps;
 		} else if (op >> 29 == 3) {	/* 3D: not for us */
-			n = op >> 16 == 0x6904 ? 0 : (op & 0xff) + 1;
+			/* (PIPELINE_SELECT and VF_STATISTICS have no more) */
+			n = op >> 16 == 0x6904 || op >> 16 == 0x680b ? 0 :
+			    (op & 0xff) + 1;
 			while (n-- > 0)
 				(void)fetch(s);
 		} else {

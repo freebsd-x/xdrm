@@ -97,6 +97,8 @@ struct xdrm_mem *xdrm_mem_alloc(size_t size, bool wc, void **kva);
 /* Bus address of its i-th 4 KB page. */
 uint64_t xdrm_mem_paddr(struct xdrm_mem *m, size_t i);
 void xdrm_mem_free(struct xdrm_mem *m);
+/* Write what the CPU's caches hold of it to memory. */
+void xdrm_mem_flush(struct xdrm_mem *m);
 
 /*
  * Files the core makes, for userland to pass around. They are always ready

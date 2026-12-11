@@ -11,6 +11,8 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <xf86drm.h>
+#include <xf86drmMode.h>
+#include <drm_fourcc.h>
 
 #include <cerrno>
 #include <cstdarg>
@@ -246,6 +248,94 @@ TEST_F(Mesa, RunsCommands) {
     VK(vkDestroySemaphore)(dev, sem, nullptr);
     VK(vkDestroyEvent)(dev, ev, nullptr);
     VK(vkDestroyCommandPool)(dev, pool, nullptr);
+}
+
+// What the compositor does: a linear image of Mesa's, put on the screen.
+TEST_F(Mesa, PicturesReachTheScreen) {
+    VkExternalMemoryImageCreateInfo ei = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+    ei.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ei};
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = VK_FORMAT_B8G8R8A8_UNORM;
+    ii.extent = {SIM_W, SIM_H, 1};
+    ii.mipLevels = ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkImage img;
+    ASSERT_EQ(VK_SUCCESS, VK(vkCreateImage)(dev, &ii, nullptr, &img));
+    VkMemoryRequirements req;
+    VK(vkGetImageMemoryRequirements)(dev, img, &req);
+    VkExportMemoryAllocateInfo em = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+    em.handleTypes = ei.handleTypes;
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &em};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    VkDeviceMemory m;
+    ASSERT_EQ(VK_SUCCESS, VK(vkAllocateMemory)(dev, &ai, nullptr, &m));
+    ASSERT_EQ(VK_SUCCESS, VK(vkBindImageMemory)(dev, img, m, 0));
+    const VkImageSubresource sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    VkSubresourceLayout l;
+    VK(vkGetImageSubresourceLayout)(dev, img, &sub, &l);
+    EXPECT_EQ(0u, l.offset);
+    EXPECT_EQ(0u, l.rowPitch % 64) << "the display cannot show it";
+    void* p = nullptr;
+    ASSERT_EQ(VK_SUCCESS, VK(vkMapMemory)(dev, m, 0, VK_WHOLE_SIZE, 0, &p));
+    for (uint32_t y = 0; y < SIM_H; y++)
+        for (uint32_t x = 0; x < SIM_W; x++)
+            reinterpret_cast<uint32_t*>(static_cast<char*>(p) + y * l.rowPitch)[x] =
+                0xff000000 | x << 10 | y;
+
+    VkMemoryGetFdInfoKHR gi = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+    gi.memory = m;
+    gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    int fd = -1;
+    ASSERT_EQ(VK_SUCCESS,
+              reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+                  VK(vkGetDeviceProcAddr)(dev, "vkGetMemoryFdKHR"))(dev, &gi, &fd));
+    // As the display's side of it, another file of the device's.
+    const int card = xdrm_test_open();
+    ASSERT_GE(card, 0);
+    uint32_t h = 0, fb = 0;
+    ASSERT_EQ(0, drmPrimeFDToHandle(card, fd, &h));
+    const uint32_t hs[4] = {h}, pitches[4] = {uint32_t(l.rowPitch)}, offs[4] = {};
+    ASSERT_EQ(0, drmModeAddFB2(card, SIM_W, SIM_H, DRM_FORMAT_XRGB8888, hs, pitches, offs, &fb, 0));
+    EXPECT_EQ(0, drmCloseBufferHandle(card, h));
+    drmModeRes* res = drmModeGetResources(card);
+    ASSERT_NE(nullptr, res);
+    drmModeConnector* c = drmModeGetConnector(card, res->connectors[0]);
+    ASSERT_NE(nullptr, c);
+    EXPECT_EQ(0, drmModeSetCrtc(card, res->crtcs[0], fb, 0, 0, res->connectors, 1, c->modes));
+    drmModeFreeConnector(c);
+    drmModeFreeResources(res);
+    xdrm_test_advance(50'000'000);
+    EXPECT_EQ(0u, sim_pixel(0, 0));
+    EXPECT_EQ(300u << 10 | 200, sim_pixel(300, 200));
+    EXPECT_EQ((SIM_W - 1u) << 10 | (SIM_H - 1u), sim_pixel(SIM_W - 1, SIM_H - 1));
+
+    // It can go on drawing in it.
+    VkCommandPool pool;
+    VkCommandBuffer cb = begin(&pool);
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.image = img;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VK(vkCmdPipelineBarrier)(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &b);
+    const VkClearColorValue red = {{1, 0, 0, 1}};
+    VK(vkCmdClearColorImage)(cb, img, VK_IMAGE_LAYOUT_GENERAL, &red, 1, &b.subresourceRange);
+    ASSERT_EQ(VK_SUCCESS, VK(vkEndCommandBuffer)(cb));
+    VkSubmitInfo s = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    s.commandBufferCount = 1;
+    s.pCommandBuffers = &cb;
+    EXPECT_EQ(VK_SUCCESS, VK(vkQueueSubmit)(queue, 1, &s, VK_NULL_HANDLE));
+    EXPECT_EQ(VK_SUCCESS, VK(vkQueueWaitIdle)(queue));
+    VK(vkDestroyCommandPool)(dev, pool, nullptr);
+
+    close(fd);
+    xdrm_test_close(card);
+    VK(vkDestroyImage)(dev, img, nullptr);
+    VK(vkFreeMemory)(dev, m, nullptr);
 }
 
 TEST_F(Mesa, PassesMemoryOn) {

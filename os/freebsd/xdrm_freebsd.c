@@ -316,6 +316,13 @@ xdrm_mem_free(struct xdrm_mem *m)
 	xdrm_free(m);
 }
 
+void
+xdrm_mem_flush(struct xdrm_mem *m)
+{
+
+	pmap_flush_cache_range(m->kva, m->kva + ptoa(m->npages));
+}
+
 /* ── Files to pass around ────────────────────────────────────────────── */
 
 struct xdrm_fd {

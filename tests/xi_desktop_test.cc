@@ -5,8 +5,12 @@
 #include <gtest/gtest.h>
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <drm_fourcc.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
 
 #include <cerrno>
 #include <cstring>
@@ -14,7 +18,9 @@
 #include <vector>
 
 #include "xdrm_test.h"
+#include "xi_gpu_sim.h"
 #include "xi_sim.h"
+#include "drm/i915_drm.h"
 #include "xserver/drm_device.h"
 #include "xserver/seat_manager.h"
 
@@ -76,7 +82,7 @@ protected:
         ASSERT_TRUE(drm->discoverResources());
         ASSERT_EQ(1u, drm->outputs().size());
         EXPECT_EQ(uint32_t(SIM_W), drm->outputs()[0].mode.width_);
-        EXPECT_FALSE(drm->canImportBuffers());
+        EXPECT_FALSE(drm->canImportBuffers());  // no GPU set up
         drm->setCopyScanout(true);
         ASSERT_TRUE(drm->forceEnableDisplay());
     }
@@ -117,6 +123,101 @@ TEST_F(IntelDesktop, FramesReachTheScreen) {
         ASSERT_EQ(want(tag % 16, SIM_W - 1, SIM_H - 1), sim_pixel(SIM_W - 1, SIM_H - 1));
     }
     EXPECT_GE(sim_surface(), 0x20000000u);
+}
+
+// With its GPU: frames drawn into the GPU's own buffers, shown as they are.
+class IntelGpuDesktop : public ::testing::Test {
+protected:
+    TestSeat seat;
+    std::unique_ptr<DrmDevice> drm;
+    int render = -1;
+    bool pending = false;
+
+    void SetUp() override {
+        if (access("/dev/dri/card0", F_OK) != 0) GTEST_SKIP() << "DrmDevice looks for /dev/dri";
+        sim_reset();
+        gpu_reset(GPU_OK);
+        const char* why = nullptr;
+        ASSERT_EQ(0, sim_create(&why));
+        ASSERT_EQ(0, gpu_attach());
+        auto r = DrmDevice::create(seat);
+        ASSERT_TRUE(r);
+        drm = std::move(*r);
+        ASSERT_TRUE(drm->discoverResources());
+        ASSERT_TRUE(drm->canImportBuffers());
+        ASSERT_TRUE(drm->forceEnableDisplay());
+        render = xdrm_test_open_render();
+        ASSERT_GE(render, 0);
+    }
+    void TearDown() override {
+        if (render >= 0) xdrm_test_close(render);
+        drm.reset();
+        xdrm_test_destroy_device();
+        EXPECT_EQ(0, xdrm_test_allocations());
+        EXPECT_EQ(0u, sim_bad_writes());
+        EXPECT_EQ(0u, gpu_bad()) << gpu_bad_why();
+    }
+    // As a Vulkan driver would: a buffer of the GPU's, full of a colour, to pass on.
+    int picture(uint32_t colour, size_t stride) {
+        drm_i915_gem_create c = {};
+        c.size = stride * SIM_H;
+        EXPECT_EQ(0, drmIoctl(render, DRM_IOCTL_I915_GEM_CREATE, &c));
+        drm_i915_gem_mmap_offset m = {};
+        m.handle = c.handle;
+        m.flags = I915_MMAP_OFFSET_WB;
+        EXPECT_EQ(0, drmIoctl(render, DRM_IOCTL_I915_GEM_MMAP_OFFSET, &m));
+        auto* p = static_cast<uint32_t*>(xdrm_test_mmap(render, m.offset, c.size));
+        EXPECT_NE(nullptr, p);
+        for (size_t i = 0; p && i < c.size / 4; i++) p[i] = colour;
+        int fd = -1;
+        EXPECT_EQ(0, drmPrimeHandleToFD(render, c.handle, DRM_CLOEXEC, &fd));
+        EXPECT_EQ(0, drmCloseBufferHandle(render, c.handle));
+        return fd;
+    }
+    uint32_t import(uint32_t colour) {
+        const int fd = picture(colour, SIM_W * 4);
+        auto fb = drm->importFdAndAddFb(fd, SIM_W, SIM_H, DRM_FORMAT_XRGB8888, SIM_W * 4);
+        close(fd);
+        EXPECT_TRUE(fb) << fb.error().message();
+        return fb.value_or(0);
+    }
+    bool flip(uint32_t fb) {
+        pending = true;
+        if (!drm->flipOutput(0, fb, &pending)) return false;
+        for (int ms = 0; pending && ms < 50; ms++) { xdrm_test_advance(1'000'000); drm->handleEvent(); }
+        return !pending;
+    }
+};
+
+TEST_F(IntelGpuDesktop, FramesAreShownAsTheyAre) {
+    const uint32_t a = import(0x123456), b = import(0xabcdef);
+    EXPECT_TRUE(drm->canShow(0, a));
+    EXPECT_EQ(0u, sim_pixel(5, 5)) << "black until there is a frame";
+    for (int i = 0; i < 5; i++) {
+        ASSERT_TRUE(flip(a));
+        EXPECT_EQ(0x123456u, sim_pixel(SIM_W - 1, SIM_H - 1));
+        ASSERT_TRUE(flip(b));
+        EXPECT_EQ(0xabcdefu, sim_pixel(0, 0));
+    }
+    // Away and back (as another VT): black, and then frames again.
+    ASSERT_TRUE(drm->forceEnableDisplay());
+    xdrm_test_advance(50'000'000);
+    EXPECT_EQ(0u, sim_pixel(5, 5));
+    ASSERT_TRUE(flip(a));
+    EXPECT_EQ(0x123456u, sim_pixel(5, 5));
+    EXPECT_EQ(0, drmModeRmFB(drm->fd(), b));
+    EXPECT_EQ(0, drmModeRmFB(drm->fd(), a));
+}
+
+TEST_F(IntelGpuDesktop, SaysWhatItCannotShow) {
+    EXPECT_FALSE(drm->canShow(0, 12345));
+    EXPECT_FALSE(drm->canShow(7, import(1)));
+    // Lines not a multiple of 64 bytes.
+    const size_t stride = SIM_W * 4 + 16;
+    const int fd = picture(2, stride);
+    auto fb = drm->importFdAndAddFb(fd, SIM_W, SIM_H, DRM_FORMAT_XRGB8888, stride);
+    close(fd);
+    EXPECT_FALSE(fb && drm->canShow(0, *fb));
 }
 
 TEST_F(IntelDesktop, SleepAndWake) {

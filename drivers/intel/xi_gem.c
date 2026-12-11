@@ -31,6 +31,7 @@ struct gpu {
 	struct xdrm_lock *lock;
 	unsigned chip, rev;
 	uint64_t serial;	/* of the batch */
+	LIST_HEAD(, client) clients;
 };
 
 /* A buffer at an address. Holds a reference to it. */
@@ -54,6 +55,7 @@ struct context {
 };
 
 struct client {
+	LIST_ENTRY(client) link;
 	LIST_HEAD(, context) contexts;
 	unsigned ncontexts;
 	uint32_t next_id;
@@ -132,6 +134,7 @@ client_of(struct xdrm_file *f)
 			return (NULL);
 		LIST_INIT(&cl->contexts);
 		cl->next_id = 1;
+		LIST_INSERT_HEAD(&gpu_of(f)->clients, cl, link);
 		*priv = cl;
 	}
 	return (cl);
@@ -197,25 +200,59 @@ gem_file_close(struct xdrm_file *f)
 		context_free(gpu, c);
 	}
 	*priv = NULL;
+	LIST_REMOVE(cl, link);
 	xdrm_free(cl);
 	leave(gpu);
+}
+
+/* From all of its addresses. */
+static void
+unbind_everywhere(struct gpu *gpu, struct client *cl, struct xdrm_gem *g)
+{
+	struct binding *b, *next;
+	struct context *c;
+
+	LIST_FOREACH(c, &cl->contexts, link)
+		RB_FOREACH_SAFE(b, bindings, &c->bound, next)
+			if (b->gem == g)
+				unbind(gpu, c, b);
 }
 
 static void
 gem_handle_close(struct xdrm_file *f, struct xdrm_gem *g)
 {
 	struct client *cl = *xdrm_file_gpu_priv(f);
-	struct binding *b, *next;
-	struct context *c;
 	struct gpu *gpu;
 
 	if (cl == NULL)
 		return;
 	gpu = enter(f);		/* so no batch is using it */
-	LIST_FOREACH(c, &cl->contexts, link)
-		RB_FOREACH_SAFE(b, bindings, &c->bound, next)
-			if (b->gem == g)
-				unbind(gpu, c, b);
+	unbind_everywhere(gpu, cl, g);
+	leave(gpu);
+}
+
+/*
+ * The display reads memory, not the cache that the GPU shares with the CPU:
+ * the GPU is not to use it for this buffer any more. (Mesa has its batches
+ * leave that to the page tables, for a buffer it passes on.) Batches name
+ * their buffers, so unbound is enough: the next one binds it as it now is.
+ *
+ * What the CPU writes to it may be late on the screen; what it reads is
+ * right. WC would be no good: the mappings there are would stay cached.
+ */
+static void
+gem_scanout(struct xdrm_file *f, struct xdrm_gem *g)
+{
+	struct client *cl;
+	struct gpu *gpu;
+
+	gpu = enter(f);
+	if (!g->scanout) {
+		g->scanout = true;
+		LIST_FOREACH(cl, &gpu->clients, link)
+			unbind_everywhere(gpu, cl, g);
+		xdrm_mem_flush(xdrm_gem_mem(g));
+	}
 	leave(gpu);
 }
 
@@ -442,7 +479,7 @@ bind(struct gpu *gpu, struct context *c, struct xdrm_gem *g, uint64_t va)
 	if (b == NULL)
 		return (ENOMEM);
 	error = xi_vm_map(c->vm, va, xdrm_gem_mem(g), 0, g->size / 4096,
-	    !g->wc);
+	    !g->wc && !g->scanout);
 	if (error != 0) {
 		xdrm_free(b);
 		return (error);
@@ -778,7 +815,7 @@ ioctl_set_caching(struct xdrm_file *f, void *data)
 
 	if (g == NULL)
 		return (ENOENT);
-	wc = g->wc;
+	wc = g->wc || g->scanout;
 	xdrm_gem_put(g);
 	/* As it is, or not at all. */
 	return ((r->caching == I915_CACHING_CACHED && !wc) ||
@@ -793,7 +830,7 @@ ioctl_get_caching(struct xdrm_file *f, void *data)
 
 	if (g == NULL)
 		return (ENOENT);
-	r->caching = g->wc ? I915_CACHING_NONE : I915_CACHING_CACHED;
+	r->caching = g->wc || g->scanout ? I915_CACHING_NONE : I915_CACHING_CACHED;
 	xdrm_gem_put(g);
 	return (0);
 }
@@ -968,6 +1005,7 @@ static const struct xdrm_gpu xi_gpu = {
 	.nioctls = XDRM_ARRAY_SIZE(gem_ioctls),
 	.file_close = gem_file_close,
 	.handle_close = gem_handle_close,
+	.scanout = gem_scanout,
 	.destroy = gem_destroy,
 };
 
@@ -985,6 +1023,7 @@ xi_gem_attach(struct xdrm_device *dev, struct xi_gt *gt, unsigned chip,
 		return (ENOMEM);
 	}
 	gpu->gt = gt;
+	LIST_INIT(&gpu->clients);
 	gpu->chip = chip;
 	gpu->rev = rev;
 	dev->gpu_priv = gpu;

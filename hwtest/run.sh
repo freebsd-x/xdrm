@@ -6,6 +6,7 @@
 #   run.sh gpu      set up the render engine too, and try it
 #   run.sh gpuhang  ...and hang it on purpose: does it recover?
 #   run.sh vk       the render engine, and Vulkan on it
+#   run.sh desktop  the same, and leave it loaded for a desktop drawn by the GPU
 #   run.sh unload   take the driver out again
 # Works over ssh too. Everything goes to result.txt, saved before each step.
 D=$(cd "$(dirname "$0")" && pwd)
@@ -34,7 +35,8 @@ kenv -q -u hw.xdrm_intel.panel_off > /dev/null 2>&1
 kenv -q -u hw.xdrm_intel.gt > /dev/null 2>&1
 [ "${2:-}" = paneloff ] && run kenv hw.xdrm_intel.panel_off=1
 [ "${1:-}" = gpu ] && run kenv hw.xdrm_intel.gt=1
-[ "${1:-}" = vk ] && run kenv hw.xdrm_intel.gt=1
+case "${1:-}" in vk|desktop) VK=1 ;; *) VK= ;; esac
+[ -n "$VK" ] && run kenv hw.xdrm_intel.gt=1
 [ "${1:-}" = gpuhang ] && run kenv hw.xdrm_intel.gt=2
 run kldload "$D/xdrm_intel.ko" || { say "FAILED: kldload xdrm_intel"; exit 1; }
 sleep 1
@@ -50,7 +52,7 @@ run timeout -k 5 40 "$D/xdrm_try" --show 10; OK=$?
 sleep 1
 wait
 say "== the display while the bars showed"; cat "$D/during.txt" >> "$R"
-if [ "${1:-}" = vk ]; then
+if [ -n "$VK" ]; then
 	run ls -lL /dev/dri
 	run sysctl hw.dri
 	echo "Vulkan..."
@@ -58,7 +60,11 @@ if [ "${1:-}" = vk ]; then
 fi
 say "== kernel messages"
 dmesg | tail -n +$((N + 1)) >> "$R"
-if [ "${1:-}" != keep ]; then run unload; fi
+case "${1:-}" in
+keep) ;;
+desktop) [ $OK = 0 ] || run unload ;;	# not on that
+*) run unload ;;
+esac
 sync
 [ $OK = 0 ] && say "PASSED" || say "FAILED"
 grep -E 'flips in|^pipe|takeover|GPU |no 3D|^device:|: right|: WRONG|^FAILED:|VULKAN' "$R"

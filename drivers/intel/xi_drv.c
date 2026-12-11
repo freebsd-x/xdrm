@@ -530,6 +530,14 @@ one_to_one(const struct xdrm_plane_state *s)
 	    (s->src_x & 0xffff) == 0 && (s->src_y & 0xffff) == 0);
 }
 
+/* The display does not see the caches. */
+static bool
+in_memory(const struct xdrm_gem *g)
+{
+
+	return (g->wc || g->scanout);
+}
+
 static int
 xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 {
@@ -550,8 +558,7 @@ xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 		    !one_to_one(p))
 			return (EINVAL);
 	}
-	/* (The display does not see the CPU's caches.) */
-	if (p->fb != NULL && (!p->fb->gem[0]->wc || p->fb->offsets[0] != 0 ||
+	if (p->fb != NULL && (!in_memory(p->fb->gem[0]) || p->fb->offsets[0] != 0 ||
 	    p->fb->pitches[0] % 64 != 0 || p->fb->pitches[0] / 64 > 0x3ff ||
 	    (uint64_t)p->fb->pitches[0] * p->fb->height > SURF_SLOT_SIZE ||
 	    p->src_x >> 16 > 0x1fff || p->src_y >> 16 > 0x1fff))
@@ -559,7 +566,7 @@ xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 	if (x->cursor != NULL) {
 		c = st->planes[x->cursor->index] ?
 		    st->planes[x->cursor->index] : x->cursor->state;
-		if (c->fb != NULL && (!c->fb->gem[0]->wc ||
+		if (c->fb != NULL && (!in_memory(c->fb->gem[0]) ||
 		    c->fb->offsets[0] != 0 ||
 		    c->fb->width != c->fb->height || (c->fb->width != 64 &&
 		    c->fb->width != 128 && c->fb->width != 256) ||

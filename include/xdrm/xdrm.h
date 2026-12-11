@@ -100,6 +100,8 @@ struct xdrm_gem {
 	uint64_t id;
 	uint64_t mmap_offset;		/* 0 until asked for */
 	bool wc;			/* write-combining, not cached */
+	bool scanout;			/* cached, but not by the GPU: what it
+					 * draws is for the display */
 	uint32_t tiling, stride;	/* a note for userland (the GPU's) */
 	LIST_ENTRY(xdrm_gem) link;	/* dev->gems */
 };
@@ -266,6 +268,9 @@ struct xdrm_gpu {
 	void (*file_close)(struct xdrm_file *f);
 	/* The file no longer has this buffer. */
 	void (*handle_close)(struct xdrm_file *f, struct xdrm_gem *g);
+	/* The display is to show this cached buffer: see to it that what is
+	 * drawn gets to memory (and set scanout). */
+	void (*scanout)(struct xdrm_file *f, struct xdrm_gem *g);
 	/* The device goes: no files, lock not held. */
 	void (*destroy)(struct xdrm_device *dev);
 };

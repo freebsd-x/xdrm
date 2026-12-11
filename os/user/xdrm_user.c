@@ -337,6 +337,23 @@ xdrm_mem_free(struct xdrm_mem *m)
 	xdrm_free(m);
 }
 
+static unsigned flushes;
+
+void
+xdrm_mem_flush(struct xdrm_mem *m)
+{
+
+	(void)m;
+	flushes++;
+}
+
+unsigned
+xdrm_test_flushes(void)
+{
+
+	return (flushes);
+}
+
 void
 xdrm_os_file_notify(struct xdrm_file *f)
 {

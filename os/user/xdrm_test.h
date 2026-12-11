@@ -47,6 +47,7 @@ void xdrm_test_set_privileged(bool root);
 /* Called when something sleeps on what only another process would change. */
 void xdrm_test_on_sleep(void (*fn)(void));
 unsigned xdrm_test_wakeups(void);	/* so far */
+unsigned xdrm_test_flushes(void);	/* of memory, so far */
 /* Live allocations of the core (leak checks). */
 long xdrm_test_allocations(void);
 
