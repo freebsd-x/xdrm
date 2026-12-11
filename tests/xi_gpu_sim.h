@@ -21,7 +21,9 @@ struct xi_hw;
 enum { GPU_OK, GPU_ASLEEP, GPU_NO_RESET, GPU_ONLY_FULL_RESET, GPU_DEAF,
 	GPU_NEVER_IDLE,
 	GPU_SLOW,		/* takes 3 ms to start */
-	GPU_SLOW_NO_IRQ };	/* ...and its interrupts get lost */
+	GPU_SLOW_NO_IRQ,	/* ...and its interrupts get lost */
+	GPU_WAKES_LATE,		/* only answers when asked again */
+	GPU_FORGETS };		/* what it was doing, in its sleep */
 
 void gpu_reset(int mode);
 void gpu_set_mode(int mode);
@@ -29,6 +31,7 @@ void gpu_hw(struct xi_hw *hw);		/* an xi_hw that drives it */
 int gpu_attach(void);	/* to the test's device */
 void gpu_set_gem_limit(uint64_t bytes);
 uint32_t gpu_reg(uint32_t reg);
+uint32_t gpu_peek(uint32_t reg);	/* as the driver would read it */
 void gpu_set_reg(uint32_t reg, uint32_t val);
 uint64_t gpu_ggtt(uint32_t addr);	/* the entry for an address */
 unsigned gpu_bad(void);

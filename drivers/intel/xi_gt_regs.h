@@ -22,6 +22,24 @@
 #define XI_FW_MEDIA		0xa270
 #define XI_FW_MEDIA_ACK		0x0d88
 #define   XI_FW_KERNEL		XI_BIT(0)
+#define   XI_FW_NUDGE		XI_BIT(15)
+
+/* Its sleep, RC6. */
+#define XI_RC6_CTX_INFO		0x8504		/* 0: cannot save its state */
+#define XI_RC_CONTROL		0xa090
+#define   XI_RC_ON		(XI_BIT(31) | XI_BIT(27) | XI_BIT(18))
+#define XI_RC_STATE		0xa094
+#define XI_RC6_WAKE_LIMIT	0xa09c
+#define XI_RC_INTERVAL		0xa0a8		/* in 1.28 us */
+#define XI_RC_HYSTERESIS	0xa0ac
+#define XI_RC_SLEEP		0xa0b0
+#define XI_RC6_THRESHOLD	0xa0b8
+#define XI_MEDIA_PG_HYSTERESIS	0xa0c4
+#define XI_RENDER_PG_HYSTERESIS	0xa0c8
+#define XI_PG_ENABLE		0xa210
+#define XI_GUC_MAX_IDLE		0xc3e4
+#define XI_MAX_IDLE(ring)	((ring) + 0x54u)
+#define XI_RC6_TIME		0x138108	/* asleep so far, in 1.28 us */
 
 #define XI_GDRST		0x941c
 #define   XI_GDRST_ALL		XI_BIT(0)

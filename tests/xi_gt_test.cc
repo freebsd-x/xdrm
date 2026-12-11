@@ -34,6 +34,7 @@ protected:
     void stop() {
         xi_gt_destroy(gt);
         gt = nullptr;
+        EXPECT_EQ(0u, gpu_bad()) << gpu_bad_why();  // before a reset forgets
     }
     void TearDown() override {
         if (gt != nullptr) stop();
@@ -250,6 +251,121 @@ TEST_F(Gt, AClockWeDoNotKnowIsLeftAlone) {
     hw.keep_clock = true;
     ASSERT_EQ(0, xi_gt_create(&hw, kGgtt, kGgttEnd, &gt, &why));
     EXPECT_EQ(0x77u, gpu_reg(0xa008));
+}
+
+uint32_t sleptMs() { return static_cast<uint32_t>(uint64_t(gpu_peek(0x138108)) * 1280 / 1000000); }
+
+TEST_F(Gt, SleepsWhenIdle) {
+    ASSERT_EQ(0, start());
+    EXPECT_EQ(0x88040000u, gpu_reg(0xa090));
+    EXPECT_EQ(3u, gpu_reg(0xa210));
+    {
+        User u(gt);
+        u.store(kVa + 4096, 1);
+        ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+        xdrm_test_advance(4'000'000);
+        EXPECT_EQ(1u, gpu_reg(0x130044) & 1);  // not yet: there may be more
+        uint32_t was = sleptMs();
+        xdrm_test_advance(2'000'000);
+        EXPECT_EQ(0u, (gpu_reg(0x130044) | gpu_reg(0xd84) | gpu_reg(0xd88)) & 1);
+        EXPECT_EQ(kFast, gpu_reg(0xa008));
+        xdrm_test_advance(100'000'000);
+        EXPECT_EQ(kSlow, gpu_reg(0xa008));
+        EXPECT_NEAR(101, sleptMs() - was, 1);
+        // Awake, and all is as it was.
+        for (uint32_t i = 0; i < 5; i++) {
+            u.store(kVa + 4096, 100 + i);
+            ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+            EXPECT_EQ(100 + i, u.p[1024]);
+            EXPECT_EQ(kFast, gpu_reg(0xa008));
+            xdrm_test_advance(20'000'000);
+        }
+        xdrm_test_advance(100'000'000);
+        was = sleptMs();
+        xi_gt_timestamp(gt);  // wakes it; not for good
+        xdrm_test_advance(10'000'000);
+        EXPECT_NEAR(5, sleptMs() - was, 1);
+        // Not in a batch, however long it takes.
+        gpu_set_mode(GPU_SLOW);
+        was = sleptMs();
+        ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+        EXPECT_EQ(was, sleptMs());
+        gpu_set_mode(GPU_OK);
+        // A hang does not keep it awake.
+        const uint32_t loop[] = {0x18800101, uint32_t(kVa), uint32_t(kVa >> 32)};
+        memcpy(u.p, loop, sizeof(loop));
+        EXPECT_EQ(ETIMEDOUT, xi_ctx_run(u.ctx, kVa, 50));
+        EXPECT_EQ(0x88040000u, gpu_reg(0xa090));
+        xdrm_test_advance(10'000'000);
+        EXPECT_EQ(0u, gpu_reg(0x130044) & 1);
+    }
+    stop();  // while it sleeps
+    EXPECT_EQ(before, xdrm_test_allocations());
+    EXPECT_EQ(0u, gpu_reg(0xa090) | gpu_reg(0xa210));
+}
+
+TEST_F(Gt, AskedAgainItWakesUp) {
+    ASSERT_EQ(0, start(GPU_WAKES_LATE)) << why;
+    User u(gt);
+    for (uint32_t i = 0; i < 3; i++) {
+        u.store(kVa + 4096, i);
+        ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+        EXPECT_EQ(i, u.p[1024]);
+        xdrm_test_advance(20'000'000);
+        EXPECT_EQ(0u, gpu_reg(0x130044) & 1);
+    }
+}
+
+TEST_F(Gt, NeverWakesUpAgain) {
+    ASSERT_EQ(0, start());
+    User u(gt);
+    xdrm_test_advance(20'000'000);
+    gpu_set_mode(GPU_ASLEEP);
+    u.store(kVa + 4096, 1);
+    EXPECT_EQ(EIO, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_STREQ("the GPU does not wake up", gpu_log());
+    EXPECT_EQ(0u, xi_gt_timestamp(gt));
+    gpu_set_mode(GPU_OK);
+    EXPECT_EQ(EIO, xi_ctx_run(u.ctx, kVa, 100));  // its context is lost
+    User v(gt);
+    v.store(kVa + 4096, 2);
+    EXPECT_EQ(0, xi_ctx_run(v.ctx, kVa, 100));
+}
+
+TEST_F(Gt, NoSleepIfItForgets) {
+    ASSERT_EQ(0, start());
+    gpu_set_mode(GPU_FORGETS);
+    xdrm_test_advance(20'000'000);
+    xi_gt_timestamp(gt);
+    EXPECT_NE(nullptr, strstr(gpu_log(), "lost")) << gpu_log();
+    EXPECT_EQ(0u, gpu_reg(0xa090));
+    xdrm_test_advance(100'000'000);
+    EXPECT_EQ(1u, gpu_reg(0x130044) & 1);
+    stop();
+    gpu_reset(GPU_OK);
+    xi_hw hw;
+    gpu_hw(&hw);
+    ASSERT_EQ(0, xi_gt_create(&hw, kGgtt, kGgttEnd, &gt, &why));
+    gpu_set_mode(GPU_FORGETS);
+    // It goes on without.
+    EXPECT_EQ(0, xi_gt_selftest(gt, false));
+    EXPECT_NE(0u, gpu_reg(0x40e0));
+    EXPECT_NE(0u, gpu_reg(0xc800));
+    EXPECT_EQ(0u, gpu_reg(0xa090));
+    stop();
+    for (bool stay : {true, false}) {  // asked not to; nowhere to save to
+        gpu_reset(GPU_OK);
+        gpu_hw(&hw);
+        hw.stay_awake = stay;
+        if (!stay) gpu_set_reg(0x8504, 0);
+        ASSERT_EQ(0, xi_gt_create(&hw, kGgtt, kGgttEnd, &gt, &why));
+        EXPECT_EQ(0u, gpu_reg(0xa090));
+        EXPECT_EQ(0, xi_gt_selftest(gt, false));
+        xdrm_test_advance(100'000'000);
+        EXPECT_EQ(1u, gpu_reg(0x130044) & 1);
+        EXPECT_EQ(kSlow, gpu_reg(0xa008));
+        stop();
+    }
 }
 
 TEST_F(Gt, AnInterruptSaysWhen) {

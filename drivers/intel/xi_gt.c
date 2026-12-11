@@ -84,19 +84,39 @@ static const struct {
 	{ XI_FW_MEDIA, XI_FW_MEDIA_ACK },
 };
 
+/* An answer can get lost, if it was waking up by itself right then: another
+ * request brings both. (WaRsForcewakeAddDelayForAck) */
+static bool
+wake_ack(struct xi_gt *gt, unsigned i, uint32_t val)
+{
+	unsigned pass;
+	bool ok;
+
+	ok = wait_reg(gt, fw[i].ack, XI_FW_KERNEL, val, 5);
+	for (pass = 0; pass < 10 && !ok; pass++) {
+		(void)wait_reg(gt, fw[i].ack, XI_FW_NUDGE, 0, 5);
+		wr(gt, fw[i].reg, XI_SET(XI_FW_NUDGE));
+		(void)wait_reg(gt, fw[i].ack, XI_FW_NUDGE, XI_FW_NUDGE, 5);
+		ok = (rd(gt, fw[i].ack) & XI_FW_KERNEL) == val;
+		wr(gt, fw[i].reg, XI_CLEAR(XI_FW_NUDGE));
+	}
+	return (ok);
+}
+
 static bool
 wake(struct xi_gt *gt)
 {
 	unsigned i;
 
 	for (i = 0; i < XDRM_ARRAY_SIZE(fw); i++) {
-		wr(gt, fw[i].reg, XI_CLEAR(0xffff));
-		if (!wait_reg(gt, fw[i].ack, XI_FW_KERNEL, 0, 50))
+		wr(gt, fw[i].reg, XI_CLEAR(XI_FW_KERNEL));
+		if (!wake_ack(gt, i, 0))
 			return (false);
 		wr(gt, fw[i].reg, XI_SET(XI_FW_KERNEL));
-		if (!wait_reg(gt, fw[i].ack, XI_FW_KERNEL, XI_FW_KERNEL, 50))
-			return (false);
 	}
+	for (i = 0; i < XDRM_ARRAY_SIZE(fw); i++)
+		if (!wake_ack(gt, i, XI_FW_KERNEL))
+			return (false);
 	return (true);
 }
 
@@ -544,11 +564,34 @@ wait_until(struct xi_gt *gt, bool (*ready)(struct xi_gt *, struct xi_ctx *),
 	}
 }
 
-/* ── The clock ───────────────────────────────────────────────────────── */
+/* All that is set up once, the engine included. */
+static void
+all_init(struct xi_gt *gt)
+{
+	unsigned i;
 
-/* Fast while there is something to do, and for so long after. */
+	for (i = 0; i < XDRM_ARRAY_SIZE(gt_wa); i++)
+		wr(gt, gt_wa[i].reg, (rd(gt, gt_wa[i].reg) &
+		    ~gt_wa[i].clear) | gt_wa[i].set);
+	/* Memory types 0-7: write-back, write-combining, (display), uncached,
+	 * then write-back of ages 0-3. */
+	wr(gt, XI_PAT_LO, 0x07u | 0x09u << 8 | 0x03u << 16 | 0x00u << 24);
+	wr(gt, XI_PAT_HI, 0x0bu | 0x1bu << 8 | 0x2bu << 16 | 0x3bu << 24);
+	engine_init(gt);
+}
+
+/* ── Power ───────────────────────────────────────────────────────────── */
+
+/*
+ * With nothing to do for a while, the GPU is let go to sleep (RC6: off but
+ * for a little memory that keeps its state; the hardware does that), and
+ * after some more its clock is turned down, so as not to wake up fast for
+ * nothing. Asleep, most of its registers are not there.
+ */
+#define SLEEP_HOLD_NS	5000000u
 #define CLOCK_HOLD_NS	50000000u
 
+/* (Works asleep, too.) */
 static void
 clock_ask(struct xi_gt *gt, bool fast)
 {
@@ -559,10 +602,51 @@ clock_ask(struct xi_gt *gt, bool fast)
 }
 
 static void
-clock_idle(void *arg)
+idle_tick(void *arg)
+{
+	struct xi_gt *gt = arg;
+
+	if (gt->may_sleep && gt->awake) {
+		let_sleep(gt);
+		gt->awake = false;
+		if (gt->clock_fast)
+			xdrm_timer_arm(gt->idle_timer,
+			    gt->idle_since + CLOCK_HOLD_NS);
+	} else if (gt->clock_fast)
+		clock_ask(gt, false);
+}
+
+static void
+sleep_setup(struct xi_gt *gt)
+{
+	static const uint32_t rings[] = { 0x2000, 0x12000, 0x1a000, 0x22000 };
+	unsigned i;
+
+	wr(gt, XI_RC_CONTROL, 0);
+	wr(gt, XI_RC6_WAKE_LIMIT, 54u << 16);
+	wr(gt, XI_RC_INTERVAL, 125000);
+	wr(gt, XI_RC_HYSTERESIS, 25);
+	for (i = 0; i < XDRM_ARRAY_SIZE(rings); i++)
+		wr(gt, XI_MAX_IDLE(rings[i]), 10);
+	wr(gt, XI_GUC_MAX_IDLE, 10);
+	wr(gt, XI_RC_SLEEP, 0);
+	wr(gt, XI_MEDIA_PG_HYSTERESIS, 250);
+	wr(gt, XI_RENDER_PG_HYSTERESIS, 250);
+	wr(gt, XI_RC6_THRESHOLD, 37500);
+	wr(gt, XI_RC_CONTROL, XI_RC_ON);
+	wr(gt, XI_PG_ENABLE, 3);	/* parts of it, separately */
+}
+
+static void
+sleep_stop(struct xi_gt *gt)
 {
 
-	clock_ask(arg, false);
+	if (!gt->may_sleep)
+		return;
+	gt->may_sleep = false;
+	wr(gt, XI_PG_ENABLE, 0);
+	wr(gt, XI_RC_CONTROL, 0);
+	wr(gt, XI_RC_STATE, 0);
 }
 
 static void
@@ -572,82 +656,126 @@ clock_setup(struct xi_gt *gt)
 	wr(gt, XI_PM_INTR_MASK, 0xffffffff);
 	wr(gt, XI_RP_LIMITS, XI_RP_FREQ(gt->clock_max));
 	wr(gt, XI_RP_CONTROL, XI_RP_ON);
-	xdrm_lock_lock(gt->clock_lock);
+	xdrm_lock_lock(gt->idle_lock);
 	clock_ask(gt, false);
-	xdrm_lock_unlock(gt->clock_lock);
+	xdrm_lock_unlock(gt->idle_lock);
+}
+
+/* At the start, and after a reset. Awake. */
+static void
+power_setup(struct xi_gt *gt)
+{
+
+	if (gt->clock_min != 0)
+		clock_setup(gt);
+	if (gt->may_sleep)
+		sleep_setup(gt);
 }
 
 static int
-clock_start(struct xi_gt *gt)
+power_start(struct xi_gt *gt)
 {
 	uint32_t cap = rd(gt, XI_RP_CAP);
 	uint32_t min = XI_RP_CAP_MIN(cap), max = XI_RP_CAP_MAX(cap);
 	char line[64];
 
-	if (gt->hw.keep_clock)
-		return (0);
+	gt->idle_lock = xdrm_lock_create("xigpuidle", false);
+	if (gt->idle_lock == NULL)
+		return (ENOMEM);
+	gt->idle_timer = xdrm_timer_create(idle_tick, gt, gt->idle_lock);
+	if (gt->idle_timer == NULL) {
+		xdrm_lock_destroy(gt->idle_lock);
+		gt->idle_lock = NULL;
+		return (ENOMEM);
+	}
 	/* 100 MHz to 2 GHz, or it is not what we think. */
-	if (min < 2 || max <= min || max > 40) {
+	if (!gt->hw.keep_clock && (min < 2 || max <= min || max > 40)) {
 		snprintf(line, sizeof(line), "GPU clock: %08x? Left alone",
 		    cap);
 		say(gt, line);
-		return (0);
+	} else if (!gt->hw.keep_clock) {
+		gt->clock_old[0] = rd(gt, XI_RP_REQUEST);
+		gt->clock_old[1] = rd(gt, XI_RP_CONTROL);
+		gt->clock_max = max * 3;
+		gt->clock_min = min * 3;
 	}
-	gt->clock_lock = xdrm_lock_create("xigpuclk", false);
-	if (gt->clock_lock == NULL)
-		return (ENOMEM);
-	gt->clock_timer = xdrm_timer_create(clock_idle, gt, gt->clock_lock);
-	if (gt->clock_timer == NULL) {
-		xdrm_lock_destroy(gt->clock_lock);
-		gt->clock_lock = NULL;
-		return (ENOMEM);
+	if (!gt->hw.stay_awake) {
+		gt->may_sleep = rd(gt, XI_RC6_CTX_INFO) != 0;
+		if (!gt->may_sleep)
+			say(gt, "GPU sleep: nowhere to save its state");
 	}
-	gt->clock_old[0] = rd(gt, XI_RP_REQUEST);
-	gt->clock_old[1] = rd(gt, XI_RP_CONTROL);
-	gt->clock_max = max * 3;
-	gt->clock_min = min * 3;
-	clock_setup(gt);
+	power_setup(gt);
 	return (0);
 }
 
+/* Awake from here on, until let go of: see power_done(). */
+static bool
+power_up(struct xi_gt *gt)
+{
+	bool was;
+
+	xdrm_lock_lock(gt->idle_lock);
+	xdrm_timer_cancel(gt->idle_timer);
+	was = gt->awake;
+	gt->awake = true;
+	xdrm_lock_unlock(gt->idle_lock);
+	if (was)
+		return (true);
+	if (!wake(gt)) {
+		say(gt, "the GPU does not wake up");
+		let_sleep(gt);
+		xdrm_lock_lock(gt->idle_lock);
+		gt->awake = false;
+		xdrm_lock_unlock(gt->idle_lock);
+		return (false);
+	}
+	if (gt->may_sleep && rd(gt, XI_RC6_CTX_INFO) == 0) {
+		say(gt, "GPU sleep: its state got lost; no more of that");
+		sleep_stop(gt);
+		(void)engine_reset(gt);
+		all_init(gt);
+		power_setup(gt);
+	}
+	return (true);
+}
+
 static void
-clock_stop(struct xi_gt *gt)
+power_busy(struct xi_gt *gt)
 {
 
+	xdrm_lock_lock(gt->idle_lock);
+	if (gt->clock_min != 0 && !gt->clock_fast)
+		clock_ask(gt, true);
+	xdrm_lock_unlock(gt->idle_lock);
+}
+
+static void
+power_done(struct xi_gt *gt)
+{
+
+	xdrm_lock_lock(gt->idle_lock);
+	gt->idle_since = xdrm_now_ns();
+	xdrm_timer_arm(gt->idle_timer, gt->idle_since +
+	    (gt->may_sleep ? SLEEP_HOLD_NS : CLOCK_HOLD_NS));
+	xdrm_lock_unlock(gt->idle_lock);
+}
+
+/* Awake, when it is done; or not at all. */
+static void
+power_stop(struct xi_gt *gt)
+{
+
+	if (gt->idle_lock == NULL)
+		return;
+	(void)power_up(gt);
+	xdrm_timer_destroy(gt->idle_timer);
+	xdrm_lock_destroy(gt->idle_lock);
+	gt->idle_lock = NULL;
+	sleep_stop(gt);
 	if (gt->clock_min == 0)
 		return;
-	xdrm_lock_lock(gt->clock_lock);
-	xdrm_timer_cancel(gt->clock_timer);
-	xdrm_lock_unlock(gt->clock_lock);
-	xdrm_timer_destroy(gt->clock_timer);
-	xdrm_lock_destroy(gt->clock_lock);
 	wr(gt, XI_RP_REQUEST, gt->clock_old[0]);
 	wr(gt, XI_RP_CONTROL, gt->clock_old[1]);
-	gt->clock_min = 0;
-}
-
-static void
-clock_busy(struct xi_gt *gt)
-{
-
-	if (gt->clock_min == 0)
-		return;
-	xdrm_lock_lock(gt->clock_lock);
-	xdrm_timer_cancel(gt->clock_timer);
-	if (!gt->clock_fast)
-		clock_ask(gt, true);
-	xdrm_lock_unlock(gt->clock_lock);
-}
-
-static void
-clock_done(struct xi_gt *gt)
-{
-
-	if (gt->clock_min == 0)
-		return;
-	xdrm_lock_lock(gt->clock_lock);
-	xdrm_timer_arm(gt->clock_timer, xdrm_now_ns() + CLOCK_HOLD_NS);
-	xdrm_lock_unlock(gt->clock_lock);
 }
 
 static int make_image(struct xi_gt *gt);
@@ -670,6 +798,10 @@ xi_gt_create(const struct xi_hw *hw, uint32_t start, uint32_t end,
 	if (gt->ggtt_pages > XI_GT_PAGES)
 		gt->ggtt_pages = XI_GT_PAGES;
 	gt->next_id = 1;
+	/* (Nobody else is to keep it awake: the firmware did, maybe.) */
+	for (i = 0; i < XDRM_ARRAY_SIZE(fw); i++)
+		wr(gt, fw[i].reg, XI_CLEAR(0xffff));
+	gt->awake = true;
 	if (!wake(gt)) {
 		*why = "the GPU does not wake up";
 		let_sleep(gt);
@@ -690,16 +822,9 @@ xi_gt_create(const struct xi_hw *hw, uint32_t start, uint32_t end,
 		goto fail;
 	}
 	read_fuses(gt);
-	for (i = 0; i < XDRM_ARRAY_SIZE(gt_wa); i++)
-		wr(gt, gt_wa[i].reg, (rd(gt, gt_wa[i].reg) &
-		    ~gt_wa[i].clear) | gt_wa[i].set);
-	/* Memory types 0-7: write-back, write-combining, (display), uncached,
-	 * then write-back of ages 0-3. */
-	wr(gt, XI_PAT_LO, 0x07u | 0x09u << 8 | 0x03u << 16 | 0x00u << 24);
-	wr(gt, XI_PAT_HI, 0x0bu | 0x1bu << 8 | 0x2bu << 16 | 0x3bu << 24);
-	engine_init(gt);
+	all_init(gt);
 	irq_start(gt);
-	error = clock_start(gt);
+	error = power_start(gt);
 	if (error == 0)
 		error = make_image(gt);
 	if (error != 0) {
@@ -720,8 +845,8 @@ xi_gt_destroy(struct xi_gt *gt)
 
 	if (gt == NULL)
 		return;
+	power_stop(gt);
 	irq_stop(gt);
-	clock_stop(gt);
 	/* It must not write to its status page any more. */
 	(void)engine_reset(gt);
 	wr(gt, XI_HWS_PGA, 0);
@@ -899,7 +1024,11 @@ xi_ctx_run(struct xi_ctx *c, uint64_t va, unsigned timeout_ms)
 
 	if (c->dead || gt->lost)
 		return (EIO);
-	clock_busy(gt);
+	if (!power_up(gt)) {
+		c->dead = true;
+		return (EIO);
+	}
+	power_busy(gt);
 	emit(c, va);
 	regs[XI_LRC_TAIL] = c->tail;
 	submit(gt, c->id, c->image.ggtt | XI_DESC_VALID | XI_DESC_48BIT |
@@ -912,7 +1041,7 @@ xi_ctx_run(struct xi_ctx *c, uint64_t va, unsigned timeout_ms)
 		done = wait_until(gt, finished, c, timeout_ms);
 	/* And its context saved. */
 	if (done && wait_until(gt, idle, c, 100)) {
-		clock_done(gt);
+		power_done(gt);
 		return (0);
 	}
 
@@ -926,8 +1055,8 @@ xi_ctx_run(struct xi_ctx *c, uint64_t va, unsigned timeout_ms)
 	wr(gt, XI_FAULT, 0);
 	if (engine_reset(gt))
 		engine_init(gt);
-	if (gt->clock_min != 0)
-		clock_setup(gt);	/* it may have been reset too */
+	power_setup(gt);	/* it may have been reset too */
+	power_done(gt);
 	return (ETIMEDOUT);
 }
 
@@ -993,10 +1122,13 @@ xi_gt_timestamp(struct xi_gt *gt)
 {
 	uint32_t hi, lo;
 
+	if (!power_up(gt))
+		return (0);
 	do {
 		hi = rd(gt, XI_TIMESTAMP + 4);
 		lo = rd(gt, XI_TIMESTAMP);
 	} while (hi != rd(gt, XI_TIMESTAMP + 4));
+	power_done(gt);
 	return ((uint64_t)hi << 32 | lo);
 }
 
@@ -1010,6 +1142,7 @@ xi_gt_resets(const struct xi_gt *gt)
 /* ── Does it work? ───────────────────────────────────────────────────── */
 
 #define TEST_RUNS	200
+#define SLEEP_TEST_MS	500u
 #define TEST_VA		0x123456789000ull
 
 struct test {
@@ -1097,8 +1230,29 @@ xi_gt_selftest(struct xi_gt *gt, bool hang)
 		snprintf(line, sizeof(line), "GPU clock: %u to %u MHz, "
 		    "was %u at the end of that", gt->clock_min * 50 / 3,
 		    gt->clock_max * 50 / 3,
-		    XI_RP_ACTUAL(rd(gt, XI_RP_STATUS)) * 50 / 3);
+		    XI_RP_ACTUAL(power_up(gt) ? rd(gt, XI_RP_STATUS) : 0) *
+		    50 / 3);
+		power_done(gt);
 		say(gt, line);
+	}
+	if (error == 0 && gt->may_sleep) {
+		/* Nothing for a while; then it must still know all it did. */
+		uint32_t from = rd(gt, XI_RC6_TIME);
+
+		gt->hw.delay_us(gt->hw.arg, SLEEP_TEST_MS * 1000);
+		snprintf(line, sizeof(line), "GPU sleep: %u of %u ms",
+		    (unsigned)((uint64_t)(rd(gt, XI_RC6_TIME) - from) * 1280 /
+		    1000000), SLEEP_TEST_MS);
+		for (n = 0; n < 2 && error == 0; n++) {
+			test_batch(&t[n], 0xbed0 + n);
+			error = xi_ctx_run(t[n].ctx, TEST_VA, 500);
+			if (error == 0 && ((volatile uint32_t *)t[n].kva)
+			    [1024 + 4] != 0xbed0 + n)
+				error = EIO;
+		}
+		say(gt, line);
+		if (error != 0)
+			say(gt, "GPU sleep: does not work after it");
 	}
 	if (error == 0 && hang) {
 		/* Jump to itself; then the other context must still run. */

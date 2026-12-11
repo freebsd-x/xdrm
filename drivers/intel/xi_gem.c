@@ -964,11 +964,13 @@ static int
 ioctl_reg_read(struct xdrm_file *f, void *data)
 {
 	struct drm_i915_reg_read *r = data;
-	struct gpu *gpu = gpu_of(f);
+	struct gpu *gpu;
 
 	if ((r->offset & ~(uint64_t)I915_REG_READ_8B_WA) != REG_TIMESTAMP)
 		return (EINVAL);
+	gpu = enter(f);
 	r->val = xi_gt_timestamp(gpu->gt);
+	leave(gpu);
 	return (0);
 }
 

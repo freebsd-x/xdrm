@@ -28,7 +28,7 @@ static bool hung, reset_ready;
 static struct xi_hw self;
 static unsigned irqs, waits;
 static bool in_irq, pending;
-static uint64_t due;
+static uint64_t due, asleep_since, slept;
 
 /* Translations it remembers until told not to. */
 #define NTLB 256
@@ -439,11 +439,51 @@ needs_wake(uint32_t reg)
 	    reg < 0xd000) || (reg >= 0xe000 && reg < 0xe900));
 }
 
+static bool
+held_awake(void)
+{
+
+	return ((regs[0xd84 / 4] & regs[0x130044 / 4] & regs[0xd88 / 4] & 1));
+}
+
+/* Nobody keeps it awake; and it was told that it may. */
+static uint64_t
+asleep_ns(void)
+{
+
+	return (slept + (asleep_since != 0 ? xdrm_now_ns() - asleep_since : 0));
+}
+
+static void
+woken(bool is)
+{
+	unsigned i;
+
+	if (is && asleep_since != 0) {
+		slept = asleep_ns();
+		asleep_since = 0;
+		if (mode == GPU_FORGETS) {
+			regs[0x8504 / 4] = 0;
+			for (i = 0x2000; i < 0x2700; i += 4)
+				if (i != 0x23a0)
+					regs[i / 4] = 0;
+			for (i = 0x4000; i < 0x5000; i += 4)
+				regs[i / 4] = 0;
+			for (i = 0xc800; i < 0xd000; i += 4)
+				regs[i / 4] = 0;
+		}
+	} else if (!is && asleep_since == 0 &&
+	    (regs[0xa090 / 4] & 0x80040000) == 0x80040000)
+		asleep_since = xdrm_now_ns();
+}
+
 static uint32_t
 rd(void *arg, uint32_t reg)
 {
 
 	(void)arg;
+	if (reg == 0x138108)
+		return ((uint32_t)(asleep_ns() / 1280));
 	if (reg == 0x44200)
 		return (regs[reg / 4] |
 		    ((regs[0x44308 / 4] & regs[0x4430c / 4]) != 0));
@@ -485,16 +525,20 @@ wr(void *arg, uint32_t reg, uint32_t val)
 	uint32_t set = val & (val >> 16), clear = ~val & (val >> 16);
 
 	(void)arg;
-	if (needs_wake(reg) && (regs[0xd84 / 4] & regs[0x130044 / 4] &
-	    regs[0xd88 / 4] & 1) == 0)
+	if (needs_wake(reg) && reg != 0xa008 && !held_awake())
 		oops("write of %x asleep", reg);
 	switch (reg) {
 	case 0xa278: case 0xa188: case 0xa270: {
 		uint32_t ack = reg == 0xa278 ? 0xd84 : reg == 0xa188 ?
 		    0x130044 : 0xd88;
 
-		if (mode != GPU_ASLEEP)
+		if (mode != GPU_ASLEEP && (mode != GPU_WAKES_LATE ||
+		    set != 1)) {
 			regs[ack / 4] = (regs[ack / 4] & ~clear) | set;
+			if (mode == GPU_WAKES_LATE && (set & 0x8000))
+				regs[ack / 4] |= 1;
+		}
+		woken(held_awake());
 		break;
 	}
 	case 0x941c:
@@ -624,6 +668,8 @@ gpu_reset(int how)
 	for (i = 0; i < NPTES; i++)
 		ptes[i] = 0xdead0001;	/* the firmware's */
 	mode = how;
+	asleep_since = slept = 0;
+	regs[0x8504 / 4] = 1;
 	bad = denied = batches = elsp_n = ntlb = irqs = waits = 0;
 	hung = reset_ready = in_irq = pending = false;
 	regs[0x145998 / 4] = 0x061217;	/* 300 to 1150 MHz */
@@ -655,6 +701,13 @@ gpu_set_gem_limit(uint64_t bytes)
 {
 
 	xdrm_test_device()->gem_limit = bytes;
+}
+
+uint32_t
+gpu_peek(uint32_t reg)
+{
+
+	return (rd(NULL, reg));
 }
 
 void

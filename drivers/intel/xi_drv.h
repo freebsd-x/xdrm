@@ -31,6 +31,7 @@ struct xi_hw {
 	void (*console_restore)(void *arg);
 	bool hw_cursor;
 	void (*log)(void *arg, const char *line);	/* optional */
+	bool stay_awake;		/* the GPU: no power saving */
 	bool keep_clock;		/* the GPU's: as it is */
 	bool pch_pwm;			/* its south display has XI_PWM_* */
 	bool panel_off;			/* dark: the panel's power off too */

@@ -15,6 +15,7 @@
 #include <sys/mutex.h>
 #include <sys/rman.h>
 #include <sys/sx.h>
+#include <sys/sysctl.h>
 #include <sys/cons.h>
 
 #include <machine/bus.h>
@@ -45,6 +46,7 @@ struct xi_softc {
 	void *intr;
 	struct mtx irq_lock;
 	volatile u_int irqs;
+	struct sysctl_ctx_list sysctls;
 	unsigned strays;		/* in a row; the handler's */
 };
 
@@ -230,6 +232,7 @@ xi_gt_start(struct xi_softc *sc, const struct xi_hw *machine)
 	if (gt == 0 || pci_get_device(sc->self) >> 8 != 0x59 ||
 	    hw.ggtt_size < GT_GGTT_END)
 		return;
+	TUNABLE_BOOL_FETCH("hw.xdrm_intel.stay_awake", &hw.stay_awake);
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.keep_clock", &hw.keep_clock);
 	if (xi_irq_alloc(sc)) {
 		hw.irqs = xi_irqs;
@@ -250,6 +253,17 @@ xi_gt_start(struct xi_softc *sc, const struct xi_hw *machine)
 		xi_gt_destroy(g);
 		xi_irq_free(sc);
 	}
+}
+
+/* How long the GPU has slept since it was turned on, ms (goes round after
+ * an hour and a half). */
+static int
+xi_sysctl_slept(SYSCTL_HANDLER_ARGS)
+{
+	struct xi_softc *sc = arg1;
+	u_int ms = (u_int)((uint64_t)xi_rd(sc, XI_RC6_TIME) * 1280 / 1000000);
+
+	return (sysctl_handle_int(oidp, &ms, 0, req));
 }
 
 static int
@@ -330,6 +344,11 @@ xi_attach(device_t dev)
 		xi_irq_free(sc);
 		goto fail;
 	}
+	sysctl_ctx_init(&sc->sysctls);
+	SYSCTL_ADD_PROC(&sc->sysctls,
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_slept_ms", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
+	    0, xi_sysctl_slept, "IU", "how long the GPU has slept");
 	if (xi_brightness(sc->dev) >= 0)
 		sc->light = backlight_register("intel_backlight", dev);
 	return (0);
@@ -347,6 +366,7 @@ xi_detach(device_t dev)
 	if (sc->dev != NULL) {
 		if (!xdrm_device_retire(sc->dev))
 			return (EBUSY);
+		(void)sysctl_ctx_free(&sc->sysctls);
 		if (sc->light != NULL)
 			backlight_destroy(sc->light);
 		sc->light = NULL;
