@@ -29,6 +29,7 @@ struct xi_ctx {
 	struct xi_buf image;
 	struct xi_buf ring;	/* and after it, a page for the number */
 	uint32_t id, tail, seq;
+	bool fresh;		/* its image holds no state yet */
 	bool ran, dead;
 };
 
@@ -314,6 +315,9 @@ read_fuses(struct xi_gt *gt)
 			if ((slices >> s & 1) && (sub >> ss & 1))
 				eus += 8 - count_bits(rd(gt, XI_EU_OFF(s)) >>
 				    (ss * 8) & 0xff);
+	gt->slices = slices;
+	gt->subslices = sub;
+	gt->eus = eus;
 	per = nsub > 0 ? (eus + nsub - 1) / nsub : 0;
 	gt->power = 0;
 	if (count_bits(slices) > 1)
@@ -441,6 +445,8 @@ wait_idle(struct xi_gt *gt, unsigned ms)
 	return (false);
 }
 
+static int make_image(struct xi_gt *gt);
+
 int
 xi_gt_create(const struct xi_hw *hw, uint32_t start, uint32_t end,
     struct xi_gt **out, const char **why)
@@ -487,6 +493,12 @@ xi_gt_create(const struct xi_hw *hw, uint32_t start, uint32_t end,
 	wr(gt, XI_PAT_LO, 0x07u | 0x09u << 8 | 0x03u << 16 | 0x00u << 24);
 	wr(gt, XI_PAT_HI, 0x0bu | 0x1bu << 8 | 0x2bu << 16 | 0x3bu << 24);
 	engine_init(gt);
+	error = make_image(gt);
+	if (error != 0) {
+		if (error != ENOMEM && error != ENOSPC)
+			*why = "the render engine does not run";
+		goto fail;
+	}
 	*out = gt;
 	return (0);
 fail:
@@ -508,6 +520,7 @@ xi_gt_destroy(struct xi_gt *gt)
 	let_sleep(gt);
 	if (!gt->lost)
 		xi_vm_scratch_fini(gt);
+	xdrm_free(gt->image);
 	xdrm_free(gt);
 }
 
@@ -557,9 +570,12 @@ ctx_init_regs(struct xi_ctx *c)
 		    0x600 + 4 * (i - XDRM_ARRAY_SIZE(regs2)) : 0x68);
 	r[0x55] = XI_CLEAR(XI_STOP_RING);
 
-	/* Nothing of the 3D state after this is there to be loaded yet. */
-	r[XI_LRC_CTL] = XI_SET(XI_CTX_NO_SYNC_SWITCH | XI_CTX_NO_RESTORE) |
-	    XI_CLEAR(XI_CTX_NO_SAVE | XI_CTX_RS);
+	/* If fresh, no 3D state is there to be loaded after this. */
+	r[XI_LRC_CTL] = XI_SET(XI_CTX_NO_SYNC_SWITCH) |
+	    XI_CLEAR(XI_CTX_NO_SAVE | XI_CTX_RS) |
+	    (c->fresh ? XI_SET(XI_CTX_NO_RESTORE) :
+	    XI_CLEAR(XI_CTX_NO_RESTORE));
+	r[XI_LRC_HEAD] = r[XI_LRC_TAIL] = 0;
 	r[XI_LRC_START] = c->ring.ggtt;
 	r[XI_LRC_RING_CTL] = (RING_SIZE - 4096) | XI_RING_VALID;
 	r[XI_LRC_WA_BB] = gt->wa.ggtt | gt->wa_len / 64;
@@ -585,6 +601,10 @@ xi_ctx_create(struct xi_gt *gt, struct xi_vm *vm)
 	}
 	c->id = gt->next_id;
 	gt->next_id = gt->next_id % 0xfffff + 1;
+	/* All state there is, or it would have the last context's. */
+	c->fresh = gt->image == NULL;
+	if (!c->fresh)
+		memcpy(c->image.kva, gt->image, CTX_PAGES * 4096);
 	ctx_init_regs(c);
 	return (c);
 }
@@ -629,7 +649,7 @@ emit(struct xi_ctx *c, uint64_t va)
 	    XI_PC_INSTR_INV | XI_PC_TEXTURE_INV | XI_PC_VF_INV |
 	    XI_PC_CONST_INV | XI_PC_STATE_INV | XI_PC_WRITE | XI_PC_IN_HWSP,
 	    XI_HWSP_SCRATCH, 0);
-	if (!c->ran)
+	if (c->fresh)
 		cs = load_regs(cs, ctx_wa, XDRM_ARRAY_SIZE(ctx_wa));
 	*cs++ = XI_MI_ARB_ON;
 	*cs++ = XI_MI_BATCH_START | XI_MI_BATCH_PPGTT;
@@ -667,6 +687,7 @@ xi_ctx_run(struct xi_ctx *c, uint64_t va, unsigned timeout_ms)
 	submit(gt, c->id, c->image.ggtt | XI_DESC_VALID | XI_DESC_48BIT |
 	    XI_DESC_PRIVILEGE | (c->ran ? 0 : XI_DESC_FORCE_RESTORE));
 	c->ran = true;
+	c->fresh = false;
 	for (i = 0; i < 200 && !done; i++)	/* often that is enough */
 		done = *number == c->seq;
 	for (i = 0; i < timeout_ms * 20 && !done; i++) {
@@ -687,6 +708,82 @@ xi_ctx_run(struct xi_ctx *c, uint64_t va, unsigned timeout_ms)
 	if (engine_reset(gt))
 		engine_init(gt);
 	return (ETIMEDOUT);
+}
+
+#define GOLDEN_VA	0x100000u
+
+/* What contexts start as: one that has been through the golden batch. */
+static int
+make_image(struct xi_gt *gt)
+{
+	struct xi_vm *vm = xi_vm_create(gt);
+	struct xi_ctx *c = NULL;
+	struct xdrm_mem *mem = NULL;
+	size_t pages = (xi_golden_dwords * 4 + 4095) / 4096;
+	uint32_t *p;
+	unsigned i;
+	int error = ENOMEM;
+
+	if (vm == NULL)
+		return (ENOMEM);
+	mem = xdrm_mem_alloc(pages * 4096, false, (void **)&p);
+	if (mem == NULL)
+		goto out;
+	memcpy(p, xi_golden, xi_golden_dwords * 4);
+	for (i = 0; i < xi_golden_nrelocs; i++)
+		p[xi_golden_relocs[i] / 4] += GOLDEN_VA;
+	error = xi_vm_map(vm, GOLDEN_VA, mem, 0, pages, true);
+	if (error != 0)
+		goto out;
+	c = xi_ctx_create(gt, vm);
+	if (c == NULL) {
+		error = ENOSPC;
+		goto out;
+	}
+	error = xi_ctx_run(c, GOLDEN_VA, 500);
+	if (error != 0)
+		goto out;
+	gt->image = xdrm_zalloc(CTX_PAGES * 4096);
+	if (gt->image == NULL)
+		error = ENOMEM;
+	else
+		memcpy(gt->image, c->image.kva, CTX_PAGES * 4096);
+out:
+	xi_ctx_destroy(c);
+	xi_vm_destroy(vm);
+	if (mem != NULL && !gt->lost)
+		xdrm_mem_free(mem);
+	return (error);
+}
+
+void
+xi_gt_info(const struct xi_gt *gt, uint32_t *slices, uint32_t *subslices,
+    unsigned *eus)
+{
+
+	*slices = gt->slices;
+	*subslices = gt->subslices;
+	*eus = gt->eus;
+}
+
+/* The render engine's clock, 36 bits. */
+uint64_t
+xi_gt_timestamp(struct xi_gt *gt)
+{
+	uint32_t hi, lo;
+
+	do {
+		hi = rd(gt, XI_TIMESTAMP + 4);
+		lo = rd(gt, XI_TIMESTAMP);
+	} while (hi != rd(gt, XI_TIMESTAMP + 4));
+	return ((uint64_t)hi << 32 | lo);
+}
+
+unsigned
+xi_gt_resets(const struct xi_gt *gt)
+{
+
+	return (gt->resets);
 }
 
 /* ── Does it work? ───────────────────────────────────────────────────── */

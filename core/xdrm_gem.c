@@ -23,6 +23,7 @@ xdrm_gem_put(struct xdrm_gem *g)
 	if (g == NULL || --g->refcount > 0)
 		return;
 	LIST_REMOVE(g, link);
+	g->dev->gem_bytes -= g->size;
 	xdrm_mem_free(g->mem);
 	xdrm_free(g);
 }
@@ -34,23 +35,28 @@ xdrm_gem_mem(struct xdrm_gem *g)
 }
 
 static struct xdrm_gem *
-gem_alloc(struct xdrm_device *dev, uint64_t size)
+gem_alloc(struct xdrm_device *dev, uint64_t size, bool wc)
 {
 	struct xdrm_gem *g;
 
+	if (size > XDRM_MAX_DUMB_SIZE)
+		return (NULL);
 	size = (size + XDRM_PAGE_SIZE - 1) & ~(XDRM_PAGE_SIZE - 1);
-	if (size == 0 || size > XDRM_MAX_DUMB_SIZE)
+	if (size == 0 || (dev->gem_limit != 0 &&
+	    dev->gem_bytes + size > dev->gem_limit))
 		return (NULL);
 	g = xdrm_zalloc(sizeof(*g));
 	if (g == NULL)
 		return (NULL);
-	g->mem = xdrm_mem_alloc((size_t)size, dev->wc_buffers, &g->kva);
+	g->mem = xdrm_mem_alloc((size_t)size, wc, &g->kva);
 	if (g->mem == NULL) {
 		xdrm_free(g);
 		return (NULL);
 	}
 	g->dev = dev;
 	g->size = (size_t)size;
+	g->wc = wc;
+	dev->gem_bytes += g->size;
 	g->refcount = 1;
 	LIST_INSERT_HEAD(&dev->gems, g, link);
 	return (g);
@@ -100,6 +106,34 @@ xdrm_gem_handle_create(struct xdrm_file *f, struct xdrm_gem *g,
 	return (0);
 }
 
+int
+xdrm_gem_create(struct xdrm_file *f, uint64_t size, bool wc,
+    uint32_t *handle, uint64_t *real_size)
+{
+	struct xdrm_gem *g;
+	int error;
+
+	if (size == 0)
+		return (EINVAL);
+	g = gem_alloc(f->dev, size, wc);
+	if (g == NULL)
+		return (ENOMEM);
+	error = xdrm_gem_handle_create(f, g, handle);
+	*real_size = g->size;
+	xdrm_gem_put(g);
+	return (error);
+}
+
+uint64_t
+xdrm_gem_mmap_offset(struct xdrm_gem *g)
+{
+	if (g->mmap_offset == 0) {
+		g->mmap_offset = g->dev->next_mmap_offset;
+		g->dev->next_mmap_offset += g->size;
+	}
+	return (g->mmap_offset);
+}
+
 static int
 handle_delete(struct xdrm_file *f, uint32_t handle)
 {
@@ -110,6 +144,8 @@ handle_delete(struct xdrm_file *f, uint32_t handle)
 		return (EINVAL);
 	g = f->handles[handle - 1];
 	f->handles[handle - 1] = NULL;
+	if (f->dev->gpu != NULL)
+		f->dev->gpu->handle_close(f, g);
 	xdrm_gem_put(g);
 	return (0);
 }
@@ -166,7 +202,7 @@ xdrm_ioctl_create_dumb(struct xdrm_file *f, void *data)
 	cpp = (r->bpp + 7) / 8;
 	pitch = ((uint64_t)r->width * cpp + 63) & ~63ull;
 	size = pitch * r->height;
-	g = gem_alloc(f->dev, size);
+	g = gem_alloc(f->dev, size, f->dev->wc_buffers);
 	if (g == NULL)
 		return (ENOMEM);
 	error = xdrm_gem_handle_create(f, g, &r->handle);
@@ -182,7 +218,6 @@ int
 xdrm_ioctl_map_dumb(struct xdrm_file *f, void *data)
 {
 	struct drm_mode_map_dumb *r = data;
-	struct xdrm_device *dev = f->dev;
 	struct xdrm_gem *g;
 
 	if (r->pad != 0)
@@ -190,11 +225,7 @@ xdrm_ioctl_map_dumb(struct xdrm_file *f, void *data)
 	g = xdrm_gem_lookup(f, r->handle);
 	if (g == NULL)
 		return (ENOENT);
-	if (g->mmap_offset == 0) {
-		g->mmap_offset = dev->next_mmap_offset;
-		dev->next_mmap_offset += g->size;
-	}
-	r->offset = g->mmap_offset;
+	r->offset = xdrm_gem_mmap_offset(g);
 	xdrm_gem_put(g);
 	return (0);
 }

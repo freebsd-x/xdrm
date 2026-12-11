@@ -38,6 +38,7 @@ struct xdrm_file {
 	TAILQ_HEAD(, xdrm_pending_event) events;
 	size_t event_space;
 	struct xdrm_file_os *os;
+	void *gpu_priv;
 };
 
 /* xdrm_mode.c */
@@ -71,7 +72,6 @@ int xdrm_fb_create(struct xdrm_file *f, const struct drm_mode_fb_cmd2 *r,
 void xdrm_fb_file_release(struct xdrm_file *f);
 
 /* xdrm_gem.c */
-struct xdrm_gem *xdrm_gem_lookup(struct xdrm_file *f, uint32_t handle); /* +1 */
 int xdrm_gem_handle_create(struct xdrm_file *f, struct xdrm_gem *g,
     uint32_t *handle);
 void xdrm_gem_file_release(struct xdrm_file *f);

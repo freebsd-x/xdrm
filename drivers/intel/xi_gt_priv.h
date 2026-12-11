@@ -33,6 +33,9 @@ struct xi_gt {
 	struct xi_buf wa;	/* page 0: run at a context switch; 1: scratch */
 	unsigned wa_len;	/* bytes of page 0 */
 	uint32_t power;		/* what a context asks to be on */
+	uint32_t slices, subslices;	/* masks: what there is */
+	unsigned eus;
+	void *image;		/* what a context starts as */
 	uint32_t next_id;	/* of a context */
 	unsigned csb;		/* entry last read */
 	unsigned resets;
@@ -42,5 +45,9 @@ struct xi_gt {
 int xi_vm_scratch_init(struct xi_gt *gt);
 void xi_vm_scratch_fini(struct xi_gt *gt);
 uint64_t xi_vm_root(const struct xi_vm *vm);
+
+/* xi_golden.c */
+extern const uint32_t xi_golden[], xi_golden_relocs[];
+extern const unsigned xi_golden_dwords, xi_golden_nrelocs;
 
 #endif

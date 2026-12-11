@@ -49,6 +49,8 @@ xdrm_file_close(struct xdrm_file *f)
 	xdrm_lock_lock(dev->lock);
 	xdrm_run_cleanup(dev);
 	xdrm_fb_file_release(f);	/* may wait for flips (drops the lock) */
+	if (dev->gpu != NULL)
+		dev->gpu->file_close(f);
 	while ((b = LIST_FIRST(&f->blobs)) != NULL) {
 		LIST_REMOVE(b, file_link);
 		b->owner = NULL;
@@ -66,6 +68,18 @@ xdrm_file_close(struct xdrm_file *f)
 	xdrm_run_cleanup(dev);
 	xdrm_lock_unlock(dev->lock);
 	xdrm_free(f);
+}
+
+struct xdrm_device *
+xdrm_file_device(struct xdrm_file *f)
+{
+	return (f->dev);
+}
+
+void **
+xdrm_file_gpu_priv(struct xdrm_file *f)
+{
+	return (&f->gpu_priv);
 }
 
 /* ── Core ioctls ─────────────────────────────────────────────────────── */
@@ -684,15 +698,8 @@ int xdrm_ioctl_cursor2(struct xdrm_file *, void *);
 int xdrm_ioctl_obj_setproperty(struct xdrm_file *, void *);
 int xdrm_ioctl_conn_setproperty(struct xdrm_file *, void *);
 
-#define F_MASTER	0x1	/* only the current master */
-#define F_AUTH		0x2	/* authenticated clients (or root) */
-
-struct xdrm_ioctl_desc {
-	unsigned long cmd;
-	int flags;
-	int (*fn)(struct xdrm_file *, void *);
-	const char *name;
-};
+#define F_MASTER	XDRM_IOCTL_MASTER
+#define F_AUTH		XDRM_IOCTL_AUTH
 
 #define IOCTL(c, fl, f) { c, fl, f, #c }
 
@@ -771,6 +778,12 @@ xdrm_ioctl(struct xdrm_file *f, unsigned long cmd, void *data)
 			d = &ioctls[i];
 			break;
 		}
+	if (d == NULL && dev->gpu != NULL)
+		for (i = 0; i < dev->gpu->nioctls; i++)
+			if ((dev->gpu->ioctls[i].cmd & 0xff) == (cmd & 0xff)) {
+				d = &dev->gpu->ioctls[i];
+				break;
+			}
 	if (d == NULL)
 		return (EINVAL);
 	ksize = IOCPARM_LEN(d->cmd);

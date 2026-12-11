@@ -588,6 +588,8 @@ xdrm_device_free(struct xdrm_device *dev)
 
 	if (dev == NULL)
 		return;
+	if (dev->gpu != NULL)
+		dev->gpu->destroy(dev);
 	if (dev->vbl_timer != NULL)
 		xdrm_timer_destroy(dev->vbl_timer);
 	if (dev->lock != NULL) {

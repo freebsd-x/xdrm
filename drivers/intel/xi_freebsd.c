@@ -28,7 +28,7 @@
 #include "backlight_if.h"
 
 #include "xi_drv.h"
-#include "xi_gt.h"
+#include "xi_gem.h"
 #include "xi_regs.h"
 
 #define GEN9_GGC	0x50	/* PCI config: graphics control */
@@ -38,7 +38,6 @@ struct xi_softc {
 	struct resource *bar;
 	int rid;
 	struct xdrm_device *dev;
-	struct xi_gt *gt;		/* the render engine; optional */
 	struct cdev *light;		/* /dev/backlight */
 };
 
@@ -126,11 +125,13 @@ xi_probe(device_t dev)
 
 /*
  * The render engine, for now only on request: hw.xdrm_intel.gt=1 sets it up
- * and tries it, 2 hangs it on purpose too. The display does not need it.
+ * and tries it, 2 hangs it on purpose too; if it works, programs may use it.
+ * The display does not need it.
  */
 static void
 xi_gt_start(struct xi_softc *sc, const struct xi_hw *hw)
 {
+	struct xi_gt *g;
 	const char *why;
 	int gt = 0, error;
 
@@ -139,14 +140,17 @@ xi_gt_start(struct xi_softc *sc, const struct xi_hw *hw)
 	if (gt == 0 || pci_get_device(sc->self) >> 8 != 0x59 ||
 	    hw->ggtt_size < GT_GGTT_END)
 		return;
-	error = xi_gt_create(hw, GT_GGTT, GT_GGTT_END, &sc->gt, &why);
+	error = xi_gt_create(hw, GT_GGTT, GT_GGTT_END, &g, &why);
 	if (error != 0) {
-		sc->gt = NULL;
 		device_printf(sc->self, "no 3D: %s (%d)\n",
 		    why != NULL ? why : "error", error);
 		return;
 	}
-	(void)xi_gt_selftest(sc->gt, gt > 1);
+	/* Half of memory, for all buffers there are. */
+	sc->dev->gem_limit = ptoa((uint64_t)physmem) / 2;
+	if (xi_gt_selftest(g, gt > 1) != 0 || xi_gem_attach(sc->dev, g,
+	    pci_get_device(sc->self), pci_get_revid(sc->self)) != 0)
+		xi_gt_destroy(g);
 }
 
 static int
@@ -216,13 +220,13 @@ xi_attach(device_t dev)
 		    why != NULL ? why : "error");
 		goto fail;
 	}
+	xi_gt_start(sc, &hw);
 	error = xdrm_device_register(sc->dev);
 	if (error != 0) {
 		xdrm_device_free(sc->dev);
 		sc->dev = NULL;
 		goto fail;
 	}
-	xi_gt_start(sc, &hw);
 	if (xi_brightness(sc->dev) >= 0)
 		sc->light = backlight_register("intel_backlight", dev);
 	return (0);
@@ -243,8 +247,6 @@ xi_detach(device_t dev)
 		if (sc->light != NULL)
 			backlight_destroy(sc->light);
 		sc->light = NULL;
-		xi_gt_destroy(sc->gt);
-		sc->gt = NULL;
 		xdrm_device_unregister(sc->dev);
 		xdrm_device_free(sc->dev);
 		sc->dev = NULL;

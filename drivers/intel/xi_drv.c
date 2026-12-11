@@ -550,7 +550,8 @@ xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 		    !one_to_one(p))
 			return (EINVAL);
 	}
-	if (p->fb != NULL && (p->fb->offsets[0] != 0 ||
+	/* (The display does not see the CPU's caches.) */
+	if (p->fb != NULL && (!p->fb->gem[0]->wc || p->fb->offsets[0] != 0 ||
 	    p->fb->pitches[0] % 64 != 0 || p->fb->pitches[0] / 64 > 0x3ff ||
 	    (uint64_t)p->fb->pitches[0] * p->fb->height > SURF_SLOT_SIZE ||
 	    p->src_x >> 16 > 0x1fff || p->src_y >> 16 > 0x1fff))
@@ -558,7 +559,8 @@ xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 	if (x->cursor != NULL) {
 		c = st->planes[x->cursor->index] ?
 		    st->planes[x->cursor->index] : x->cursor->state;
-		if (c->fb != NULL && (c->fb->offsets[0] != 0 ||
+		if (c->fb != NULL && (!c->fb->gem[0]->wc ||
+		    c->fb->offsets[0] != 0 ||
 		    c->fb->width != c->fb->height || (c->fb->width != 64 &&
 		    c->fb->width != 128 && c->fb->width != 256) ||
 		    c->fb->pitches[0] != c->fb->width * 4 || c->src_x != 0 ||

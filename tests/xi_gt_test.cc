@@ -20,13 +20,16 @@ protected:
     xi_gt* gt = nullptr;
     const char* why = nullptr;
     long before = 0;
+    unsigned ran = 0;  // batches, to set it up
 
     int start(int mode = GPU_OK, uint32_t end = kGgttEnd) {
         before = xdrm_test_allocations();
         gpu_reset(mode);
         xi_hw hw;
         gpu_hw(&hw);
-        return xi_gt_create(&hw, kGgtt, end, &gt, &why);
+        const int error = xi_gt_create(&hw, kGgtt, end, &gt, &why);
+        ran = gpu_batches();
+        return error;
     }
     void stop() {
         xi_gt_destroy(gt);
@@ -70,7 +73,7 @@ TEST_F(Gt, RunsABatch) {
     u.store(kVa + 4096, 0x12345678);
     ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
     EXPECT_EQ(0x12345678u, u.p[1024]);
-    EXPECT_EQ(1u, gpu_batches());
+    EXPECT_EQ(ran + 1, gpu_batches());
 }
 
 TEST_F(Gt, ManyBatchesGoRoundTheRing) {
@@ -81,7 +84,7 @@ TEST_F(Gt, ManyBatchesGoRoundTheRing) {
         ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100)) << i;
         ASSERT_EQ(i, u.p[1024]);
     }
-    EXPECT_EQ(1000u, gpu_batches());
+    EXPECT_EQ(ran + 1000, gpu_batches());
 }
 
 TEST_F(Gt, AddressSpacesAreApart) {
@@ -103,6 +106,7 @@ TEST_F(Gt, UnmappedGoesNowhere) {
                         uint64_t(0xffff'ffff'f000)}) {
         u.store(va, 77);
         ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+        EXPECT_EQ(0x81u, gpu_store_pte() & 0xfff);  // and cannot be written
     }
 }
 
@@ -173,7 +177,8 @@ TEST_F(Gt, AHangEndsOnlyItsContext) {
 }
 
 TEST_F(Gt, AContextNeverSavedIsAHang) {
-    ASSERT_EQ(0, start(GPU_NEVER_IDLE));
+    ASSERT_EQ(0, start());
+    gpu_set_mode(GPU_NEVER_IDLE);
     User u(gt);
     u.store(kVa + 4096, 1);
     EXPECT_EQ(ETIMEDOUT, xi_ctx_run(u.ctx, kVa, 50));
@@ -217,16 +222,19 @@ TEST_F(Gt, LostWhileRunning) {
     xi_ctx_destroy(ctx);
     xi_vm_destroy(vm);
     stop();
-    EXPECT_EQ(n - 3, xdrm_test_allocations());  // only their own structs
+    EXPECT_EQ(n - 4, xdrm_test_allocations());  // only what the CPU alone had
 }
 
 TEST_F(Gt, NoRoom) {
     EXPECT_EQ(ENOSPC, start(GPU_OK, kGgtt + 4096));
     EXPECT_EQ(before, xdrm_test_allocations());
     gt = nullptr;
-    ASSERT_EQ(0, start(GPU_OK, kGgtt + 8 * 4096));
+    ASSERT_EQ(0, start(GPU_OK, kGgtt + 40 * 4096));
     xi_vm* vm = xi_vm_create(gt);
+    xi_ctx* ctx = xi_ctx_create(gt, vm);
+    EXPECT_NE(nullptr, ctx);
     EXPECT_EQ(nullptr, xi_ctx_create(gt, vm));
+    xi_ctx_destroy(ctx);
     xi_vm_destroy(vm);
 }
 
@@ -276,11 +284,35 @@ TEST_F(Gt, ContextGetsItsWorkarounds) {
     User u(gt);
     u.store(kVa + 4096, 1);
     ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
-    EXPECT_EQ(0x21002100u, gpu_reg(0x7014));
-    EXPECT_EQ(0x80308030u, gpu_reg(0x7300));
-    EXPECT_EQ(0x00070004u, gpu_reg(0x2580));
+    EXPECT_EQ(0x2100u, gpu_reg(0x7014));
+    EXPECT_EQ(0x8030u, gpu_reg(0x7300));
+    EXPECT_EQ(0x0004u, gpu_reg(0x2580));
     // The switch batch saved L3SQCREG4, changed it, and put it back.
     EXPECT_EQ(1u << 21, gpu_reg(0xb118));
+}
+
+TEST_F(Gt, DeadEngine) {
+    EXPECT_EQ(ETIMEDOUT, start(GPU_DEAF));
+    EXPECT_STREQ("the render engine does not run", why);
+    EXPECT_EQ(before, xdrm_test_allocations());
+    gt = nullptr;
+}
+
+// What one context leaves in the registers, no other ever sees.
+TEST_F(Gt, ContextsDoNotSeeEachOthersRegisters) {
+    ASSERT_EQ(0, start());
+    User a(gt);
+    const uint32_t set[] = {0x11000001, 0x2600, 0x5ec2e7, 0x05000000};
+    memcpy(a.p, set, sizeof(set));
+    ASSERT_EQ(0, xi_ctx_run(a.ctx, kVa, 100));
+    EXPECT_EQ(0x5ec2e7u, gpu_reg(0x2600));
+    User b(gt);
+    b.store(kVa + 4096, 1);
+    ASSERT_EQ(0, xi_ctx_run(b.ctx, kVa, 100));
+    EXPECT_EQ(0u, gpu_reg(0x2600));
+    a.store(kVa + 4096, 1);
+    ASSERT_EQ(0, xi_ctx_run(a.ctx, kVa, 100));
+    EXPECT_EQ(0x5ec2e7u, gpu_reg(0x2600));
 }
 
 TEST_F(Gt, Selftest) {
@@ -290,7 +322,8 @@ TEST_F(Gt, Selftest) {
 }
 
 TEST_F(Gt, SelftestOnADeadEngine) {
-    ASSERT_EQ(0, start(GPU_DEAF));
+    ASSERT_EQ(0, start());
+    gpu_set_mode(GPU_DEAF);
     EXPECT_EQ(ETIMEDOUT, xi_gt_selftest(gt, true));
     EXPECT_STREQ("GPU test: FAILED", gpu_log());
     stop();

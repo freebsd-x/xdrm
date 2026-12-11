@@ -10,7 +10,7 @@
 #include <stdarg.h>
 
 #include "xdrm/xdrm.h"
-#include "../drivers/intel/xi_gt.h"
+#include "../drivers/intel/xi_gem.h"
 #include "../os/user/xdrm_test.h"
 #include "xi_gpu_sim.h"
 
@@ -30,6 +30,7 @@ static bool hung, reset_ready;
 #define NTLB 256
 static struct { uint64_t root, va, pte; } tlb[NTLB];
 static unsigned ntlb;
+static uint64_t last_pte, store_pte;
 
 static void __attribute__((format(printf, 1, 2)))
 oops(const char *fmt, ...)
@@ -64,7 +65,7 @@ at_ggtt(uint32_t addr)
 }
 
 static uint32_t *
-at_va(uint64_t root, uint64_t va)
+at_va(uint64_t root, uint64_t va, bool *ro)
 {
 	uint64_t pte = root;
 	unsigned i;
@@ -72,11 +73,12 @@ at_va(uint64_t root, uint64_t va)
 
 	for (i = 0; i < ntlb; i++)
 		if (tlb[i].root == root && tlb[i].va == va >> 12)
-			return (at_phys(tlb[i].pte, va));
+			goto out;
+	*ro = false;
 	for (l = 3; l >= 0; l--) {
 		pte = ((uint64_t *)(uintptr_t)(pte & 0xfffffffff000ull))
 		    [(va >> (12 + 9 * l)) & 511];
-		if ((pte & 3) != 3) {
+		if ((pte & 3) != 3 && (l > 0 || (pte & 3) != 1)) {
 			oops("%#llx: page table entry %#llx",
 			    (unsigned long long)va, (unsigned long long)pte);
 			return (NULL);
@@ -86,8 +88,15 @@ at_va(uint64_t root, uint64_t va)
 		tlb[ntlb].root = root;
 		tlb[ntlb].va = va >> 12;
 		tlb[ntlb++].pte = pte;
+		i = ntlb - 1;
+	} else {
+		ntlb = 0;
+		return (at_va(root, va, ro));
 	}
-	return (at_phys(pte, va));
+out:
+	*ro = !(tlb[i].pte & 2);
+	last_pte = tlb[i].pte;
+	return (at_phys(tlb[i].pte, va));
 }
 
 static bool
@@ -103,11 +112,31 @@ may_write(uint32_t reg)
 	return (false);
 }
 
+/* What else a context holds: here, in its image's page 2. */
+static bool
+in_context(uint32_t reg)
+{
+	static const uint32_t some[] = { 0x2580, 0x7004, 0x7014, 0x7300,
+	    0xe100, 0xe180, 0xe184, 0xe188, 0xe194, 0xe4f0 };
+	unsigned i;
+
+	for (i = 0; i < sizeof(some) / sizeof(some[0]); i++)
+		if (some[i] == reg)
+			return (true);
+	return (reg >= 0x2600 && reg < 0x2680);
+}
+
 static void
 set_reg(uint32_t reg, uint32_t val)
 {
 
-	if (reg < sizeof(regs))
+	if (reg >= sizeof(regs))
+		return;
+	if (in_context(reg) && (reg < 0x2600 || reg >= 0x2680))
+		/* the upper half says which bits */
+		regs[reg / 4] = (regs[reg / 4] & ~(val >> 16)) |
+		    (val & (val >> 16));
+	else
 		regs[reg / 4] = val;
 }
 
@@ -123,7 +152,8 @@ struct stream {
 static uint32_t
 fetch(struct stream *s)
 {
-	uint32_t *p = s->user ? at_va(s->root, s->at) :
+	bool ro;
+	uint32_t *p = s->user ? at_va(s->root, s->at, &ro) :
 	    at_ggtt((uint32_t)s->at);
 
 	s->at += 4;
@@ -133,14 +163,17 @@ fetch(struct stream *s)
 static void
 store(struct stream *s, bool ggtt, uint64_t addr, uint32_t val)
 {
+	bool ro = false;
 	uint32_t *p;
 
 	if (ggtt && s->user) {
 		denied++;
 		return;
 	}
-	p = ggtt ? at_ggtt((uint32_t)addr) : at_va(s->root, addr);
-	if (p != NULL)
+	p = ggtt ? at_ggtt((uint32_t)addr) : at_va(s->root, addr, &ro);
+	if (!ggtt)
+		store_pte = last_pte;
+	if (p != NULL && !ro)
 		*p = val;
 }
 
@@ -233,6 +266,10 @@ run(struct stream *s, uint64_t end)
 			if (!run(&sub, 0))
 				return (false);
 			s->steps = sub.steps;
+		} else if (op >> 29 == 3) {	/* 3D: not for us */
+			n = op >> 16 == 0x6904 ? 0 : (op & 0xff) + 1;
+			while (n-- > 0)
+				(void)fetch(s);
 		} else {
 			oops("command %08x at %#llx", op,
 			    (unsigned long long)s->at - 4);
@@ -251,6 +288,21 @@ csb(uint32_t status, uint32_t id)
 	regs[0x2370 / 4 + 2 * to] = status;
 	regs[0x2374 / 4 + 2 * to] = id;
 	regs[0x23a0 / 4] = (regs[0x23a0 / 4] & ~7u) | to;
+}
+
+static void
+context_regs(uint32_t base, bool save)
+{
+	uint32_t reg, *p = at_ggtt(base + 2 * 4096);
+
+	for (reg = 0x2000; reg < 0x10000 && p != NULL; reg += 4)
+		if (in_context(reg)) {
+			if (save)
+				*p = regs[reg / 4];
+			else
+				regs[reg / 4] = *p;
+			p++;
+		}
 }
 
 static const uint16_t image_regs[] = {
@@ -302,6 +354,8 @@ execute(uint32_t id, uint32_t desc)
 	/* Nothing was ever saved to it: it must not be loaded whole. */
 	if (r[0x400 - 1] == 0 && (regs[0x2244 / 4] & 0x10001) != 0x10001)
 		oops("loads a context that was never saved");
+	if ((regs[0x2244 / 4] & 1) == 0)
+		context_regs(base, false);
 	if ((regs[0x229c / 4] & 0x8000) == 0)
 		oops("no run list mode");
 	ring = regs[0x2038 / 4];
@@ -338,6 +392,7 @@ execute(uint32_t id, uint32_t desc)
 			r[seen[i] + 1] = regs[0x2030 / 4];
 		else if (image_regs[i] == 0x244)
 			r[seen[i] + 1] = 0x00090008;
+	context_regs(base, true);
 	r[0x400 - 1] = 1;
 	if (mode != GPU_NEVER_IDLE)
 		csb(0x18, id);
@@ -505,6 +560,27 @@ gpu_reset(int how)
 	regs[0x23a0 / 4] = 7;
 }
 
+int
+gpu_attach(void)
+{
+	struct xi_hw hw;
+	struct xi_gt *gt;
+	const char *why;
+	int error;
+
+	gpu_hw(&hw);
+	error = xi_gt_create(&hw, 0x30000000, 0x31000000, &gt, &why);
+	return (error != 0 ? error : xi_gem_attach(xdrm_test_device(), gt,
+	    0x5917, 7));
+}
+
+void
+gpu_set_gem_limit(uint64_t bytes)
+{
+
+	xdrm_test_device()->gem_limit = bytes;
+}
+
 void
 gpu_set_mode(int how)
 {
@@ -545,6 +621,13 @@ gpu_denied(void)
 {
 
 	return (denied);
+}
+
+uint64_t
+gpu_store_pte(void)
+{
+
+	return (store_pte);
 }
 
 unsigned

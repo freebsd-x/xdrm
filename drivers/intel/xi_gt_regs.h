@@ -57,6 +57,7 @@
 #define XI_IMR			0x20a8
 #define XI_EIR			0x20b0
 #define XI_EMR			0x20b4
+#define XI_TIMESTAMP		0x2358
 #define XI_RESET_CTL		0x20d0
 #define   XI_RESET_REQUEST	XI_BIT(0)
 #define   XI_RESET_READY	XI_BIT(1)
@@ -97,6 +98,7 @@
 
 /* Page tables. */
 #define XI_PTE_ON		3u		/* present, writable */
+#define XI_PTE_RO		1u		/* only present */
 #define XI_PTE_WB		0x80u		/* cached (PAT entry 4) */
 #define XI_PTE_UC		0x18u		/* not (PAT entry 3) */
 

@@ -4,8 +4,9 @@
  * Copyright (c) 2026 The FreeBSD-X Project
  *
  * Four levels of tables of 512 entries, like the CPU's. An address that
- * nothing is mapped at reads and writes a scratch page: the GPU has no way
- * to fault that its user could be told about. So there is a scratch table of
+ * nothing is mapped at leads to a scratch page, of zeros, all address spaces
+ * have the one, so it cannot be written: the GPU has no way to fault that its
+ * user could be told about. So there is a scratch table of
  * every level too, all of whose entries lead down to that page.
  */
 #include "xi_gt_priv.h"
@@ -84,7 +85,7 @@ xi_vm_scratch_init(struct xi_gt *gt)
 			((uint64_t *)kva)[i] = l == 0 ? 0 :
 			    gt->scratch_pte[l - 1];
 		gt->scratch_pte[l] = xdrm_mem_paddr(gt->scratch[l], 0) |
-		    XI_PTE_ON | (l == 0 ? XI_PTE_WB : 0);
+		    (l == 0 ? XI_PTE_RO | XI_PTE_WB : XI_PTE_ON);
 	}
 	return (0);
 }

@@ -1,0 +1,872 @@
+/*
+ * xdrm_intel — the GPU, for userland: the i915 driver's ioctls.
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
+ *
+ * What Mesa's drivers for Gen9 use of that interface. Userland picks the
+ * addresses of its buffers itself ("softpin"); each context has an address
+ * space of its own.
+ *
+ * EXECBUFFER2 waits for its batch: when it returns, all is done. So nothing
+ * is ever busy, as far as a file can tell.
+ *
+ * Locks: gpu->lock, for all in here and for the engine, then dev->lock. The
+ * ioctls come with the latter: enter() makes it both. The engine runs with
+ * gpu->lock only, so the display goes on.
+ */
+#include "xi_gem.h"
+
+#include <sys/tree.h>
+#include <drm/i915_drm.h>
+
+#define MAX_CONTEXTS	64	/* per file */
+#define MAX_OBJECTS	16384	/* per batch */
+#define BATCH_MS	5000
+#define RENDER_CLOCK	12000000	/* Hz */
+#define REG_TIMESTAMP	0x2358
+
+struct gpu {
+	struct xi_gt *gt;
+	struct xdrm_lock *lock;
+	unsigned chip, rev;
+	uint64_t serial;	/* of the batch */
+};
+
+/* A buffer at an address. Holds a reference to it. */
+struct binding {
+	RB_ENTRY(binding) link;
+	uint64_t va, size;
+	struct xdrm_gem *gem;
+	uint64_t used;		/* by this batch */
+};
+
+RB_HEAD(bindings, binding);
+
+struct context {
+	LIST_ENTRY(context) link;
+	uint32_t id;
+	struct xi_vm *vm;
+	struct xi_ctx *ctx;
+	struct bindings bound;
+	bool hung, unrecoverable;
+	int64_t priority;
+};
+
+struct client {
+	LIST_HEAD(, context) contexts;
+	unsigned ncontexts;
+	uint32_t next_id;
+};
+
+static int
+cmp_binding(const struct binding *a, const struct binding *b)
+{
+
+	return (a->va < b->va ? -1 : a->va > b->va);
+}
+
+RB_GENERATE_STATIC(bindings, binding, link, cmp_binding)
+
+static struct gpu *
+gpu_of(struct xdrm_file *f)
+{
+
+	return (xdrm_file_device(f)->gpu_priv);
+}
+
+static struct gpu *
+enter(struct xdrm_file *f)
+{
+	struct xdrm_device *dev = xdrm_file_device(f);
+	struct gpu *gpu = gpu_of(f);
+
+	xdrm_lock_unlock(dev->lock);
+	xdrm_lock_lock(gpu->lock);
+	xdrm_lock_lock(dev->lock);
+	return (gpu);
+}
+
+static void
+leave(struct gpu *gpu)
+{
+
+	xdrm_lock_unlock(gpu->lock);
+}
+
+/* ── Contexts ────────────────────────────────────────────────────────── */
+
+static void
+unbind(struct gpu *gpu, struct context *c, struct binding *b)
+{
+
+	RB_REMOVE(bindings, &c->bound, b);
+	xi_vm_unmap(c->vm, b->va, b->size / 4096);
+	/* An engine that cannot be stopped may be using it, forever. */
+	if (!xi_gt_lost(gpu->gt))
+		xdrm_gem_put(b->gem);
+	xdrm_free(b);
+}
+
+static void
+context_free(struct gpu *gpu, struct context *c)
+{
+	struct binding *b;
+
+	xi_ctx_destroy(c->ctx);
+	while ((b = RB_MIN(bindings, &c->bound)) != NULL)
+		unbind(gpu, c, b);
+	xi_vm_destroy(c->vm);
+	xdrm_free(c);
+}
+
+static struct client *
+client_of(struct xdrm_file *f)
+{
+	void **priv = xdrm_file_gpu_priv(f);
+	struct client *cl = *priv;
+
+	if (cl == NULL) {
+		cl = xdrm_zalloc(sizeof(*cl));
+		if (cl == NULL)
+			return (NULL);
+		LIST_INIT(&cl->contexts);
+		cl->next_id = 1;
+		*priv = cl;
+	}
+	return (cl);
+}
+
+static int
+context_new(struct gpu *gpu, struct client *cl, uint32_t id,
+    struct context **out)
+{
+	struct context *c;
+
+	if (cl->ncontexts >= MAX_CONTEXTS)
+		return (ENOSPC);
+	c = xdrm_zalloc(sizeof(*c));
+	if (c == NULL)
+		return (ENOMEM);
+	RB_INIT(&c->bound);
+	c->vm = xi_vm_create(gpu->gt);
+	if (c->vm != NULL)
+		c->ctx = xi_ctx_create(gpu->gt, c->vm);
+	if (c->ctx == NULL) {
+		context_free(gpu, c);
+		return (ENOMEM);
+	}
+	c->id = id;
+	LIST_INSERT_HEAD(&cl->contexts, c, link);
+	cl->ncontexts++;
+	*out = c;
+	return (0);
+}
+
+/* Context 0 is every file's, made when it is first used. */
+static int
+context_find(struct gpu *gpu, struct xdrm_file *f, uint32_t id,
+    struct context **out)
+{
+	struct client *cl = client_of(f);
+	struct context *c;
+
+	if (cl == NULL)
+		return (ENOMEM);
+	LIST_FOREACH(c, &cl->contexts, link)
+		if (c->id == id) {
+			*out = c;
+			return (0);
+		}
+	return (id == 0 ? context_new(gpu, cl, 0, out) : ENOENT);
+}
+
+static void
+gem_file_close(struct xdrm_file *f)
+{
+	void **priv = xdrm_file_gpu_priv(f);
+	struct client *cl = *priv;
+	struct context *c;
+	struct gpu *gpu;
+
+	if (cl == NULL)
+		return;
+	gpu = enter(f);
+	while ((c = LIST_FIRST(&cl->contexts)) != NULL) {
+		LIST_REMOVE(c, link);
+		context_free(gpu, c);
+	}
+	*priv = NULL;
+	xdrm_free(cl);
+	leave(gpu);
+}
+
+static void
+gem_handle_close(struct xdrm_file *f, struct xdrm_gem *g)
+{
+	struct client *cl = *xdrm_file_gpu_priv(f);
+	struct binding *b, *next;
+	struct context *c;
+	struct gpu *gpu;
+
+	if (cl == NULL)
+		return;
+	gpu = enter(f);		/* so no batch is using it */
+	LIST_FOREACH(c, &cl->contexts, link)
+		RB_FOREACH_SAFE(b, bindings, &c->bound, next)
+			if (b->gem == g)
+				unbind(gpu, c, b);
+	leave(gpu);
+}
+
+static void
+gem_destroy(struct xdrm_device *dev)
+{
+	struct gpu *gpu = dev->gpu_priv;
+
+	xi_gt_destroy(gpu->gt);
+	xdrm_lock_destroy(gpu->lock);
+	xdrm_free(gpu);
+	dev->gpu = NULL;
+	dev->gpu_priv = NULL;
+}
+
+/* A context's setting. 0 for one we can do without, too. */
+static int
+set_param(struct context *c, const struct drm_i915_gem_context_param *p)
+{
+
+	if (p->size != 0)
+		return (EINVAL);
+	switch (p->param) {
+	case I915_CONTEXT_PARAM_RECOVERABLE:
+		c->unrecoverable = p->value == 0;
+		return (0);
+	case I915_CONTEXT_PARAM_BANNABLE:
+		return (p->value != 0 || xdrm_caller_privileged() ? 0 : EPERM);
+	case I915_CONTEXT_PARAM_PERSISTENCE:
+		return (0);
+	case I915_CONTEXT_PARAM_PROTECTED_CONTENT:
+		return (p->value != 0 ? ENODEV : 0);
+	case I915_CONTEXT_PARAM_PRIORITY:
+		if ((int64_t)p->value > I915_CONTEXT_MAX_USER_PRIORITY ||
+		    (int64_t)p->value < I915_CONTEXT_MIN_USER_PRIORITY)
+			return (EINVAL);
+		if ((int64_t)p->value > I915_CONTEXT_DEFAULT_PRIORITY &&
+		    !xdrm_caller_privileged())
+			return (EPERM);
+		c->priority = (int64_t)p->value;	/* (noted) */
+		return (0);
+	default:
+		return (EINVAL);
+	}
+}
+
+static int
+ioctl_context_create(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_context_create_ext *r = data;
+	struct drm_i915_gem_context_create_ext_setparam ext;
+	struct client *cl;
+	struct context *c = NULL;
+	struct gpu *gpu;
+	uint64_t at = 0;
+	unsigned n;
+	int error;
+
+	if ((r->flags & ~I915_CONTEXT_CREATE_FLAGS_USE_EXTENSIONS) != 0)
+		return (EINVAL);
+	if (r->flags & I915_CONTEXT_CREATE_FLAGS_USE_EXTENSIONS)
+		at = r->extensions;
+	gpu = enter(f);
+	cl = client_of(f);
+	error = cl == NULL ? ENOMEM : context_new(gpu, cl, cl->next_id, &c);
+	for (n = 0; error == 0 && at != 0; n++) {
+		error = n >= 32 ? E2BIG : xdrm_copyin(at, &ext.base,
+		    sizeof(ext.base));
+		if (error != 0)
+			break;
+		if (ext.base.name != I915_CONTEXT_CREATE_EXT_SETPARAM ||
+		    ext.base.flags != 0)
+			error = EINVAL;
+		else
+			error = xdrm_copyin(at, &ext, sizeof(ext));
+		if (error == 0)
+			error = set_param(c, &ext.param);
+		at = ext.base.next_extension;
+	}
+	if (error != 0 && c != NULL) {
+		LIST_REMOVE(c, link);
+		cl->ncontexts--;
+		context_free(gpu, c);
+	} else if (error == 0) {
+		r->ctx_id = c->id;
+		cl->next_id++;
+	}
+	leave(gpu);
+	return (error);
+}
+
+static int
+ioctl_context_destroy(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_context_destroy *r = data;
+	struct context *c;
+	struct gpu *gpu;
+	int error;
+
+	if (r->pad != 0 || r->ctx_id == 0)
+		return (r->pad != 0 ? EINVAL : ENOENT);
+	gpu = enter(f);
+	error = context_find(gpu, f, r->ctx_id, &c);
+	if (error == 0) {
+		LIST_REMOVE(c, link);
+		client_of(f)->ncontexts--;
+		context_free(gpu, c);
+	}
+	leave(gpu);
+	return (error);
+}
+
+static int
+ioctl_context_getparam(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_context_param *r = data;
+	struct context *c;
+	struct gpu *gpu;
+	int error;
+
+	gpu = enter(f);
+	error = context_find(gpu, f, r->ctx_id, &c);
+	if (error == 0) {
+		r->size = 0;
+		switch (r->param) {
+		case I915_CONTEXT_PARAM_GTT_SIZE:
+			r->value = 1ull << 48;
+			break;
+		case I915_CONTEXT_PARAM_RECOVERABLE:
+			r->value = !c->unrecoverable;
+			break;
+		case I915_CONTEXT_PARAM_BANNABLE:
+		case I915_CONTEXT_PARAM_PERSISTENCE:
+			r->value = 1;
+			break;
+		case I915_CONTEXT_PARAM_PRIORITY:
+			r->value = (uint64_t)c->priority;
+			break;
+		default:	/* VM too: none to share */
+			error = EINVAL;
+		}
+	}
+	leave(gpu);
+	return (error);
+}
+
+static int
+ioctl_context_setparam(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_context_param *r = data;
+	struct context *c;
+	struct gpu *gpu;
+	int error;
+
+	gpu = enter(f);
+	error = context_find(gpu, f, r->ctx_id, &c);
+	if (error == 0)
+		error = set_param(c, r);
+	leave(gpu);
+	return (error);
+}
+
+static int
+ioctl_reset_stats(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_reset_stats *r = data;
+	struct context *c;
+	struct gpu *gpu;
+	int error;
+
+	if (r->flags != 0 || r->pad != 0)
+		return (EINVAL);
+	gpu = enter(f);
+	error = context_find(gpu, f, r->ctx_id, &c);
+	if (error == 0) {
+		r->reset_count = xdrm_caller_privileged() ?
+		    xi_gt_resets(gpu->gt) : 0;
+		r->batch_active = c->hung;
+		r->batch_pending = 0;
+	}
+	leave(gpu);
+	return (error);
+}
+
+/* ── Batches ─────────────────────────────────────────────────────────── */
+
+/* Addresses come sign-extended from 48 bits. */
+static bool
+address(uint64_t in, uint64_t *va)
+{
+
+	*va = in & ((1ull << 48) - 1);
+	return ((uint64_t)((int64_t)(in << 16) >> 16) == in);
+}
+
+/* Put g at va, where it stays; what was there goes. */
+static int
+bind(struct gpu *gpu, struct context *c, struct xdrm_gem *g, uint64_t va)
+{
+	struct binding key, *b, *next;
+	int error;
+
+	key.va = va;
+	b = RB_FIND(bindings, &c->bound, &key);
+	if (b != NULL && b->gem == g) {
+		if (b->used == gpu->serial)
+			return (EINVAL);	/* twice in the list */
+		b->used = gpu->serial;
+		return (0);
+	}
+	/* The first that ends after va.. */
+	b = RB_NFIND(bindings, &c->bound, &key);
+	next = b != NULL ? RB_PREV(bindings, &c->bound, b) :
+	    RB_MAX(bindings, &c->bound);
+	if (next != NULL && next->va + next->size > va)
+		b = next;
+	for (; b != NULL && b->va < va + g->size; b = next) {
+		next = RB_NEXT(bindings, &c->bound, b);
+		if (b->used == gpu->serial)
+			return (EINVAL);	/* two at one place */
+		unbind(gpu, c, b);
+	}
+	b = xdrm_zalloc(sizeof(*b));
+	if (b == NULL)
+		return (ENOMEM);
+	error = xi_vm_map(c->vm, va, xdrm_gem_mem(g), 0, g->size / 4096,
+	    !g->wc);
+	if (error != 0) {
+		xdrm_free(b);
+		return (error);
+	}
+	b->va = va;
+	b->size = g->size;
+	b->used = gpu->serial;
+	b->gem = g;
+	xdrm_gem_get(g);
+	RB_INSERT(bindings, &c->bound, b);
+	return (0);
+}
+
+#define EXEC_FLAGS	(I915_EXEC_RING_MASK | I915_EXEC_NO_RELOC | \
+	I915_EXEC_HANDLE_LUT | I915_EXEC_BATCH_FIRST)
+#define OBJECT_FLAGS	(EXEC_OBJECT_WRITE | EXEC_OBJECT_PINNED | \
+	EXEC_OBJECT_SUPPORTS_48B_ADDRESS | EXEC_OBJECT_ASYNC | \
+	EXEC_OBJECT_CAPTURE)
+
+static int
+ioctl_execbuffer2(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_execbuffer2 *r = data;
+	struct xdrm_device *dev = xdrm_file_device(f);
+	struct drm_i915_gem_exec_object2 *obj;
+	struct xdrm_gem **gems;
+	struct context *c;
+	struct gpu *gpu;
+	uint64_t va, start = 0;
+	uint32_t i, n = r->buffer_count, batch;
+	int error;
+
+	if ((r->flags & ~(uint64_t)EXEC_FLAGS) != 0 ||
+	    (r->flags & I915_EXEC_RING_MASK) > I915_EXEC_RENDER ||
+	    r->num_cliprects != 0 || r->cliprects_ptr != 0 || r->DR1 != 0 ||
+	    r->DR4 != 0 || n == 0 || n > MAX_OBJECTS ||
+	    r->batch_start_offset % 8 != 0)
+		return (EINVAL);
+	batch = r->flags & I915_EXEC_BATCH_FIRST ? 0 : n - 1;
+	obj = xdrm_zalloc(n * sizeof(*obj));
+	gems = xdrm_zalloc(n * sizeof(*gems));
+	error = obj == NULL || gems == NULL ? ENOMEM :
+	    xdrm_copyin(r->buffers_ptr, obj, n * sizeof(*obj));
+
+	gpu = enter(f);
+	gpu->serial++;
+	if (error == 0)
+		error = context_find(gpu, f, (uint32_t)r->rsvd1, &c);
+	if (error == 0 && (c->hung || xi_gt_lost(gpu->gt)))
+		error = EIO;
+	for (i = 0; error == 0 && i < n; i++) {
+		if (obj[i].relocation_count != 0 ||
+		    (obj[i].flags & ~(uint64_t)OBJECT_FLAGS) != 0 ||
+		    !(obj[i].flags & EXEC_OBJECT_PINNED) ||
+		    obj[i].offset % 4096 != 0 ||
+		    !address(obj[i].offset, &va) ||
+		    (obj[i].alignment & (obj[i].alignment - 1)) != 0 ||
+		    (obj[i].alignment != 0 && va % obj[i].alignment != 0)) {
+			error = EINVAL;
+			break;
+		}
+		gems[i] = xdrm_gem_lookup(f, obj[i].handle);
+		if (gems[i] == NULL) {
+			error = ENOENT;
+			break;
+		}
+		if (!(obj[i].flags & EXEC_OBJECT_SUPPORTS_48B_ADDRESS) &&
+		    va + gems[i]->size > 1ull << 32)
+			error = EINVAL;
+		else
+			error = bind(gpu, c, gems[i], va);
+		if (i == batch) {
+			start = va + r->batch_start_offset;
+			if (r->batch_start_offset >= gems[i]->size)
+				error = EINVAL;
+		}
+	}
+	if (error == 0) {
+		xdrm_lock_unlock(dev->lock);
+		error = xi_ctx_run(c->ctx, start, BATCH_MS);
+		xdrm_lock_lock(dev->lock);
+		if (error != 0) {
+			c->hung = true;
+			error = EIO;
+		}
+	}
+	for (i = 0; gems != NULL && i < n; i++)
+		if (gems[i] != NULL)
+			xdrm_gem_put(gems[i]);
+	leave(gpu);
+	xdrm_free(gems);
+	xdrm_free(obj);
+	return (error);
+}
+
+/* Batches are done when their ioctl is; another thread's may be under way. */
+static int
+wait_idle(struct xdrm_file *f, uint32_t handle)
+{
+	struct xdrm_gem *g = xdrm_gem_lookup(f, handle);
+
+	if (g == NULL)
+		return (ENOENT);
+	xdrm_gem_put(g);
+	leave(enter(f));
+	return (0);
+}
+
+static int
+ioctl_wait(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_wait *r = data;
+
+	return (r->flags != 0 ? EINVAL : wait_idle(f, r->bo_handle));
+}
+
+static int
+ioctl_set_domain(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_set_domain *r = data;
+
+	return (wait_idle(f, r->handle));
+}
+
+static int
+ioctl_busy(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_busy *r = data;
+	struct xdrm_gem *g = xdrm_gem_lookup(f, r->handle);
+
+	if (g == NULL)
+		return (ENOENT);
+	xdrm_gem_put(g);
+	r->busy = 0;
+	return (0);
+}
+
+/* ── Buffers ─────────────────────────────────────────────────────────── */
+
+static int
+ioctl_create(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_create *r = data;
+	uint64_t size;
+	int error;
+
+	if (r->pad != 0)
+		return (EINVAL);
+	error = xdrm_gem_create(f, r->size, false, &r->handle, &size);
+	r->size = size;
+	return (error);
+}
+
+/*
+ * A buffer is mapped the one way it is: the GPU shares the CPU's cache, so
+ * nobody sees the difference but for speed.
+ */
+static int
+ioctl_mmap_offset(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_mmap_offset *r = data;
+	struct xdrm_gem *g;
+
+	if (r->pad != 0 || r->extensions != 0 ||
+	    (r->flags != I915_MMAP_OFFSET_WC &&
+	    r->flags != I915_MMAP_OFFSET_WB && r->flags != I915_MMAP_OFFSET_UC))
+		return (EINVAL);
+	g = xdrm_gem_lookup(f, r->handle);
+	if (g == NULL)
+		return (ENOENT);
+	r->offset = xdrm_gem_mmap_offset(g);
+	xdrm_gem_put(g);
+	return (0);
+}
+
+/* Only a note: how it is laid out, for who gets the buffer passed. */
+static int
+ioctl_set_tiling(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_set_tiling *r = data;
+	struct xdrm_gem *g;
+
+	if (r->tiling_mode > I915_TILING_Y)
+		return (EINVAL);
+	g = xdrm_gem_lookup(f, r->handle);
+	if (g == NULL)
+		return (ENOENT);
+	g->tiling = r->tiling_mode;
+	g->stride = r->tiling_mode == I915_TILING_NONE ? 0 : r->stride;
+	r->stride = g->stride;
+	r->swizzle_mode = I915_BIT_6_SWIZZLE_NONE;
+	xdrm_gem_put(g);
+	return (0);
+}
+
+static int
+ioctl_get_tiling(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_get_tiling *r = data;
+	struct xdrm_gem *g = xdrm_gem_lookup(f, r->handle);
+
+	if (g == NULL)
+		return (ENOENT);
+	r->tiling_mode = g->tiling;
+	r->swizzle_mode = r->phys_swizzle_mode = I915_BIT_6_SWIZZLE_NONE;
+	xdrm_gem_put(g);
+	return (0);
+}
+
+static int
+ioctl_set_caching(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_caching *r = data;
+	struct xdrm_gem *g = xdrm_gem_lookup(f, r->handle);
+	bool wc;
+
+	if (g == NULL)
+		return (ENOENT);
+	wc = g->wc;
+	xdrm_gem_put(g);
+	/* As it is, or not at all. */
+	return ((r->caching == I915_CACHING_CACHED && !wc) ||
+	    (r->caching != I915_CACHING_CACHED && wc) ? 0 : EINVAL);
+}
+
+static int
+ioctl_get_caching(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_caching *r = data;
+	struct xdrm_gem *g = xdrm_gem_lookup(f, r->handle);
+
+	if (g == NULL)
+		return (ENOENT);
+	r->caching = g->wc ? I915_CACHING_NONE : I915_CACHING_CACHED;
+	xdrm_gem_put(g);
+	return (0);
+}
+
+/* "May be thrown away": it never is. */
+static int
+ioctl_madvise(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_madvise *r = data;
+	struct xdrm_gem *g = xdrm_gem_lookup(f, r->handle);
+
+	if (g == NULL)
+		return (ENOENT);
+	xdrm_gem_put(g);
+	if (r->madv > I915_MADV_DONTNEED)
+		return (EINVAL);
+	r->retained = 1;
+	return (0);
+}
+
+static int
+ioctl_get_aperture(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_gem_get_aperture *r = data;
+	struct xdrm_device *dev = xdrm_file_device(f);
+
+	r->aper_size = dev->gem_limit != 0 ? dev->gem_limit : 1ull << 30;
+	r->aper_available_size = dev->gem_bytes < r->aper_size ?
+	    r->aper_size - dev->gem_bytes : 0;
+	return (0);
+}
+
+/* ENODEV, not EINVAL: that is how Mesa tells "none" from "not like this". */
+static int
+ioctl_userptr(struct xdrm_file *f, void *data)
+{
+
+	(void)f;
+	(void)data;
+	return (ENODEV);
+}
+
+/* ── The rest ────────────────────────────────────────────────────────── */
+
+static int
+ioctl_getparam(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_getparam *r = data;
+	struct gpu *gpu = gpu_of(f);
+	uint32_t slices, subslices, i, n = 0;
+	unsigned eus;
+	int val;
+
+	xi_gt_info(gpu->gt, &slices, &subslices, &eus);
+	switch (r->param) {
+	case I915_PARAM_CHIPSET_ID:
+		val = (int)gpu->chip;
+		break;
+	case I915_PARAM_REVISION:
+		val = (int)gpu->rev;
+		break;
+	case I915_PARAM_HAS_GEM:
+	case I915_PARAM_HAS_EXECBUF2:
+	case I915_PARAM_HAS_RELAXED_FENCING:
+	case I915_PARAM_HAS_COHERENT_RINGS:
+	case I915_PARAM_HAS_RELAXED_DELTA:
+	case I915_PARAM_HAS_LLC:
+	case I915_PARAM_HAS_WAIT_TIMEOUT:
+	case I915_PARAM_HAS_EXEC_NO_RELOC:
+	case I915_PARAM_HAS_EXEC_HANDLE_LUT:
+	case I915_PARAM_HAS_EXEC_SOFTPIN:
+	case I915_PARAM_HAS_EXEC_ASYNC:
+	case I915_PARAM_HAS_EXEC_CAPTURE:
+	case I915_PARAM_HAS_EXEC_BATCH_FIRST:
+	case I915_PARAM_HAS_CONTEXT_ISOLATION:	/* classes: render */
+	case I915_PARAM_HAS_GPU_RESET:
+	case I915_PARAM_MMAP_VERSION:
+	case I915_PARAM_MMAP_GTT_COHERENT:
+		val = 1;
+		break;
+	case I915_PARAM_MMAP_GTT_VERSION:
+		val = 4;		/* MMAP_OFFSET */
+		break;
+	case I915_PARAM_HAS_ALIASING_PPGTT:
+		val = 3;		/* full, 48 bits */
+		break;
+	case I915_PARAM_SLICE_MASK:
+		val = (int)slices;
+		break;
+	case I915_PARAM_SUBSLICE_MASK:
+		val = (int)subslices;
+		break;
+	case I915_PARAM_SUBSLICE_TOTAL:
+		for (i = 0; i < 12; i++)
+			n += slices >> i / 4 & subslices >> i % 4 & 1;
+		val = (int)n;
+		break;
+	case I915_PARAM_EU_TOTAL:
+		val = (int)eus;
+		break;
+	case I915_PARAM_CS_TIMESTAMP_FREQUENCY:
+		val = RENDER_CLOCK;
+		break;
+	case I915_PARAM_PXP_STATUS:
+		return (ENODEV);
+	case I915_PARAM_HAS_BSD:
+	case I915_PARAM_HAS_BLT:
+	case I915_PARAM_HAS_VEBOX:
+	case I915_PARAM_HAS_BSD2:
+	case I915_PARAM_HAS_SEMAPHORES:
+	case I915_PARAM_HAS_SECURE_BATCHES:
+	case I915_PARAM_HAS_PINNED_BATCHES:
+	case I915_PARAM_HAS_RESOURCE_STREAMER:
+	case I915_PARAM_HAS_POOLED_EU:
+	case I915_PARAM_HAS_SCHEDULER:
+	case I915_PARAM_HAS_EXEC_FENCE:
+	case I915_PARAM_HAS_EXEC_FENCE_ARRAY:
+	case I915_PARAM_HAS_EXEC_TIMELINE_FENCES:
+	case I915_PARAM_HAS_EXEC_SUBMIT_FENCE:
+	case I915_PARAM_NUM_FENCES_AVAIL:
+	case I915_PARAM_CMD_PARSER_VERSION:
+		val = 0;
+		break;
+	default:
+		return (EINVAL);
+	}
+	return (xdrm_copyout(&val, (uint64_t)(uintptr_t)r->value, sizeof(val)));
+}
+
+static int
+ioctl_reg_read(struct xdrm_file *f, void *data)
+{
+	struct drm_i915_reg_read *r = data;
+	struct gpu *gpu = gpu_of(f);
+
+	if ((r->offset & ~(uint64_t)I915_REG_READ_8B_WA) != REG_TIMESTAMP)
+		return (EINVAL);
+	r->val = xi_gt_timestamp(gpu->gt);
+	return (0);
+}
+
+#define IOCTL(c, f) { DRM_IOCTL_I915_##c, 0, f, "I915_" #c }
+
+static const struct xdrm_ioctl_desc gem_ioctls[] = {
+	IOCTL(GETPARAM, ioctl_getparam),
+	IOCTL(GEM_CREATE, ioctl_create),
+	IOCTL(GEM_MMAP_OFFSET, ioctl_mmap_offset),
+	IOCTL(GEM_EXECBUFFER2_WR, ioctl_execbuffer2),
+	IOCTL(GEM_WAIT, ioctl_wait),
+	IOCTL(GEM_BUSY, ioctl_busy),
+	IOCTL(GEM_SET_DOMAIN, ioctl_set_domain),
+	IOCTL(GEM_SET_TILING, ioctl_set_tiling),
+	IOCTL(GEM_GET_TILING, ioctl_get_tiling),
+	IOCTL(GEM_SET_CACHING, ioctl_set_caching),
+	IOCTL(GEM_GET_CACHING, ioctl_get_caching),
+	IOCTL(GEM_MADVISE, ioctl_madvise),
+	IOCTL(GEM_GET_APERTURE, ioctl_get_aperture),
+	IOCTL(GEM_USERPTR, ioctl_userptr),
+	IOCTL(GEM_CONTEXT_CREATE_EXT, ioctl_context_create),
+	IOCTL(GEM_CONTEXT_DESTROY, ioctl_context_destroy),
+	IOCTL(GEM_CONTEXT_GETPARAM, ioctl_context_getparam),
+	IOCTL(GEM_CONTEXT_SETPARAM, ioctl_context_setparam),
+	IOCTL(GET_RESET_STATS, ioctl_reset_stats),
+	IOCTL(REG_READ, ioctl_reg_read),
+};
+
+static const struct xdrm_gpu xi_gpu = {
+	.ioctls = gem_ioctls,
+	.nioctls = XDRM_ARRAY_SIZE(gem_ioctls),
+	.file_close = gem_file_close,
+	.handle_close = gem_handle_close,
+	.destroy = gem_destroy,
+};
+
+int
+xi_gem_attach(struct xdrm_device *dev, struct xi_gt *gt, unsigned chip,
+    unsigned rev)
+{
+	struct gpu *gpu = xdrm_zalloc(sizeof(*gpu));
+
+	if (gpu == NULL)
+		return (ENOMEM);
+	gpu->lock = xdrm_lock_create("xi gpu", true);
+	if (gpu->lock == NULL) {
+		xdrm_free(gpu);
+		return (ENOMEM);
+	}
+	gpu->gt = gt;
+	gpu->chip = chip;
+	gpu->rev = rev;
+	dev->gpu_priv = gpu;
+	dev->gpu = &xi_gpu;
+	return (0);
+}

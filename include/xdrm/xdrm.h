@@ -97,7 +97,9 @@ struct xdrm_gem {
 	size_t size;			/* page multiple */
 	struct xdrm_mem *mem;
 	void *kva;
-	uint64_t mmap_offset;		/* 0 until MAP_DUMB */
+	uint64_t mmap_offset;		/* 0 until asked for */
+	bool wc;			/* write-combining, not cached */
+	uint32_t tiling, stride;	/* a note for userland (the GPU's) */
 	LIST_ENTRY(xdrm_gem) link;	/* dev->gems */
 };
 
@@ -240,6 +242,29 @@ struct xdrm_connector {
 	void *priv;
 };
 
+/* ── A GPU's ioctls ───────────────────────────────────────────────────── */
+
+struct xdrm_ioctl_desc {
+	unsigned long cmd;
+	int flags;
+#define XDRM_IOCTL_MASTER	0x1	/* only the current master */
+#define XDRM_IOCTL_AUTH		0x2	/* authenticated clients (or root) */
+	int (*fn)(struct xdrm_file *f, void *data);	/* dev->lock held */
+	const char *name;
+};
+
+/* For a device that renders too. All called with dev->lock held; all but
+ * destroy may drop it for a while. */
+struct xdrm_gpu {
+	const struct xdrm_ioctl_desc *ioctls;
+	unsigned nioctls;
+	void (*file_close)(struct xdrm_file *f);
+	/* The file no longer has this buffer. */
+	void (*handle_close)(struct xdrm_file *f, struct xdrm_gem *g);
+	/* The device goes: no files, lock not held. */
+	void (*destroy)(struct xdrm_device *dev);
+};
+
 /* ── Driver interface ─────────────────────────────────────────────────── */
 
 struct xdrm_driver {
@@ -313,7 +338,11 @@ struct xdrm_device {
 	struct xdrm_file *master;
 	uint32_t next_magic;
 
+	const struct xdrm_gpu *gpu;	/* or NULL */
+	void *gpu_priv;
+
 	LIST_HEAD(, xdrm_gem) gems;
+	uint64_t gem_bytes, gem_limit;	/* limit 0: none */
 	uint64_t next_mmap_offset;
 
 	/* Old states of completed flips, freed at the next ioctl (event_lock). */
@@ -380,6 +409,14 @@ struct xdrm_gem *xdrm_gem_lookup_mmap(struct xdrm_file *f, uint64_t offset,
 void xdrm_gem_get(struct xdrm_gem *g);	/* dev->lock held */
 void xdrm_gem_put(struct xdrm_gem *g);	/* dev->lock held */
 struct xdrm_mem *xdrm_gem_mem(struct xdrm_gem *g);
+/* For ioctls: a new buffer, the caller's reference to one (or NULL), where
+ * to mmap it. dev->lock held. */
+int xdrm_gem_create(struct xdrm_file *f, uint64_t size, bool wc,
+    uint32_t *handle, uint64_t *real_size);
+struct xdrm_gem *xdrm_gem_lookup(struct xdrm_file *f, uint32_t handle);
+uint64_t xdrm_gem_mmap_offset(struct xdrm_gem *g);
+struct xdrm_device *xdrm_file_device(struct xdrm_file *f);
+void **xdrm_file_gpu_priv(struct xdrm_file *f);
 
 /* os glue data per file (selinfo etc.) */
 struct xdrm_file_os;
