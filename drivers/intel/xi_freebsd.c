@@ -40,6 +40,7 @@ struct xi_softc {
 	struct resource *bar;
 	int rid;
 	struct xdrm_device *dev;
+	struct xi_gt *gt;		/* or NULL; dev's */
 	struct cdev *light;		/* /dev/backlight */
 	/* The render engine's interrupt. */
 	struct resource *irq;
@@ -252,7 +253,9 @@ xi_gt_start(struct xi_softc *sc, const struct xi_hw *machine)
 	    pci_get_device(sc->self), pci_get_revid(sc->self)) != 0) {
 		xi_gt_destroy(g);
 		xi_irq_free(sc);
+		return;
 	}
+	sc->gt = g;
 }
 
 /* How long the GPU has slept since it was turned on, ms (goes round after
@@ -264,6 +267,16 @@ xi_sysctl_slept(SYSCTL_HANDLER_ARGS)
 	u_int ms = (u_int)((uint64_t)xi_rd(sc, XI_RC6_TIME) * 1280 / 1000000);
 
 	return (sysctl_handle_int(oidp, &ms, 0, req));
+}
+
+static int
+xi_sysctl_status(SYSCTL_HANDLER_ARGS)
+{
+	struct xi_softc *sc = arg1;
+	char line[320];
+
+	xi_gt_status(sc->gt, line, sizeof(line));
+	return (sysctl_handle_string(oidp, line, sizeof(line), req));
 }
 
 static int
@@ -341,6 +354,7 @@ xi_attach(device_t dev)
 	if (error != 0) {
 		xdrm_device_free(sc->dev);
 		sc->dev = NULL;
+		sc->gt = NULL;
 		xi_irq_free(sc);
 		goto fail;
 	}
@@ -349,6 +363,11 @@ xi_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_slept_ms", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
 	    0, xi_sysctl_slept, "IU", "how long the GPU has slept");
+	if (sc->gt != NULL)
+		SYSCTL_ADD_PROC(&sc->sysctls,
+		    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+		    "gpu_status", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE,
+		    sc, 0, xi_sysctl_status, "A", "what the GPU is up to");
 	if (xi_brightness(sc->dev) >= 0)
 		sc->light = backlight_register("intel_backlight", dev);
 	return (0);
@@ -373,6 +392,7 @@ xi_detach(device_t dev)
 		xdrm_device_unregister(sc->dev);
 		xdrm_device_free(sc->dev);
 		sc->dev = NULL;
+		sc->gt = NULL;
 		xi_irq_free(sc);
 	}
 	if (sc->bar != NULL)

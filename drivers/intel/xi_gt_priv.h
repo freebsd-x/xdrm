@@ -45,6 +45,8 @@ struct xi_gt {
 	uint64_t idle_since;
 	bool awake;			/* held so, by us */
 	bool may_sleep;
+	/* So far, for xi_gt_status(). */
+	unsigned n_runs, n_reads, n_wakes, n_sleeps, n_nudges;
 	/* Its clock, in units of 50/3 MHz: 0 for min if it is left alone. */
 	uint32_t clock_min, clock_max;
 	uint32_t clock_old[2];		/* XI_RP_REQUEST, _CONTROL */

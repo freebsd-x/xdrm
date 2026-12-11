@@ -50,6 +50,8 @@ int xi_ctx_run(struct xi_ctx *c, uint64_t va, unsigned timeout_ms);
 void xi_gt_info(const struct xi_gt *gt, uint32_t *slices, uint32_t *subslices,
     unsigned *eus);
 uint64_t xi_gt_timestamp(struct xi_gt *gt);
+/* A line on whether it sleeps, or why not. Any time; wakes nothing. */
+void xi_gt_status(struct xi_gt *gt, char *line, size_t size);
 unsigned xi_gt_resets(const struct xi_gt *gt);
 
 /* Try it all. hang: with a batch that never ends, too. Logs; 0 or errno. */

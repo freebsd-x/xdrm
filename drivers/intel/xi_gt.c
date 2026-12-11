@@ -94,6 +94,7 @@ wake_ack(struct xi_gt *gt, unsigned i, uint32_t val)
 
 	ok = wait_reg(gt, fw[i].ack, XI_FW_KERNEL, val, 5);
 	for (pass = 0; pass < 10 && !ok; pass++) {
+		gt->n_nudges++;
 		(void)wait_reg(gt, fw[i].ack, XI_FW_NUDGE, 0, 5);
 		wr(gt, fw[i].reg, XI_SET(XI_FW_NUDGE));
 		(void)wait_reg(gt, fw[i].ack, XI_FW_NUDGE, XI_FW_NUDGE, 5);
@@ -609,6 +610,7 @@ idle_tick(void *arg)
 	if (gt->may_sleep && gt->awake) {
 		let_sleep(gt);
 		gt->awake = false;
+		gt->n_sleeps++;
 		if (gt->clock_fast)
 			xdrm_timer_arm(gt->idle_timer,
 			    gt->idle_since + CLOCK_HOLD_NS);
@@ -721,6 +723,7 @@ power_up(struct xi_gt *gt)
 	xdrm_lock_unlock(gt->idle_lock);
 	if (was)
 		return (true);
+	gt->n_wakes++;
 	if (!wake(gt)) {
 		say(gt, "the GPU does not wake up");
 		let_sleep(gt);
@@ -1029,6 +1032,7 @@ xi_ctx_run(struct xi_ctx *c, uint64_t va, unsigned timeout_ms)
 		return (EIO);
 	}
 	power_busy(gt);
+	gt->n_runs++;
 	emit(c, va);
 	regs[XI_LRC_TAIL] = c->tail;
 	submit(gt, c->id, c->image.ggtt | XI_DESC_VALID | XI_DESC_48BIT |
@@ -1117,6 +1121,31 @@ xi_gt_info(const struct xi_gt *gt, uint32_t *slices, uint32_t *subslices,
 }
 
 /* The render engine's clock, 36 bits. */
+void
+xi_gt_status(struct xi_gt *gt, char *line, size_t size)
+{
+	uint32_t ack[XDRM_ARRAY_SIZE(fw)], rc = 0;
+	unsigned i;
+	bool awake;
+
+	xdrm_lock_lock(gt->idle_lock);
+	awake = gt->awake;
+	for (i = 0; i < XDRM_ARRAY_SIZE(fw); i++)
+		ack[i] = rd(gt, fw[i].ack);
+	if (awake)
+		rc = rd(gt, XI_RC_CONTROL);
+	snprintf(line, size, "%s, idle for %u ms; clock %s; batches %u, "
+	    "reads %u, wakes %u, sleeps %u, nudges %u, resets %u; "
+	    "acks %x %x %x, core %08x, control %08x, slept %08x",
+	    awake ? "held awake" : gt->may_sleep ? "may sleep" : "let go",
+	    (unsigned)((xdrm_now_ns() - gt->idle_since) / 1000000),
+	    gt->clock_min == 0 ? "as it was" : gt->clock_fast ? "fast" :
+	    "slow", gt->n_runs, gt->n_reads, gt->n_wakes, gt->n_sleeps,
+	    gt->n_nudges, gt->resets, ack[0], ack[1], ack[2],
+	    rd(gt, XI_CORE_STATUS), rc, rd(gt, XI_RC6_TIME));
+	xdrm_lock_unlock(gt->idle_lock);
+}
+
 uint64_t
 xi_gt_timestamp(struct xi_gt *gt)
 {
@@ -1124,6 +1153,7 @@ xi_gt_timestamp(struct xi_gt *gt)
 
 	if (!power_up(gt))
 		return (0);
+	gt->n_reads++;
 	do {
 		hi = rd(gt, XI_TIMESTAMP + 4);
 		lo = rd(gt, XI_TIMESTAMP);

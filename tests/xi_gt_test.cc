@@ -1,6 +1,7 @@
 // xdrm_intel's render engine, on a simulated one (xi_gpu_sim.c).
 // SPDX-License-Identifier: BSD-2-Clause
 // Copyright (c) 2026 The FreeBSD-X Project
+#include <string>
 #include <gtest/gtest.h>
 
 #include <cerrno>
@@ -302,6 +303,26 @@ TEST_F(Gt, SleepsWhenIdle) {
     stop();  // while it sleeps
     EXPECT_EQ(before, xdrm_test_allocations());
     EXPECT_EQ(0u, gpu_reg(0xa090) | gpu_reg(0xa210));
+}
+
+TEST_F(Gt, SaysWhatItIsUpTo) {
+    ASSERT_EQ(0, start());
+    char line[320], little[8];
+    User u(gt);
+    u.store(kVa + 4096, 1);
+    xdrm_test_advance(60'000'000);
+    auto status = [&] { xi_gt_status(gt, line, sizeof(line)); return std::string(line); };
+    EXPECT_NE(std::string::npos, status().find("may sleep, idle for 60 ms; clock slow; batches 1, reads 0, wakes 0, sleeps 1, nudges 0")) << line;
+    xi_gt_timestamp(gt);
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    xdrm_test_advance(3'000'000);
+    EXPECT_NE(std::string::npos, status().find("held awake, idle for 3 ms; clock fast; batches 2, reads 1, wakes 1, sleeps 1,")) << line;
+    EXPECT_NE(std::string::npos, status().find("acks 1 1 1")) << line;
+    EXPECT_NE(std::string::npos, status().find("control 88040000")) << line;
+    xdrm_test_advance(3'000'000);
+    EXPECT_NE(std::string::npos, status().find("acks 0 0 0")) << line;  // it does not wake it
+    xi_gt_status(gt, little, sizeof(little));
+    EXPECT_STREQ("may sle", little);
 }
 
 TEST_F(Gt, AskedAgainItWakesUp) {

@@ -39,6 +39,7 @@
 #define XI_PG_ENABLE		0xa210
 #define XI_GUC_MAX_IDLE		0xc3e4
 #define XI_MAX_IDLE(ring)	((ring) + 0x54u)
+#define XI_CORE_STATUS		0x138060	/* which sleep it is in */
 #define XI_RC6_TIME		0x138108	/* asleep so far, in 1.28 us */
 
 #define XI_GDRST		0x941c
