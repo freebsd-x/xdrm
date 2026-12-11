@@ -314,6 +314,55 @@ TEST_F(Gem, ClosedAndBack) {
     close(file);
 }
 
+// One draws, the other waits for it; and it lives on without both.
+TEST_F(Gem, SharedWhileInUse) {
+    const int other = xdrm_test_open();
+    const Buf batch = make(4096), b2 = make(4096, other);
+    Buf mine = make(4096);
+    uint32_t theirs = 0;
+    int file = -1;
+    ASSERT_EQ(0, drmPrimeHandleToFD(fd, mine.handle, DRM_RDWR, &file));
+    ASSERT_EQ(0, drmPrimeFDToHandle(other, file, &theirs));
+    close(file);
+    store(batch, kB, 5);
+    xdrm_test_hold_workers(true);
+    ASSERT_EQ(0, exec({at(mine, kB), at(batch, kA)}));
+    drm_i915_gem_busy bu = {};
+    bu.handle = theirs;
+    EXPECT_EQ(0, io(other, DRM_IOCTL_I915_GEM_BUSY, &bu));
+    EXPECT_NE(0u, bu.busy);
+    drm_i915_gem_wait w = {};
+    w.bo_handle = theirs;
+    EXPECT_EQ(ETIMEDOUT, io(other, DRM_IOCTL_I915_GEM_WAIT, &w));
+    w.timeout_ns = -1;
+    EXPECT_EQ(0, io(other, DRM_IOCTL_I915_GEM_WAIT, &w));
+    EXPECT_EQ(5u, mine.p[0]);
+    // Both queue, both close.
+    Buf t;
+    t.handle = theirs;
+    store(batch, kB, 6);
+    store(b2, kB + 4, 7);
+    drm_i915_gem_get_aperture a = {}, a2 = {};
+    ASSERT_EQ(0, io(DRM_IOCTL_I915_GEM_GET_APERTURE, &a));
+    ASSERT_EQ(0, exec({at(mine, kB), at(batch, kA)}));
+    ASSERT_EQ(0, exec({at(t, kB), at(b2, kA)}, 0, other));
+    drm_gem_close c = {};
+    c.handle = mine.handle;
+    ASSERT_EQ(0, io(DRM_IOCTL_GEM_CLOSE, &c));
+    c.handle = theirs;
+    ASSERT_EQ(0, io(other, DRM_IOCTL_GEM_CLOSE, &c));
+    ASSERT_EQ(0, io(DRM_IOCTL_I915_GEM_GET_APERTURE, &a2));
+    EXPECT_EQ(a.aper_available_size, a2.aper_available_size);
+    xdrm_test_work();
+    EXPECT_EQ(6u, mine.p[0]);
+    EXPECT_EQ(7u, mine.p[1]);
+    xdrm_test_close(other);
+    c.handle = batch.handle;
+    ASSERT_EQ(0, io(DRM_IOCTL_GEM_CLOSE, &c));
+    ASSERT_EQ(0, io(DRM_IOCTL_I915_GEM_GET_APERTURE, &a2));
+    EXPECT_EQ(a.aper_available_size + 3 * 4096, a2.aper_available_size);
+}
+
 TEST_F(Gem, ACursorIsDrawnFirst) {
     drmModeRes* res = drmModeGetResources(fd);
     const Buf b = make(64 * 64 * 4), batch = make(4096);
