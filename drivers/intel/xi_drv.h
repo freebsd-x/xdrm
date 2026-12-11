@@ -26,12 +26,14 @@ struct xi_hw {
 	/* The screen is the console's again: repaint it. Optional. */
 	void (*console_restore)(void *arg);
 	bool hw_cursor;
+	void (*log)(void *arg, const char *line);	/* optional */
 	bool pch_pwm;			/* its south display has XI_PWM_* */
 };
 
 /*
- * Build the device around the screen the firmware lit; nothing is written
- * to the hardware until a client turns the display on. On ENODEV, *why says
+ * Build the device around the screen the firmware lit; the picture
+ * does not change until a client turns the display on (the panel is asked
+ * what it is). On ENODEV, *why says
  * what stood in the way.
  */
 int xi_create(const struct xi_hw *hw, struct xdrm_device **out,

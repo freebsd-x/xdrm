@@ -31,6 +31,12 @@ void sim_set_ggtt_size(uint64_t bytes);
 /* The panel's light: PWM duty out of SIM_LIGHT_MAX, 0 when dark. */
 #define SIM_LIGHT_MAX 7500
 unsigned sim_light(void);
+/* How the panel answers on the AUX channel. */
+enum { SIM_AUX_OK, SIM_AUX_DEAD, SIM_AUX_STUCK, SIM_AUX_DEFERS,
+	SIM_AUX_DEAF_EVERY_3RD, SIM_AUX_SHORT, SIM_AUX_NO_EDID };
+void sim_set_aux(int mode);
+uint8_t *sim_edid(void);	/* 256 bytes, to spoil */
+const char *sim_log_line(void);	/* what the driver last said */
 void sim_set_hw_cursor(bool on);
 /* The panel's real speed differs from what the registers say by this. */
 void sim_set_drift_ppm(int ppm);
@@ -38,7 +44,7 @@ uint32_t sim_pixel(uint32_t x, uint32_t y);	/* on the screen now */
 uint32_t sim_surface(void);	/* GGTT address shown now */
 uint64_t sim_last_vblank(void);	/* when it began (the fake clock) */
 unsigned sim_console_restores(void);
-unsigned sim_writes(void);	/* register and PTE writes so far */
+unsigned sim_writes(void);	/* register and PTE writes so far, but AUX */
 unsigned sim_bad_writes(void);	/* to anything the driver must not touch */
 
 #ifdef __cplusplus

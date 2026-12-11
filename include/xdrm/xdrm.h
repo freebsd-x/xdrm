@@ -235,6 +235,7 @@ struct xdrm_connector {
 	uint32_t possible_encoders;	/* mask of encoder indexes */
 	unsigned nmodes;
 	struct drm_mode_modeinfo modes[XDRM_MAX_MODES];
+	struct xdrm_blob *edid;		/* or NULL */
 	struct xdrm_connector_state *state;
 	void *priv;
 };
@@ -336,6 +337,15 @@ struct xdrm_connector *xdrm_connector_create(struct xdrm_device *dev,
 /* A mode with all timings filled from size and refresh (no real blanking). */
 void xdrm_mode_simple(struct drm_mode_modeinfo *m, uint32_t w, uint32_t h,
     uint32_t refresh);
+/*
+ * EDID. fix: how much of it is sound (0: none of it), made consistent if
+ * some is not. name: "DEL U2720Q", for people. The others want a sound one.
+ * set_edid: the connector's EDID property and size (before device_init).
+ */
+size_t xdrm_edid_fix(uint8_t *edid, size_t len);
+void xdrm_edid_name(const uint8_t *edid, char *buf, size_t size);
+int xdrm_connector_set_edid(struct xdrm_device *dev, struct xdrm_connector *c,
+    const uint8_t *edid, size_t len);
 /* Finishes object setup (properties, initial state). 0 or errno. */
 int xdrm_device_init(struct xdrm_device *dev);
 /* Tear down (no files may be open). */

@@ -33,6 +33,7 @@
 #define GEN9_GGC	0x50	/* PCI config: graphics control */
 
 struct xi_softc {
+	device_t self;
 	struct resource *bar;
 	int rid;
 	struct xdrm_device *dev;
@@ -93,6 +94,14 @@ xi_delay(void *arg, unsigned us)
 	pause_sbt("xiwait", us * SBT_1US, 0, 0);
 }
 
+static void
+xi_log(void *arg, const char *line)
+{
+	struct xi_softc *sc = arg;
+
+	device_printf(sc->self, "%s\n", line);
+}
+
 static int
 xi_probe(device_t dev)
 {
@@ -137,6 +146,7 @@ xi_attach(device_t dev)
 		device_printf(dev, "does not work with hw.dmar.enable yet\n");
 		return (ENXIO);
 	}
+	sc->self = dev;
 	sc->rid = PCIR_BAR(0);
 	sc->bar = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &sc->rid,
 	    RF_ACTIVE | RF_SHAREABLE);
@@ -158,6 +168,7 @@ xi_attach(device_t dev)
 	/* 2^ggms MB of 8-byte entries, one per 4 KB page. */
 	hw.ggtt_size = ggms == 0 ? 0 : (uint64_t)(1u << ggms) << 29;
 	hw.console_restore = console_restore;
+	hw.log = xi_log;
 	hw.hw_cursor = true;
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.hw_cursor", &hw.hw_cursor);
 	/*

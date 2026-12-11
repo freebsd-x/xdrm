@@ -135,6 +135,22 @@
 #define   XI_PWM_PERIOD(v)	((v) >> 16)
 #define   XI_PWM_DUTY(v)	((v) & 0xffff)
 
+/* The DisplayPort AUX channel of port A.. (five data registers follow). */
+#define XI_AUX_CTL(port)	(0x64010u + (uint32_t)(port) * 0x100)
+#define   XI_AUX_BUSY		(1u << 31)	/* write: send */
+#define   XI_AUX_DONE		(1u << 30)
+#define   XI_AUX_INTERRUPT	(1u << 29)
+#define   XI_AUX_TIMEOUT	(1u << 28)
+#define   XI_AUX_TIMEOUT_MAX	(3u << 26)
+#define   XI_AUX_ERROR		(1u << 25)
+#define   XI_AUX_SIZE(n)	((uint32_t)(n) << 20)
+#define   XI_AUX_SIZE_OF(v)	(((v) >> 20) & 0x1f)
+#define   XI_AUX_SYNC		(17u << 5 | 31u)	/* 18 fast wake, 32 sync */
+
+/* The panel's registers (DPCD). */
+#define XI_DPCD_REV		0x000	/* then: max rate, max lanes */
+#define XI_DPCD_LINK_BW		0x100	/* then: lanes in use */
+
 /* The GGTT: 8-byte entries in the upper half of BAR 0. */
 #define XI_MMIO_SIZE		0x800000u
 #define   XI_PTE_PRESENT	1u

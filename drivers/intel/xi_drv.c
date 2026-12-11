@@ -21,6 +21,7 @@
  * (The panel's power and its link stay on: to turn those on again takes
  * link training, a later step.) Register use follows Linux's i915 (MIT).
  */
+#include "xi_aux.h"
 #include "xi_drv.h"
 #include "xi_readout.h"
 
@@ -633,6 +634,42 @@ fill_mode(struct drm_mode_modeinfo *m, const struct xi_pipe *p)
 	m->vtotal = (uint16_t)p->vtotal;
 }
 
+/*
+ * Ask the panel what it is. Nothing here is needed to show a picture: a
+ * panel that does not answer is just nameless.
+ */
+static void
+ask_panel(struct xi *x, struct xdrm_device *dev, struct xdrm_connector *conn)
+{
+	uint8_t edid[256], caps[3], link[2];
+	char name[24] = "unknown", line[128];
+	struct xi_aux aux;
+	size_t len;
+
+	if (x->p.trans != XI_TRANS_EDP ||	/* always on port A */
+	    (rd(x, XI_PP_STATUS) & XI_PP_ON) == 0)
+		return;
+	xi_aux_init(&aux, &x->hw, 0);
+	if (xi_dpcd_read(&aux, XI_DPCD_REV, caps, sizeof(caps)) != 0 ||
+	    xi_dpcd_read(&aux, XI_DPCD_LINK_BW, link, sizeof(link)) != 0) {
+		if (x->hw.log != NULL)
+			x->hw.log(x->hw.arg, "the panel does not answer");
+		return;
+	}
+	len = xi_edid_read(&aux, edid, sizeof(edid));
+	if (len > 0) {
+		xdrm_edid_name(edid, name, sizeof(name));
+		(void)xdrm_connector_set_edid(dev, conn, edid, len);
+	}
+	/* A panel may instead pick its rate from a table: shown as 0. */
+	snprintf(line, sizeof(line), "panel %s, %ux%u mm, DP %u.%u, "
+	    "link %u of %u lanes at %u of %u MHz", name, conn->mm_width,
+	    conn->mm_height, caps[0] >> 4, caps[0] & 15, link[1] & 31,
+	    caps[2] & 31, link[0] * 270u, caps[1] * 270u);
+	if (x->hw.log != NULL)
+		x->hw.log(x->hw.arg, line);
+}
+
 int
 xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 {
@@ -711,10 +748,11 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	if (x->crtc == NULL || enc == NULL || conn == NULL)
 		goto fail;
 	conn->status = XDRM_CONNECTED;
-	conn->mm_width = x->p.hdisplay * 254 / 960;	/* 96 dpi: no EDID yet */
+	conn->mm_width = x->p.hdisplay * 254 / 960;	/* 96 dpi, if it does not say */
 	conn->mm_height = x->p.vdisplay * 254 / 960;
 	conn->nmodes = 1;
 	fill_mode(&conn->modes[0], &x->p);
+	ask_panel(x, dev, conn);
 	error = xdrm_device_init(dev);
 	if (error != 0)
 		goto fail;

@@ -12,7 +12,7 @@ O=${XDRM_ASAN_DIR:-/tmp/xdrm-asan.$(id -u)}
 mkdir -p "$O"
 S="-fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer -fno-sanitize-recover=undefined -g"
 objs=""
-for f in "$X"/core/*.c "$X"/drivers/fb/xdrm_fbdrv.c "$X"/drivers/intel/xi_readout.c "$X"/drivers/intel/xi_drv.c "$X"/tests/xi_sim.c "$X"/os/user/xdrm_user.c "$X"/tests/xdrm_harness.c; do
+for f in "$X"/core/*.c "$X"/drivers/fb/xdrm_fbdrv.c "$X"/drivers/intel/xi_readout.c "$X"/drivers/intel/xi_drv.c "$X"/drivers/intel/xi_aux.c "$X"/tests/xi_sim.c "$X"/os/user/xdrm_user.c "$X"/tests/xdrm_harness.c; do
 	o="$O/$(basename "$f" .c).o"
 	cc -std=c11 -D_DEFAULT_SOURCE -fPIC $S -Wall -Werror -I"$X/include" -I"$X/contrib" -I"$X/os/user" -I"$X/core" -c "$f" -o "$o"
 	objs="$objs $o"

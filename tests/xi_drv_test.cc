@@ -423,6 +423,79 @@ TEST_F(Intel, LeavesAStrangeLightAlone) {
     }
 }
 
+// The panel's EDID: the property's bytes.
+TEST_F(Intel, AsksThePanelWhatItIs) {
+    auto read = [&] {
+        std::string out;
+        drmModeObjectProperties* ps = drmModeObjectGetProperties(fd, conn, DRM_MODE_OBJECT_CONNECTOR);
+        for (uint32_t i = 0; i < ps->count_props; i++) {
+            drmModePropertyRes* p = drmModeGetProperty(fd, ps->props[i]);
+            if (std::string(p->name) == "EDID" && ps->prop_values[i]) {
+                drmModePropertyBlobRes* b = drmModeGetPropertyBlob(fd, uint32_t(ps->prop_values[i]));
+                if (b) out.assign(static_cast<char*>(b->data), b->length);
+                drmModeFreePropertyBlob(b);
+            }
+            drmModeFreeProperty(p);
+        }
+        drmModeFreeObjectProperties(ps);
+        return out;
+    };
+    auto size = [&] {
+        drmModeConnector* c = drmModeGetConnector(fd, conn);
+        std::pair<int, int> s(c->mmWidth, c->mmHeight);
+        drmModeFreeConnector(c);
+        return s;
+    };
+    auto again = [&] {
+        xdrm_test_close(fd);
+        fd = -1;
+        xdrm_test_destroy_device();
+        created = false;
+        EXPECT_EQ(0u, sim_bad_writes());
+        sim_reset();
+    };
+    for (int mode : {SIM_AUX_OK, SIM_AUX_DEFERS, SIM_AUX_DEAF_EVERY_3RD, SIM_AUX_SHORT}) {
+        sim_set_aux(mode);
+        start();
+        EXPECT_EQ(std::string(reinterpret_cast<char*>(sim_edid()), 256), read()) << mode;
+        EXPECT_EQ(std::pair(309, 174), size());
+        EXPECT_STREQ("panel AUO B140HAN04.0, 309x174 mm, DP 1.2, "
+                     "link 2 of 2 lanes at 2700 of 2700 MHz", sim_log_line());
+        again();
+    }
+    // Nothing to be had: the display works all the same, and soon.
+    for (int mode : {SIM_AUX_DEAD, SIM_AUX_STUCK, SIM_AUX_NO_EDID}) {
+        sim_set_aux(mode);
+        uint64_t t = xdrm_test_now();
+        start();
+        EXPECT_LT(xdrm_test_now() - t, 1000000000u) << mode;
+        EXPECT_EQ("", read()) << mode;
+        EXPECT_EQ(std::pair(169, 127), size());
+        ASSERT_EQ(0, on(screenful(0x55)));
+        frames(1);
+        EXPECT_EQ(0x55u, sim_pixel(0, 0));
+        again();
+    }
+    // Spoilt: none of it, or the part that is not.
+    sim_edid()[20]++;
+    start();
+    EXPECT_EQ("", read());
+    again();
+    sim_edid()[200]++;
+    start();
+    std::string e = read();
+    ASSERT_EQ(128u, e.size());
+    EXPECT_EQ(0, e[126]);
+    uint8_t sum = 0;
+    for (char ch : e) sum += uint8_t(ch);
+    EXPECT_EQ(0, sum);
+    again();
+    // With the panel's power off there is nobody to ask.
+    sim_set_reg(0xc7200, 0);
+    start();
+    EXPECT_STREQ("", sim_log_line());
+}
+
 // What a VT switch does: the console's picture while nobody is master.
 TEST_F(Intel, AVtSwitchShowsTheConsole) {
     start();

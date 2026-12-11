@@ -570,7 +570,8 @@ xdrm_device_init(struct xdrm_device *dev)
 			return (ENOMEM);
 		c->state->connector = c;
 		c->state->dpms = DRM_MODE_DPMS_ON;
-		xdrm_object_attach(&c->base, p->edid, 0);
+		xdrm_object_attach(&c->base, p->edid,
+		    c->edid != NULL ? c->edid->base.id : 0);
 		xdrm_object_attach(&c->base, p->dpms, DRM_MODE_DPMS_ON);
 		xdrm_object_attach(&c->base, p->link_status,
 		    DRM_MODE_LINK_STATUS_GOOD);

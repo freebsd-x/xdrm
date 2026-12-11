@@ -36,6 +36,8 @@ static int drift_ppm;
 static uint64_t unlit;		/* when the light went out */
 static unsigned restores, writes, bad;
 
+static void edid_reset(void);
+
 static uint64_t
 line_ns(uint64_t lines)
 {
@@ -135,6 +137,7 @@ sim_reset(void)
 	ggtt_size = (uint64_t)NPTES * 4096;
 	hw_cursor = true;
 	restores = writes = bad = 0;
+	edid_reset();
 }
 
 void
@@ -156,6 +159,141 @@ sim_reset_scaled(void)
 	src_shown = regs[0x6001c / 4];
 }
 
+/* ── The panel, at the other end of the AUX channel ── */
+
+static uint8_t edid[256], offset;
+static int aux_mode;
+static unsigned aux_count, log_lines;
+static uint64_t aux_done;
+static char last_log[128];
+
+static void
+edid_sum(uint8_t *b)
+{
+	unsigned i;
+
+	b[127] = 0;
+	for (i = 0; i < 127; i++)
+		b[127] -= b[i];
+}
+
+static void
+edid_reset(void)
+{
+	static const uint8_t head[] = {
+		0, 255, 255, 255, 255, 255, 255, 0, 0x06, 0xaf, 0x3d, 0x12,
+		0, 0, 0, 0, 0, 1, 4, 0x95, 0x1f, 31, 17, /* 310x170 mm */
+	};
+	static const uint8_t dtd[] = { 1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0x35, 0xae, 0x10 };	/* 309x174 mm */
+	static const uint8_t text[] = "\0\0\0\xfe\0B140HAN04.0\n ";
+
+	memset(edid, 0, sizeof(edid));
+	memcpy(edid, head, sizeof(head));
+	memcpy(edid + 54, dtd, sizeof(dtd));
+	memcpy(edid + 72, text, 18);
+	edid[126] = 1;
+	edid[128] = 2;
+	edid_sum(edid);
+	edid_sum(edid + 128);
+	offset = 0;
+	aux_mode = SIM_AUX_OK;
+	aux_count = log_lines = 0;
+	aux_done = 0;
+	last_log[0] = 0;
+}
+
+/* A message for the panel. Returns the length of its answer, 0 for none. */
+static unsigned
+aux_message(const uint8_t *m, unsigned len, uint8_t *r)
+{
+	static const uint8_t dpcd0[] = { 0x12, 0x0a, 0xc2 };
+	static const uint8_t dpcd100[] = { 0x0a, 0x82 };
+	uint32_t addr = (m[0] & 15u) << 16 | m[1] << 8 | m[2];
+	unsigned n = len > 3 ? m[3] + 1u : 0, i;
+
+	aux_count++;
+	r[0] = 0;
+	if (aux_mode == SIM_AUX_DEAD || (aux_mode == SIM_AUX_DEAF_EVERY_3RD &&
+	    aux_count % 3 == 0))
+		return (0);
+	if (aux_mode == SIM_AUX_DEFERS) {
+		r[0] = m[0] >> 4 & 8 ? 0x20 : 0x80;
+		if (aux_count < 4 || aux_count % 4 == 0)
+			return (1);
+		r[0] = 0;
+	}
+	if (n > 16 || len < 3)
+		bad++;
+	switch (m[0] >> 4) {
+	case 9:
+		for (i = 0; i < n; i++)
+			r[1 + i] = addr + i < sizeof(dpcd0) ? dpcd0[addr + i] :
+			    addr + i >= 0x100 && addr + i < 0x102 ?
+			    dpcd100[addr + i - 0x100] : 0;
+		return (n + 1);
+	case 4:
+		if (addr != 0x50 || n != 1 || len != 5)
+			bad++;
+		if (aux_mode == SIM_AUX_NO_EDID) {
+			r[0] = 0x40;
+			return (1);
+		}
+		offset = m[4];
+		return (1);
+	case 1:
+		if (n != 0)
+			bad++;	/* only to end it */
+		return (1);
+	case 5:
+		if (addr != 0x50)
+			bad++;
+		if (aux_mode == SIM_AUX_SHORT && n > 5)
+			n = 5;
+		for (i = 0; i < n; i++)
+			r[1 + i] = edid[offset++];
+		return (n + 1);
+	}
+	bad++;			/* nothing else is asked for, or written */
+	return (0);
+}
+
+static void
+aux_control(uint32_t val)
+{
+	uint32_t *ctl = &regs[0x64010 / 4], *data = ctl + 1;
+	uint8_t m[20], r[20];
+	unsigned i, len = val >> 20 & 31, n;
+
+	if (!(val & 0x80000000)) {
+		*ctl &= ~(val & 0x52000000);
+		return;
+	}
+	if (xdrm_test_now() < aux_done || len > 20 ||
+	    (val & 0x0c0fffff) != 0x0c00023f) {
+		bad++;
+		return;
+	}
+	for (i = 0; i < len; i++)
+		m[i] = (uint8_t)(data[i / 4] >> (24 - i % 4 * 8));
+	memset(r, 0, sizeof(r));
+	n = aux_message(m, len, r);
+	for (i = 0; i < 5; i++)
+		data[i] = (uint32_t)r[i * 4] << 24 | r[i * 4 + 1] << 16 |
+		    r[i * 4 + 2] << 8 | r[i * 4 + 3];
+	*ctl = n == 0 ? 0x10000000 : 0x40000000 | n << 20;
+	aux_done = xdrm_test_now() + 300000;
+}
+
+static void
+sim_log(void *arg, const char *line)
+{
+
+	(void)arg;
+	log_lines++;
+	snprintf(last_log, sizeof(last_log), "%s", line);
+}
+
 static uint32_t
 sim_rd(void *arg, uint32_t reg)
 {
@@ -164,6 +302,9 @@ sim_rd(void *arg, uint32_t reg)
 	(void)arg;
 	catch_up();
 	n = vblanks(&start);
+	if (reg == 0x64010 && (aux_mode == SIM_AUX_STUCK ||
+	    xdrm_test_now() < aux_done))
+		return (0x80000000);
 	if (reg == 0x70040)
 		return ((uint32_t)n);
 	if (reg == 0x70000) {
@@ -182,6 +323,14 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 
 	(void)arg;
 	catch_up();
+	if (reg == 0x64010) {
+		aux_control(val);
+		return;
+	}
+	if (reg > 0x64010 && reg < 0x64028) {
+		regs[reg / 4] = val;
+		return;
+	}
 	writes++;
 	switch (reg) {
 	case 0x101008:		/* GTT flush */
@@ -299,6 +448,7 @@ sim_create(const char **why)
 	hw.ggtt_size = ggtt_size;
 	hw.console_restore = sim_console;
 	hw.hw_cursor = hw_cursor;
+	hw.log = sim_log;
 	hw.pch_pwm = true;
 	error = xi_create(&hw, &dev, why);
 	xdrm_test_set_device(error == 0 ? dev : NULL);
@@ -382,6 +532,10 @@ sim_light(void)
 		return (0);
 	return (regs[0xc8254 / 4] & 0xffff);
 }
+
+void sim_set_aux(int mode) { aux_mode = mode; }
+uint8_t *sim_edid(void) { return (edid); }
+const char *sim_log_line(void) { return (last_log); }
 
 uint32_t sim_surface(void) { catch_up(); return (shown.surf); }
 uint32_t sim_reg(uint32_t reg) { return (regs[reg / 4]); }
