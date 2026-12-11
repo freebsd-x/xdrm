@@ -29,6 +29,7 @@
 
 #include "xi_drv.h"
 #include "xi_gem.h"
+#include "xi_gt_regs.h"
 #include "xi_regs.h"
 
 #define GEN9_GGC	0x50	/* PCI config: graphics control */
@@ -39,6 +40,12 @@ struct xi_softc {
 	int rid;
 	struct xdrm_device *dev;
 	struct cdev *light;		/* /dev/backlight */
+	/* The render engine's interrupt. */
+	struct resource *irq;
+	void *intr;
+	struct mtx irq_lock;
+	volatile u_int irqs;
+	unsigned strays;		/* in a row; the handler's */
 };
 
 static const char *const native_drivers[] = {
@@ -95,6 +102,88 @@ xi_delay(void *arg, unsigned us)
 	pause_sbt("xiwait", us * SBT_1US, 0, 0);
 }
 
+static unsigned
+xi_irqs(void *arg)
+{
+	struct xi_softc *sc = arg;
+
+	return (atomic_load_acq_int(&sc->irqs));
+}
+
+static void
+xi_irq_wait(void *arg, unsigned seen, unsigned us)
+{
+	struct xi_softc *sc = arg;
+
+	mtx_lock(&sc->irq_lock);
+	if (sc->irqs == seen)
+		(void)msleep_sbt(__DEVOLATILE(void *, &sc->irqs),
+		    &sc->irq_lock, 0, "xigpu", us * SBT_1US, 0, 0);
+	mtx_unlock(&sc->irq_lock);
+}
+
+#define STRAYS_MAX	1000
+
+static void
+xi_intr(void *arg)
+{
+	struct xi_softc *sc = arg;
+	const struct xi_hw hw = { .arg = sc, .rd = xi_rd, .wr = xi_wr };
+
+	if (!xi_gt_irq(&hw)) {
+		if (++sc->strays == STRAYS_MAX)
+			device_printf(sc->self, "interrupts for nothing\n");
+		if (sc->strays >= STRAYS_MAX)
+			xi_wr(sc, XI_IRQ_MASTER, 0);
+		return;
+	}
+	sc->strays = 0;
+	mtx_lock(&sc->irq_lock);
+	atomic_add_rel_int(&sc->irqs, 1);
+	wakeup(__DEVOLATILE(void *, &sc->irqs));
+	mtx_unlock(&sc->irq_lock);
+}
+
+static void
+xi_irq_free(struct xi_softc *sc)
+{
+
+	if (sc->irq == NULL)
+		return;
+	if (sc->intr != NULL)
+		bus_teardown_intr(sc->self, sc->irq, sc->intr);
+	sc->intr = NULL;
+	bus_release_resource(sc->self, SYS_RES_IRQ, 1, sc->irq);
+	sc->irq = NULL;
+	pci_release_msi(sc->self);
+	mtx_destroy(&sc->irq_lock);
+}
+
+/* A message-signalled one: a line may be shared. Without, we poll. */
+static bool
+xi_irq_alloc(struct xi_softc *sc)
+{
+	int count = 1, rid = 1, on = 1;
+
+	TUNABLE_INT_FETCH("hw.xdrm_intel.irq", &on);
+	if (on == 0 || pci_alloc_msi(sc->self, &count) != 0)
+		return (false);
+	sc->irq = bus_alloc_resource_any(sc->self, SYS_RES_IRQ, &rid,
+	    RF_ACTIVE);
+	if (sc->irq == NULL) {
+		pci_release_msi(sc->self);
+		return (false);
+	}
+	mtx_init(&sc->irq_lock, "xigpu", NULL, MTX_DEF);
+	if (bus_setup_intr(sc->self, sc->irq, INTR_TYPE_MISC | INTR_MPSAFE,
+	    NULL, xi_intr, sc, &sc->intr) != 0) {
+		sc->intr = NULL;
+		xi_irq_free(sc);
+		return (false);
+	}
+	return (true);
+}
+
 static void
 xi_log(void *arg, const char *line)
 {
@@ -129,8 +218,9 @@ xi_probe(device_t dev)
  * The display does not need it.
  */
 static void
-xi_gt_start(struct xi_softc *sc, const struct xi_hw *hw)
+xi_gt_start(struct xi_softc *sc, const struct xi_hw *machine)
 {
+	struct xi_hw hw = *machine;
 	struct xi_gt *g;
 	const char *why;
 	int gt = 0, error;
@@ -138,19 +228,27 @@ xi_gt_start(struct xi_softc *sc, const struct xi_hw *hw)
 	TUNABLE_INT_FETCH("hw.xdrm_intel.gt", &gt);
 	/* Its workarounds are Kaby Lake's. */
 	if (gt == 0 || pci_get_device(sc->self) >> 8 != 0x59 ||
-	    hw->ggtt_size < GT_GGTT_END)
+	    hw.ggtt_size < GT_GGTT_END)
 		return;
-	error = xi_gt_create(hw, GT_GGTT, GT_GGTT_END, &g, &why);
+	if (xi_irq_alloc(sc)) {
+		hw.irqs = xi_irqs;
+		hw.irq_wait = xi_irq_wait;
+	} else
+		device_printf(sc->self, "no interrupt: polling\n");
+	error = xi_gt_create(&hw, GT_GGTT, GT_GGTT_END, &g, &why);
 	if (error != 0) {
 		device_printf(sc->self, "no 3D: %s (%d)\n",
 		    why != NULL ? why : "error", error);
+		xi_irq_free(sc);
 		return;
 	}
 	/* Half of memory, for all buffers there are. */
 	sc->dev->gem_limit = ptoa((uint64_t)physmem) / 2;
 	if (xi_gt_selftest(g, gt > 1) != 0 || xi_gem_attach(sc->dev, g,
-	    pci_get_device(sc->self), pci_get_revid(sc->self)) != 0)
+	    pci_get_device(sc->self), pci_get_revid(sc->self)) != 0) {
 		xi_gt_destroy(g);
+		xi_irq_free(sc);
+	}
 }
 
 static int
@@ -228,6 +326,7 @@ xi_attach(device_t dev)
 	if (error != 0) {
 		xdrm_device_free(sc->dev);
 		sc->dev = NULL;
+		xi_irq_free(sc);
 		goto fail;
 	}
 	if (xi_brightness(sc->dev) >= 0)
@@ -253,6 +352,7 @@ xi_detach(device_t dev)
 		xdrm_device_unregister(sc->dev);
 		xdrm_device_free(sc->dev);
 		sc->dev = NULL;
+		xi_irq_free(sc);
 	}
 	if (sc->bar != NULL)
 		bus_release_resource(dev, SYS_RES_MEMORY, sc->rid, sc->bar);

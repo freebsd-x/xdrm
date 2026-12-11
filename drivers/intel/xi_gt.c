@@ -12,7 +12,8 @@
  * from the ring; it runs in the user's address space and unprivileged.
  *
  * One batch at a time, and whoever asked waits for it. The last thing in the
- * ring for each writes a number to memory: that is how we know.
+ * ring for each writes a number to memory: that is how we know. The engine
+ * interrupts when it starts and when it has saved a context, to look then.
  *
  * Register use and workarounds follow Linux's i915 (MIT).
  */
@@ -397,7 +398,8 @@ engine_init(struct xi_gt *gt)
 #undef MOCS_OF
 
 	wr(gt, XI_HWSTAM, 0xffffffff);
-	wr(gt, XI_IMR, 0xffffffff);	/* no interrupts */
+	wr(gt, XI_IMR, gt->hw.irq_wait != NULL ? ~XI_IRQ_CTX_SWITCH :
+	    0xffffffff);
 	wr(gt, XI_GFX_MODE, XI_SET(XI_RUN_LIST));
 	wr(gt, XI_MI_MODE, XI_CLEAR(XI_STOP_RING));
 	wr(gt, XI_HWS_PGA, gt->status.ggtt);
@@ -422,27 +424,124 @@ submit(struct xi_gt *gt, uint32_t id, uint32_t desc)
 	wr(gt, XI_ELSP, desc);
 }
 
-/* Until it has saved the context too. */
+/* Has it saved the context since this was last asked? */
 static bool
-wait_idle(struct xi_gt *gt, unsigned ms)
+idle(struct xi_gt *gt, struct xi_ctx *c)
+{
+	unsigned to = rd(gt, XI_CSB_PTR) & 7;
+	bool is = false;
+
+	(void)c;
+	if (to >= XI_CSB_ENTRIES)
+		return (false);
+	while (gt->csb != to) {
+		gt->csb = (gt->csb + 1) % XI_CSB_ENTRIES;
+		is = (rd(gt, XI_CSB(gt->csb)) & XI_CSB_IDLE) != 0;
+	}
+	return (is);
+}
+
+/* ── Interrupts ──────────────────────────────────────────────────────── */
+
+static void
+irq_start(struct xi_gt *gt)
 {
 	unsigned i;
 
-	for (i = 0; i <= ms * 20; i++) {
-		unsigned to = rd(gt, XI_CSB_PTR) & 7;
-		bool idle = false;
-
-		if (to >= XI_CSB_ENTRIES)
-			return (false);
-		while (gt->csb != to) {
-			gt->csb = (gt->csb + 1) % XI_CSB_ENTRIES;
-			idle = (rd(gt, XI_CSB(gt->csb)) & XI_CSB_IDLE) != 0;
-		}
-		if (idle)
-			return (true);
-		gt->hw.delay_us(gt->hw.arg, 50);
+	if (gt->hw.irq_wait == NULL)
+		return;
+	wr(gt, XI_IRQ_MASTER, 0);
+	/* Nothing else is to: we would not know what to do with it. */
+	for (i = 0; i < 4; i++) {
+		wr(gt, XI_GT_IMR(i), 0xffffffff);
+		wr(gt, XI_GT_IER(i), 0);
+		/* It can hold a second one back. */
+		wr(gt, XI_GT_IIR(i), 0xffffffff);
+		(void)rd(gt, XI_GT_IIR(i));
+		wr(gt, XI_GT_IIR(i), 0xffffffff);
 	}
-	return (false);
+	for (i = 0; i < 3; i++)
+		wr(gt, XI_DE_PIPE_IER(i), 0);
+	wr(gt, XI_DE_PORT_IER, 0);
+	wr(gt, XI_DE_MISC_IER, 0);
+	wr(gt, XI_PCU_IER, 0);
+	wr(gt, XI_SDE_IER, 0);
+	wr(gt, XI_GT_IER(0), XI_IRQ_CTX_SWITCH);
+	wr(gt, XI_GT_IMR(0), ~XI_IRQ_CTX_SWITCH);
+	wr(gt, XI_IRQ_MASTER, XI_IRQ_MASTER_ON);
+	(void)rd(gt, XI_IRQ_MASTER);
+	gt->irq_on = true;
+}
+
+static void
+irq_stop(struct xi_gt *gt)
+{
+
+	if (!gt->irq_on)
+		return;
+	/* (Not only the master: xi_gt_irq() may be about to turn that on.) */
+	wr(gt, XI_GT_IMR(0), 0xffffffff);
+	wr(gt, XI_GT_IER(0), 0);
+	wr(gt, XI_IRQ_MASTER, 0);
+	(void)rd(gt, XI_IRQ_MASTER);
+	gt->irq_on = false;
+}
+
+bool
+xi_gt_irq(const struct xi_hw *hw)
+{
+	uint32_t master, iir = 0;
+
+	/* Off meanwhile: what comes then makes a new one when it is on. */
+	master = hw->rd(hw->arg, XI_IRQ_MASTER);
+	hw->wr(hw->arg, XI_IRQ_MASTER, 0);
+	if (master & XI_IRQ_RENDER) {
+		iir = hw->rd(hw->arg, XI_GT_IIR(0));
+		hw->wr(hw->arg, XI_GT_IIR(0), iir);
+	}
+	hw->wr(hw->arg, XI_IRQ_MASTER, XI_IRQ_MASTER_ON);
+	return (iir != 0);
+}
+
+/* Look now and then, in case an interrupt is lost; every time, if they are. */
+#define LOOK_NS		10000000u
+#define MISSED_MAX	3
+
+static bool
+wait_until(struct xi_gt *gt, bool (*ready)(struct xi_gt *, struct xi_ctx *),
+    struct xi_ctx *c, unsigned ms)
+{
+	uint64_t end, now, ns;
+	unsigned i, seen;
+
+	if (!gt->irq_on || gt->polling) {
+		for (i = 0; i < ms * 20; i++) {
+			if (ready(gt, c))
+				return (true);
+			gt->hw.delay_us(gt->hw.arg, 50);
+		}
+		return (ready(gt, c));
+	}
+	end = xdrm_now_ns() + (uint64_t)ms * 1000000;
+	for (;;) {
+		seen = gt->hw.irqs(gt->hw.arg);	/* first: what comes now counts */
+		if (ready(gt, c))
+			return (true);
+		now = xdrm_now_ns();
+		if (now >= end)
+			return (false);
+		ns = end - now < LOOK_NS ? end - now : LOOK_NS;
+		gt->hw.irq_wait(gt->hw.arg, seen, (unsigned)(ns / 1000) + 1);
+		if (gt->hw.irqs(gt->hw.arg) != seen) {
+			gt->irq_missed = 0;
+		} else if (ready(gt, c)) {
+			if (++gt->irq_missed >= MISSED_MAX) {
+				say(gt, "the GPU does not interrupt: polling");
+				gt->polling = true;
+			}
+			return (true);
+		}
+	}
 }
 
 static int make_image(struct xi_gt *gt);
@@ -493,6 +592,7 @@ xi_gt_create(const struct xi_hw *hw, uint32_t start, uint32_t end,
 	wr(gt, XI_PAT_LO, 0x07u | 0x09u << 8 | 0x03u << 16 | 0x00u << 24);
 	wr(gt, XI_PAT_HI, 0x0bu | 0x1bu << 8 | 0x2bu << 16 | 0x3bu << 24);
 	engine_init(gt);
+	irq_start(gt);
 	error = make_image(gt);
 	if (error != 0) {
 		if (error != ENOMEM && error != ENOSPC)
@@ -512,6 +612,7 @@ xi_gt_destroy(struct xi_gt *gt)
 
 	if (gt == NULL)
 		return;
+	irq_stop(gt);
 	/* It must not write to its status page any more. */
 	(void)engine_reset(gt);
 	wr(gt, XI_HWS_PGA, 0);
@@ -670,12 +771,19 @@ emit(struct xi_ctx *c, uint64_t va)
 	c->tail = (uint32_t)(cs - ring) * 4 % RING_SIZE;
 }
 
+static bool
+finished(struct xi_gt *gt, struct xi_ctx *c)
+{
+
+	(void)gt;
+	return (*ctx_number(c) == c->seq);
+}
+
 int
 xi_ctx_run(struct xi_ctx *c, uint64_t va, unsigned timeout_ms)
 {
 	struct xi_gt *gt = c->gt;
 	uint32_t *regs = (uint32_t *)((char *)c->image.kva + LRC_PAGE * 4096);
-	volatile uint32_t *number = ctx_number(c);
 	char line[128];
 	unsigned i;
 	bool done = false;
@@ -689,12 +797,11 @@ xi_ctx_run(struct xi_ctx *c, uint64_t va, unsigned timeout_ms)
 	c->ran = true;
 	c->fresh = false;
 	for (i = 0; i < 200 && !done; i++)	/* often that is enough */
-		done = *number == c->seq;
-	for (i = 0; i < timeout_ms * 20 && !done; i++) {
-		gt->hw.delay_us(gt->hw.arg, 50);
-		done = *number == c->seq;
-	}
-	if (done && wait_idle(gt, 100))
+		done = finished(gt, c);
+	if (!done)
+		done = wait_until(gt, finished, c, timeout_ms);
+	/* And its context saved. */
+	if (done && wait_until(gt, idle, c, 100))
 		return (0);
 
 	snprintf(line, sizeof(line), "GPU hang: at %08x, command %08x, "
@@ -829,7 +936,7 @@ xi_gt_selftest(struct xi_gt *gt, bool hang)
 	struct test t[2];
 	char line[128];
 	uint64_t start, ns;
-	unsigned i, n, bad = 0;
+	unsigned i, n, irqs, bad = 0;
 	int error = 0;
 
 	memset(t, 0, sizeof(t));
@@ -851,6 +958,7 @@ xi_gt_selftest(struct xi_gt *gt, bool hang)
 			goto out;
 	}
 	/* In turn, at the same address of two address spaces. */
+	irqs = gt->irq_on ? gt->hw.irqs(gt->hw.arg) : 0;
 	start = xdrm_now_ns();
 	for (i = 0; i < TEST_RUNS && error == 0; i++) {
 		n = i % 2;
@@ -866,8 +974,10 @@ xi_gt_selftest(struct xi_gt *gt, bool hang)
 	if (error == 0 && bad > 0)
 		error = EIO;
 	snprintf(line, sizeof(line), "GPU test: %u of %u batches, %u wrong, "
-	    "%u us each", i, TEST_RUNS, bad,
-	    (unsigned)(ns / 1000 / (i ? i : 1)));
+	    "%u us each, %u interrupts%s", i, TEST_RUNS, bad,
+	    (unsigned)(ns / 1000 / (i ? i : 1)), gt->irq_on ?
+	    gt->hw.irqs(gt->hw.arg) - irqs : 0, gt->polling ||
+	    !gt->irq_on ? " (polled)" : "");
 	say(gt, line);
 	if (error == 0 && hang) {
 		/* Jump to itself; then the other context must still run. */

@@ -184,6 +184,69 @@ TEST_F(Gt, AContextNeverSavedIsAHang) {
     EXPECT_EQ(ETIMEDOUT, xi_ctx_run(u.ctx, kVa, 50));
 }
 
+TEST_F(Gt, AnInterruptSaysWhen) {
+    ASSERT_EQ(0, start());
+    EXPECT_EQ(0xfffffeffu, gpu_reg(0x44304));
+    EXPECT_EQ(0x100u, gpu_reg(0x4430c));
+    EXPECT_EQ(0u, gpu_reg(0x4440c));  // the display's: none
+    EXPECT_EQ(0u, gpu_reg(0xc400c));
+    {
+    User u(gt);
+    gpu_set_mode(GPU_SLOW);
+    for (uint32_t i = 0; i < 20; i++) {
+        const unsigned irqs = gpu_irqs(), waits = gpu_waits();
+        const uint64_t from = xdrm_now_ns();
+        u.store(kVa + 4096, i);
+        ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+        EXPECT_EQ(i, u.p[1024]);
+        EXPECT_GT(gpu_irqs(), irqs);
+        EXPECT_EQ(waits + 1, gpu_waits());         // slept, once
+        EXPECT_GT(4'000'000u, xdrm_now_ns() - from);  // and not for longer
+    }
+    }
+    stop();
+    EXPECT_EQ(0u, gpu_reg(0x44200) | gpu_reg(0x4430c));
+}
+
+TEST_F(Gt, LostInterruptsOnlyCostTime) {
+    ASSERT_EQ(0, start());
+    User u(gt);
+    gpu_set_mode(GPU_SLOW_NO_IRQ);
+    u.store(kVa + 4096, 1);
+    const uint64_t from = xdrm_now_ns();
+    for (int i = 0; i < 2; i++) ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_GT(25'000'000u, xdrm_now_ns() - from);
+    EXPECT_EQ(nullptr, strstr(gpu_log(), "polling"));
+    // One that comes: they are not all lost.
+    gpu_set_mode(GPU_SLOW);
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    gpu_set_mode(GPU_SLOW_NO_IRQ);
+    for (int i = 0; i < 2; i++) ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_EQ(nullptr, strstr(gpu_log(), "polling"));
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_NE(nullptr, strstr(gpu_log(), "polling")) << gpu_log();
+    const uint64_t then = xdrm_now_ns();
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_GT(4'000'000u, xdrm_now_ns() - then);
+}
+
+TEST_F(Gt, WithoutInterruptsItPolls) {
+    before = xdrm_test_allocations();
+    gpu_reset(GPU_SLOW);
+    xi_hw hw;
+    gpu_hw(&hw);
+    hw.irqs = nullptr;
+    hw.irq_wait = nullptr;
+    ASSERT_EQ(0, xi_gt_create(&hw, kGgtt, kGgttEnd, &gt, &why));
+    EXPECT_EQ(0xffffffffu, gpu_reg(0x20a8));
+    EXPECT_EQ(0u, gpu_reg(0x44200));
+    User u(gt);
+    u.store(kVa + 4096, 9);
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_EQ(9u, u.p[1024]);
+    EXPECT_EQ(0u, gpu_irqs());
+}
+
 TEST_F(Gt, FullResetIfNeedBe) {
     ASSERT_EQ(0, start(GPU_ONLY_FULL_RESET));
     EXPECT_EQ(0, xi_gt_selftest(gt, false));
@@ -267,7 +330,7 @@ TEST_F(Gt, SetsUpTheEngine) {
     EXPECT_EQ(0x00300030u, gpu_reg(0xb024));
     EXPECT_EQ(0x00100030u, gpu_reg(0xb09c));
     EXPECT_EQ(0x8000u, gpu_reg(0x229c) & 0x8000);
-    EXPECT_EQ(0xffffffffu, gpu_reg(0x20a8));  // no interrupts
+    EXPECT_EQ(0xfffffeffu, gpu_reg(0x20a8));  // of its interrupts, one
 }
 
 // What the machine's UHD 620 says of itself: one slice, 3 x 8 EUs, all on.

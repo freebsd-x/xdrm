@@ -39,6 +39,9 @@ struct xi_gt {
 	uint32_t next_id;	/* of a context */
 	unsigned csb;		/* entry last read */
 	unsigned resets;
+	bool irq_on;
+	unsigned irq_missed;	/* in a row */
+	bool polling;		/* they do not come */
 	bool lost;		/* does not even reset: free nothing it has */
 };
 

@@ -77,6 +77,21 @@
 #define XI_NONPRIV(i)		(0x24d0u + (uint32_t)(i) * 4)
 #define   XI_NONPRIVS		12
 
+/* Interrupts: from the source through IMR (a mask) to IIR (write to clear),
+ * from there through IER to the master. */
+#define XI_IRQ_MASTER		0x44200
+#define   XI_IRQ_MASTER_ON	XI_BIT(31)
+#define   XI_IRQ_RENDER		XI_BIT(0)
+#define XI_GT_IMR(i)		(0x44304u + (uint32_t)(i) * 16)
+#define XI_GT_IIR(i)		(0x44308u + (uint32_t)(i) * 16)
+#define XI_GT_IER(i)		(0x4430cu + (uint32_t)(i) * 16)
+#define   XI_IRQ_CTX_SWITCH	XI_BIT(8)	/* in IIR 0, and XI_IMR */
+#define XI_DE_PIPE_IER(i)	(0x4440cu + (uint32_t)(i) * 16)
+#define XI_DE_PORT_IER		0x4444c
+#define XI_DE_MISC_IER		0x4446c
+#define XI_PCU_IER		0x444ec
+#define XI_SDE_IER		0xc400c
+
 /* A context's descriptor: 48-bit address space of its own. */
 #define XI_DESC_VALID		XI_BIT(0)
 #define XI_DESC_FORCE_RESTORE	XI_BIT(2)

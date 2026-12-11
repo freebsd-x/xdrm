@@ -25,6 +25,10 @@ static unsigned bad, denied, batches, elsp_n;
 static char why[128], last_log[128];
 static uint32_t elsp[4];
 static bool hung, reset_ready;
+static struct xi_hw self;
+static unsigned irqs, waits;
+static bool in_irq, pending;
+static uint64_t due;
 
 /* Translations it remembers until told not to. */
 #define NTLB 256
@@ -281,6 +285,24 @@ run(struct stream *s, uint64_t end)
 	return (true);
 }
 
+/* Its interrupt, if nothing is in the way of it. */
+static void
+interrupt(void)
+{
+
+	if (in_irq || mode == GPU_SLOW_NO_IRQ || self.irqs == NULL)
+		return;
+	while ((regs[0x44308 / 4] & regs[0x4430c / 4]) != 0 &&
+	    regs[0x44200 / 4] == 0x80000000) {
+		in_irq = true;
+		if (xi_gt_irq(&self))
+			irqs++;
+		else
+			oops("an interrupt that was not");
+		in_irq = false;
+	}
+}
+
 static void
 csb(uint32_t status, uint32_t id)
 {
@@ -290,6 +312,9 @@ csb(uint32_t status, uint32_t id)
 	regs[0x2370 / 4 + 2 * to] = status;
 	regs[0x2374 / 4 + 2 * to] = id;
 	regs[0x23a0 / 4] = (regs[0x23a0 / 4] & ~7u) | to;
+	if (!(regs[0x20a8 / 4] & 0x100) && !(regs[0x44304 / 4] & 0x100))
+		regs[0x44308 / 4] |= 0x100;
+	interrupt();
 }
 
 static void
@@ -417,6 +442,9 @@ rd(void *arg, uint32_t reg)
 {
 
 	(void)arg;
+	if (reg == 0x44200)
+		return (regs[reg / 4] |
+		    ((regs[0x44308 / 4] & regs[0x4430c / 4]) != 0));
 	if (reg >= PTE_AT)
 		return ((uint32_t)(ptes[(reg - PTE_AT) / 8] >>
 		    (reg % 8 * 8)));
@@ -494,8 +522,18 @@ wr(void *arg, uint32_t reg, uint32_t val)
 			oops("two contexts");
 		if (hung)
 			oops("submitted to a hung engine");
-		else
+		else if (mode == GPU_SLOW || mode == GPU_SLOW_NO_IRQ) {
+			pending = true;
+			due = xdrm_now_ns() + 3000000;
+		} else
 			execute(elsp[2], elsp[3]);
+		break;
+	case 0x44308:
+		regs[reg / 4] &= ~val;
+		break;
+	case 0x44200:
+		regs[reg / 4] = val & 0x80000000;
+		interrupt();
 		break;
 	default:
 		if (reg < sizeof(regs))
@@ -521,7 +559,34 @@ delay(void *arg, unsigned us)
 {
 
 	(void)arg;
+	waits++;
 	xdrm_test_advance((uint64_t)us * 1000);
+	if (pending && xdrm_now_ns() >= due) {
+		pending = false;
+		execute(elsp[2], elsp[3]);
+	}
+}
+
+static unsigned
+irqs_so_far(void *arg)
+{
+
+	(void)arg;
+	return (irqs);
+}
+
+/* (Nothing happens but when we are told that time passes.) */
+static void
+irq_wait(void *arg, unsigned seen, unsigned us)
+{
+	unsigned step;
+
+	for (; irqs == seen && us > 0; us -= step) {
+		step = us < 100 ? us : 100;
+		delay(arg, step);
+		waits--;
+	}
+	waits++;
 }
 
 static void
@@ -542,6 +607,9 @@ gpu_hw(struct xi_hw *hw)
 	hw->wr64 = wr64;
 	hw->delay_us = delay;
 	hw->log = logs;
+	hw->irqs = irqs_so_far;
+	hw->irq_wait = irq_wait;
+	self = *hw;
 	hw->ggtt_size = (uint64_t)NPTES * 4096;
 }
 
@@ -554,8 +622,9 @@ gpu_reset(int how)
 	for (i = 0; i < NPTES; i++)
 		ptes[i] = 0xdead0001;	/* the firmware's */
 	mode = how;
-	bad = denied = batches = elsp_n = ntlb = 0;
-	hung = reset_ready = false;
+	bad = denied = batches = elsp_n = ntlb = irqs = waits = 0;
+	hung = reset_ready = in_irq = pending = false;
+	regs[0x4440c / 4] = regs[0xc400c / 4] = 1;	/* the firmware's */
 	why[0] = last_log[0] = '\0';
 	/* One slice; subslice 3 of 4 is not there; each 8 EUs. */
 	regs[FUSES / 4] = 1u << 25 | 1u << 23;
@@ -630,6 +699,20 @@ gpu_store_pte(void)
 {
 
 	return (store_pte);
+}
+
+unsigned
+gpu_irqs(void)
+{
+
+	return (irqs);
+}
+
+unsigned
+gpu_waits(void)
+{
+
+	return (waits);
 }
 
 unsigned

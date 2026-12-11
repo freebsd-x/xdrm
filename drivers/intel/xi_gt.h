@@ -23,6 +23,12 @@ int xi_gt_create(const struct xi_hw *hw, uint32_t start, uint32_t end,
     struct xi_gt **out, const char **why);
 void xi_gt_destroy(struct xi_gt *gt);	/* its contexts and VMs first */
 
+/*
+ * The GPU interrupts: see to it. Was it the render engine? (Then count it, and
+ * wake who sleeps in irq_wait.) Needs no lock.
+ */
+bool xi_gt_irq(const struct xi_hw *hw);
+
 /* It cannot be stopped: memory it was ever given must not be freed. */
 bool xi_gt_lost(const struct xi_gt *gt);
 

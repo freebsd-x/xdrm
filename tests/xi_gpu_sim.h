@@ -19,7 +19,9 @@ extern "C" {
 struct xi_hw;
 
 enum { GPU_OK, GPU_ASLEEP, GPU_NO_RESET, GPU_ONLY_FULL_RESET, GPU_DEAF,
-	GPU_NEVER_IDLE };
+	GPU_NEVER_IDLE,
+	GPU_SLOW,		/* takes 3 ms to start */
+	GPU_SLOW_NO_IRQ };	/* ...and its interrupts get lost */
 
 void gpu_reset(int mode);
 void gpu_set_mode(int mode);
@@ -32,6 +34,8 @@ unsigned gpu_bad(void);
 const char *gpu_bad_why(void);
 unsigned gpu_denied(void);	/* things a batch may not do, and did not */
 unsigned gpu_batches(void);
+unsigned gpu_irqs(void);	/* that came */
+unsigned gpu_waits(void);	/* for one, and delays */
 /* The page table entry that a batch last stored something through. */
 uint64_t gpu_store_pte(void);
 const char *gpu_log(void);

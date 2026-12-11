@@ -58,6 +58,7 @@ if [ -n "$VK" ]; then
 	echo "Vulkan..."
 	run timeout -k 5 60 "$D/vk_try" || OK=1
 fi
+say "== interrupts"; vmstat -i | grep -i drmn >> "$R"
 say "== kernel messages"
 dmesg | tail -n +$((N + 1)) >> "$R"
 case "${1:-}" in
@@ -67,5 +68,5 @@ desktop) [ $OK = 0 ] || run unload ;;	# not on that
 esac
 sync
 [ $OK = 0 ] && say "PASSED" || say "FAILED"
-grep -E 'flips in|^pipe|takeover|GPU |no 3D|^device:|: right|: WRONG|^FAILED:|VULKAN' "$R"
+grep -E 'flips in|^pipe|takeover|GPU |no 3D|interrupt|^device:|: right|: WRONG|^FAILED:|VULKAN' "$R"
 echo "Details: $R"

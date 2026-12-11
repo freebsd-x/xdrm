@@ -19,6 +19,10 @@ struct xi_hw {
 	void (*wr)(void *arg, uint32_t reg, uint32_t val);
 	void (*wr64)(void *arg, uint32_t reg, uint64_t val);
 	void (*delay_us)(void *arg, unsigned us);	/* may sleep */
+	/* The render engine's interrupts so far; sleep until there are more
+	 * than seen, at most so long. Optional: both or none. */
+	unsigned (*irqs)(void *arg);
+	void (*irq_wait)(void *arg, unsigned seen, unsigned us);
 	uint64_t ggtt_size;		/* address space of the GGTT, bytes */
 	/* The firmware's framebuffer, to blank it. Optional. */
 	void *fw_fb;
