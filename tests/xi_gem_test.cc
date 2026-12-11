@@ -260,7 +260,7 @@ TEST_F(Gem, RefusesWhatItDoesNotDo) {
     const unsigned ran = gpu_batches();
     for (uint64_t f : {uint64_t(I915_EXEC_SECURE), uint64_t(I915_EXEC_FENCE_IN),
                        uint64_t(I915_EXEC_FENCE_OUT),
-                       uint64_t(I915_EXEC_FENCE_ARRAY),
+                       uint64_t(I915_EXEC_FENCE_ARRAY | I915_EXEC_USE_EXTENSIONS),
                        uint64_t(I915_EXEC_BLT), uint64_t(1) << 40})
         EXPECT_EQ(EINVAL, exec({at(batch, kA)}, 0, -1, f)) << f;
     EXPECT_EQ(EINVAL, exec({}));
@@ -337,7 +337,9 @@ TEST_F(Gem, WhatMesaAsksFor) {
     EXPECT_EQ(3, param(I915_PARAM_SUBSLICE_TOTAL));
     EXPECT_EQ(24, param(I915_PARAM_EU_TOTAL));
     EXPECT_EQ(12000000, param(I915_PARAM_CS_TIMESTAMP_FREQUENCY));
-    EXPECT_EQ(0, param(I915_PARAM_HAS_EXEC_TIMELINE_FENCES));  // not yet
+    EXPECT_EQ(1, param(I915_PARAM_HAS_EXEC_FENCE_ARRAY));
+    EXPECT_EQ(1, param(I915_PARAM_HAS_EXEC_TIMELINE_FENCES));
+    EXPECT_EQ(0, param(I915_PARAM_HAS_EXEC_FENCE));
     EXPECT_EQ(-EINVAL, param(12345));
     drm_i915_gem_userptr u = {};
     EXPECT_EQ(ENODEV, io(DRM_IOCTL_I915_GEM_USERPTR, &u));

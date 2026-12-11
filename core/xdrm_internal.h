@@ -39,6 +39,9 @@ struct xdrm_file {
 	size_t event_space;
 	struct xdrm_file_os *os;
 	void *gpu_priv;
+	bool render;			/* by the render node */
+	struct xdrm_syncobj **syncobjs;	/* [handle - 1] */
+	uint32_t nsyncobjs;
 };
 
 /* xdrm_mode.c */
@@ -75,6 +78,24 @@ void xdrm_fb_file_release(struct xdrm_file *f);
 int xdrm_gem_handle_create(struct xdrm_file *f, struct xdrm_gem *g,
     uint32_t *handle);
 void xdrm_gem_file_release(struct xdrm_file *f);
+
+/* xdrm_sync.c */
+void xdrm_syncobj_file_release(struct xdrm_file *f);
+int xdrm_sync_file_create(int32_t *fd);
+bool xdrm_is_sync_file(int32_t fd);
+int xdrm_ioctl_syncobj_create(struct xdrm_file *f, void *data);
+int xdrm_ioctl_syncobj_destroy(struct xdrm_file *f, void *data);
+int xdrm_ioctl_syncobj_to_fd(struct xdrm_file *f, void *data);
+int xdrm_ioctl_syncobj_from_fd(struct xdrm_file *f, void *data);
+int xdrm_ioctl_syncobj_wait(struct xdrm_file *f, void *data);
+int xdrm_ioctl_syncobj_timeline_wait(struct xdrm_file *f, void *data);
+int xdrm_ioctl_syncobj_reset(struct xdrm_file *f, void *data);
+int xdrm_ioctl_syncobj_signal(struct xdrm_file *f, void *data);
+int xdrm_ioctl_syncobj_timeline_signal(struct xdrm_file *f, void *data);
+int xdrm_ioctl_syncobj_query(struct xdrm_file *f, void *data);
+int xdrm_ioctl_syncobj_transfer(struct xdrm_file *f, void *data);
+int xdrm_ioctl_prime_to_fd(struct xdrm_file *f, void *data);
+int xdrm_ioctl_prime_from_fd(struct xdrm_file *f, void *data);
 
 /* xdrm_atomic.c */
 struct xdrm_atomic_state *xdrm_atomic_state_alloc(struct xdrm_device *dev,

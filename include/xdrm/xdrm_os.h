@@ -98,6 +98,27 @@ struct xdrm_mem *xdrm_mem_alloc(size_t size, bool wc, void **kva);
 uint64_t xdrm_mem_paddr(struct xdrm_mem *m, size_t i);
 void xdrm_mem_free(struct xdrm_mem *m);
 
+/*
+ * Files the core makes, for userland to pass around. They are always ready
+ * (poll). All of a type's functions are called without locks held.
+ */
+struct xdrm_fd_type {
+	/* The object, kept by a reference, or NULL: not for this arg. */
+	void *(*ref)(void *obj, void *arg);
+	void (*close)(void *obj);	/* no descriptor has it any more */
+	/* Optional. data is a kernel copy, as for xdrm_ioctl. */
+	int (*ioctl)(void *obj, unsigned long cmd, void *data);
+	/* Optional: how big, and which one; what to mmap. */
+	void (*info)(void *obj, uint64_t *size, uint64_t *id);
+	struct xdrm_mem *(*mem)(void *obj);
+};
+/* A new descriptor in the calling process. It owns obj if this succeeds. */
+int xdrm_fd_create(const struct xdrm_fd_type *t, void *obj, bool writable,
+    bool cloexec, int *fd);
+/* What t->ref says of the object behind fd; NULL if it is not of that type.
+ * Device locks must not be held. */
+void *xdrm_fd_get(int fd, const struct xdrm_fd_type *t, void *arg);
+
 /* Tell pollers / readers of a file that events are waiting (event lock held). */
 struct xdrm_file;
 void xdrm_os_file_notify(struct xdrm_file *f);

@@ -20,10 +20,15 @@
 #include "../drivers/fb/xdrm_fbdrv.h"
 #include "../os/user/xdrm_test.h"
 
-#define MAX_FDS 64
+#define MAX_FDS 1024
 
 static struct xdrm_device *dev;
 static struct xdrm_file *files[MAX_FDS];
+/* dma-bufs and such */
+static struct {
+	const struct xdrm_fd_type *type;
+	void *obj;
+} others[MAX_FDS];
 
 static unsigned console_restores;
 
@@ -83,30 +88,115 @@ xdrm_test_destroy_device(void)
 	dev = NULL;
 }
 
-int
-xdrm_test_open(void)
+static int
+real_close(int fd)
+{
+	static int (*real)(int);
+
+	if (real == NULL)
+		real = (int (*)(int))dlsym(RTLD_NEXT, "close");
+	return (real(fd));
+}
+
+static int
+null_fd(void)
 {
 	int fd = open("/dev/null", O_RDWR);
 
-	if (fd < 0 || fd >= MAX_FDS) {
-		if (fd >= 0)
-			close(fd);
-		return (-1);
-	}
-	if (xdrm_file_open(dev, &files[fd]) != 0) {
-		close(fd);
+	if (fd >= MAX_FDS) {
+		real_close(fd);
 		return (-1);
 	}
 	return (fd);
 }
 
+int
+xdrm_fd_create(const struct xdrm_fd_type *t, void *obj, bool writable,
+    bool cloexec, int *fd)
+{
+
+	(void)writable;
+	(void)cloexec;
+	*fd = null_fd();
+	if (*fd < 0)
+		return (EMFILE);
+	others[*fd].type = t;
+	others[*fd].obj = obj;
+	return (0);
+}
+
+void *
+xdrm_fd_get(int fd, const struct xdrm_fd_type *t, void *arg)
+{
+
+	return (fd >= 0 && fd < MAX_FDS && others[fd].type == t ?
+	    t->ref(others[fd].obj, arg) : NULL);
+}
+
+int
+close(int fd)
+{
+	const struct xdrm_fd_type *t;
+
+	if (fd >= 0 && fd < MAX_FDS) {
+		if (files[fd] != NULL) {
+			xdrm_file_close(files[fd]);
+			files[fd] = NULL;
+		}
+		t = others[fd].type;
+		others[fd].type = NULL;
+		if (t != NULL)
+			t->close(others[fd].obj);
+	}
+	return (real_close(fd));
+}
+
+off_t
+lseek(int fd, off_t off, int whence)
+{
+	static off_t (*real)(int, off_t, int);
+	uint64_t size, id;
+
+	if (fd >= 0 && fd < MAX_FDS && others[fd].type != NULL &&
+	    others[fd].type->info != NULL) {
+		others[fd].type->info(others[fd].obj, &size, &id);
+		return (whence == SEEK_END ? (off_t)size : 0);
+	}
+	if (real == NULL)
+		real = (off_t (*)(int, off_t, int))dlsym(RTLD_NEXT, "lseek");
+	return (real(fd, off, whence));
+}
+
+static int
+test_open(bool render)
+{
+	int fd = null_fd();
+
+	if (fd >= 0 && xdrm_file_open(dev, render, &files[fd]) != 0) {
+		real_close(fd);
+		return (-1);
+	}
+	return (fd);
+}
+
+int
+xdrm_test_open(void)
+{
+
+	return (test_open(false));
+}
+
+int
+xdrm_test_open_render(void)
+{
+
+	return (test_open(true));
+}
+
 void
 xdrm_test_close(int fd)
 {
-	if (fd >= 0 && fd < MAX_FDS && files[fd] != NULL) {
-		xdrm_file_close(files[fd]);
-		files[fd] = NULL;
-	}
+
 	close(fd);
 }
 
@@ -145,6 +235,15 @@ ioctl(int fd, unsigned long req, ...)
 	va_start(ap, req);
 	arg = va_arg(ap, void *);
 	va_end(ap);
+	if (fd >= 0 && fd < MAX_FDS && others[fd].type != NULL) {
+		error = others[fd].type->ioctl == NULL ? ENOTTY :
+		    others[fd].type->ioctl(others[fd].obj, req, arg);
+		if (error != 0) {
+			errno = error;
+			return (-1);
+		}
+		return (0);
+	}
 	if (f == NULL) {
 		if (real == NULL)
 			real = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT,
@@ -179,4 +278,11 @@ read(int fd, void *buf, size_t len)
 		return (-1);
 	}
 	return ((ssize_t)done);
+}
+
+int
+xdrm_test_is_ours(int fd)
+{
+
+	return (ours(fd) != NULL);
 }

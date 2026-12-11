@@ -220,6 +220,9 @@ xi_attach(device_t dev)
 		    why != NULL ? why : "error");
 		goto fail;
 	}
+	snprintf(sc->dev->busid, sizeof(sc->dev->busid), "pci:%04x:%02x:%02x.%u",
+	    pci_get_domain(dev), pci_get_bus(dev), pci_get_slot(dev),
+	    pci_get_function(dev));
 	xi_gt_start(sc, &hw);
 	error = xdrm_device_register(sc->dev);
 	if (error != 0) {
@@ -242,7 +245,7 @@ xi_detach(device_t dev)
 	struct xi_softc *sc = device_get_softc(dev);
 
 	if (sc->dev != NULL) {
-		if (xdrm_device_busy(sc->dev))
+		if (!xdrm_device_retire(sc->dev))
 			return (EBUSY);
 		if (sc->light != NULL)
 			backlight_destroy(sc->light);

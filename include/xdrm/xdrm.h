@@ -97,6 +97,7 @@ struct xdrm_gem {
 	size_t size;			/* page multiple */
 	struct xdrm_mem *mem;
 	void *kva;
+	uint64_t id;
 	uint64_t mmap_offset;		/* 0 until asked for */
 	bool wc;			/* write-combining, not cached */
 	uint32_t tiling, stride;	/* a note for userland (the GPU's) */
@@ -249,6 +250,7 @@ struct xdrm_ioctl_desc {
 	int flags;
 #define XDRM_IOCTL_MASTER	0x1	/* only the current master */
 #define XDRM_IOCTL_AUTH		0x2	/* authenticated clients (or root) */
+#define XDRM_IOCTL_RENDER	0x4	/* on the render node too */
 	int (*fn)(struct xdrm_file *f, void *data);	/* dev->lock held */
 	const char *name;
 };
@@ -256,6 +258,9 @@ struct xdrm_ioctl_desc {
 /* For a device that renders too. All called with dev->lock held; all but
  * destroy may drop it for a while. */
 struct xdrm_gpu {
+	/* What the device calls itself: the driver userland knows. */
+	const char *name;
+	int major, minor;
 	const struct xdrm_ioctl_desc *ioctls;
 	unsigned nioctls;
 	void (*file_close)(struct xdrm_file *f);
@@ -343,13 +348,17 @@ struct xdrm_device {
 
 	LIST_HEAD(, xdrm_gem) gems;
 	uint64_t gem_bytes, gem_limit;	/* limit 0: none */
-	uint64_t next_mmap_offset;
+	uint64_t next_mmap_offset, next_gem_id;
+	char syncobjs;			/* (its address: waiting on any) */
+	unsigned nexports;		/* files that hold something of ours */
 
 	/* Old states of completed flips, freed at the next ioctl (event_lock). */
 	TAILQ_HEAD(, xdrm_atomic_state) cleanup;
 
-	bool registered;
-	void *os;			/* os glue (cdev) */
+	char busid[32];			/* "pci:0000:00:02.0", or empty */
+	bool registered, retired;
+	void *os, *os_render;		/* os glue (cdevs) */
+	void *os_sysctl;
 	int minor;
 };
 
@@ -380,13 +389,16 @@ int xdrm_device_init(struct xdrm_device *dev);
 /* Tear down (no files may be open). */
 void xdrm_device_free(struct xdrm_device *dev);
 
-/* Kernel only: publish as /dev/dri/cardN (first free N) and withdraw. */
+/* Kernel only: publish as /dev/dri/cardN (first free N), and renderD(128+N)
+ * if it has a GPU; withdraw, once retired. */
 int xdrm_device_register(struct xdrm_device *dev);
-bool xdrm_device_busy(struct xdrm_device *dev);	/* files open */
+/* No more files. False: it is in use, and stays as it is. */
+bool xdrm_device_retire(struct xdrm_device *dev);
 void xdrm_device_unregister(struct xdrm_device *dev);
 
 /* Files (os glue: open/close/ioctl/read/poll). */
-int xdrm_file_open(struct xdrm_device *dev, struct xdrm_file **out);
+int xdrm_file_open(struct xdrm_device *dev, bool render,
+    struct xdrm_file **out);
 void xdrm_file_close(struct xdrm_file *f);
 /*
  * One ioctl. cmd is the full ioctl command; data points at a kernel copy of
@@ -417,6 +429,15 @@ struct xdrm_gem *xdrm_gem_lookup(struct xdrm_file *f, uint32_t handle);
 uint64_t xdrm_gem_mmap_offset(struct xdrm_gem *g);
 struct xdrm_device *xdrm_file_device(struct xdrm_file *f);
 void **xdrm_file_gpu_priv(struct xdrm_file *f);
+
+/* Sync objects. dev->lock held. */
+struct xdrm_syncobj;
+struct xdrm_syncobj *xdrm_syncobj_lookup(struct xdrm_file *f,
+    uint32_t handle);	/* a reference, or NULL */
+void xdrm_syncobj_put(struct xdrm_syncobj *s);
+/* Point 0: it as a whole, not as a timeline. */
+bool xdrm_syncobj_done(const struct xdrm_syncobj *s, uint64_t point);
+void xdrm_syncobj_signal(struct xdrm_syncobj *s, uint64_t point);
 
 /* os glue data per file (selinfo etc.) */
 struct xdrm_file_os;

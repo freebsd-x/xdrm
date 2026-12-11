@@ -34,6 +34,8 @@ unsigned xdrm_test_console_restores(void);
 void xdrm_test_destroy_device(void);
 /* Open the device: a real fd whose ioctl()/read() go to xdrm. -1 on error. */
 int xdrm_test_open(void);
+int xdrm_test_open_render(void);
+/* (Plain close() does it too, for these and for dma-bufs and the like.) */
 void xdrm_test_close(int fd);
 /* mmap of a dumb buffer offset; NULL unless the fd may map it. */
 void *xdrm_test_mmap(int fd, uint64_t offset, size_t size);
@@ -42,6 +44,9 @@ void *xdrm_test_mmap(int fd, uint64_t offset, size_t size);
 uint64_t xdrm_test_now(void);
 void xdrm_test_advance(uint64_t ns);	/* fires due timers */
 void xdrm_test_set_privileged(bool root);
+/* Called when something sleeps on what only another process would change. */
+void xdrm_test_on_sleep(void (*fn)(void));
+unsigned xdrm_test_wakeups(void);	/* so far */
 /* Live allocations of the core (leak checks). */
 long xdrm_test_allocations(void);
 

@@ -56,6 +56,7 @@ gem_alloc(struct xdrm_device *dev, uint64_t size, bool wc)
 	g->dev = dev;
 	g->size = (size_t)size;
 	g->wc = wc;
+	g->id = ++dev->next_gem_id;
 	dev->gem_bytes += g->size;
 	g->refcount = 1;
 	LIST_INSERT_HEAD(&dev->gems, g, link);

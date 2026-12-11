@@ -202,6 +202,23 @@ xdrm_test_advance(uint64_t ns)
 	now_ns = end;
 }
 
+static void (*on_sleep)(void);
+static unsigned wakeups;
+
+unsigned
+xdrm_test_wakeups(void)
+{
+
+	return (wakeups);
+}
+
+void
+xdrm_test_on_sleep(void (*fn)(void))
+{
+
+	on_sleep = fn;
+}
+
 /*
  * Sleeping moves time on to the next timer or the deadline, whichever comes
  * first. A sleep nothing could ever end reports EWOULDBLOCK instead of
@@ -217,6 +234,14 @@ xdrm_sleep(void *chan, struct xdrm_lock *l, uint64_t deadline_ns,
 	(void)chan;
 	(void)interruptible;
 	xdrm_lock_unlock(l);
+	if (on_sleep != NULL) {
+		void (*fn)(void) = on_sleep;
+
+		on_sleep = NULL;
+		fn();
+		xdrm_lock_lock(l);
+		return (0);
+	}
 	if (d != 0 && (deadline_ns == 0 || d <= deadline_ns)) {
 		if (d > now_ns)
 			now_ns = d;
@@ -236,6 +261,7 @@ void
 xdrm_wakeup(void *chan)
 {
 	(void)chan;
+	wakeups++;
 }
 
 /* ── The rest ────────────────────────────────────────────────────────── */

@@ -6,17 +6,20 @@
  * The FreeBSD kernel side: xdrm_os.h on kernel primitives (malloc, sx/mtx,
  * _sleep, callout, OBJT_SWAP VM objects), and the character device every
  * xdrm device appears as, /dev/dri/cardN: open/close, ioctl, read, poll,
- * kqueue and mmap. Native FreeBSD — no Linux compatibility layer.
+ * kqueue and mmap; and the files userland passes around. Native FreeBSD — no Linux compatibility layer.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/conf.h>
 #include <sys/event.h>
 #include <sys/fcntl.h>
+#include <sys/file.h>
+#include <sys/filedesc.h>
 #include <sys/filio.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/mman.h>
 #include <sys/module.h>
 #include <sys/mutex.h>
 #include <sys/poll.h>
@@ -24,11 +27,16 @@
 #include <sys/proc.h>
 #include <sys/rwlock.h>
 #include <sys/selinfo.h>
+#include <sys/stat.h>
 #include <sys/stdarg.h>
 #include <sys/sx.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/callout.h>
 #include <sys/uio.h>
+#include <sys/unistd.h>
+#include <sys/user.h>
+#include <sys/capsicum.h>
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
@@ -308,6 +316,210 @@ xdrm_mem_free(struct xdrm_mem *m)
 	xdrm_free(m);
 }
 
+/* ── Files to pass around ────────────────────────────────────────────── */
+
+struct xdrm_fd {
+	const struct xdrm_fd_type *type;
+	void *obj;
+};
+
+/* They need our code, so it stays while there are any. */
+static u_int nfds;
+
+static int
+fd_ioctl(struct file *fp, u_long cmd, void *data, struct ucred *cred,
+    struct thread *td)
+{
+	struct xdrm_fd *x = fp->f_data;
+
+	if (cmd == FIONBIO || cmd == FIOASYNC)
+		return (0);
+	return (x->type->ioctl == NULL ? ENOTTY :
+	    x->type->ioctl(x->obj, cmd, data));
+}
+
+static int
+fd_poll(struct file *fp, int events, struct ucred *cred, struct thread *td)
+{
+
+	return (events & (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM));
+}
+
+static void
+fd_kq_detach(struct knote *kn)
+{
+}
+
+static int
+fd_kq_event(struct knote *kn, long hint)
+{
+
+	return (1);
+}
+
+static const struct filterops fd_kq = {
+	.f_isfd = 1,
+	.f_detach = fd_kq_detach,
+	.f_event = fd_kq_event,
+	.f_copy = knote_triv_copy,
+};
+
+static int
+fd_kqfilter(struct file *fp, struct knote *kn)
+{
+
+	if (kn->kn_filter != EVFILT_READ && kn->kn_filter != EVFILT_WRITE)
+		return (EINVAL);
+	kn->kn_fop = &fd_kq;
+	return (0);
+}
+
+static int
+fd_stat(struct file *fp, struct stat *sb, struct ucred *cred)
+{
+	struct xdrm_fd *x = fp->f_data;
+	uint64_t size, id;
+
+	bzero(sb, sizeof(*sb));
+	sb->st_mode = S_IFREG | 0600;
+	sb->st_blksize = PAGE_SIZE;
+	if (x->type->info != NULL) {
+		x->type->info(x->obj, &size, &id);
+		sb->st_size = (off_t)size;
+		sb->st_blocks = (blkcnt_t)(size / S_BLKSIZE);
+		sb->st_ino = (ino_t)id;
+	}
+	return (0);
+}
+
+static int
+fd_close(struct file *fp, struct thread *td)
+{
+	struct xdrm_fd *x = fp->f_data;
+
+	fp->f_ops = &badfileops;
+	fp->f_data = NULL;
+	x->type->close(x->obj);
+	xdrm_free(x);
+	atomic_subtract_int(&nfds, 1);
+	return (0);
+}
+
+/* Only to ask how big it is. */
+static int
+fd_seek(struct file *fp, off_t offset, int whence, struct thread *td)
+{
+	struct xdrm_fd *x = fp->f_data;
+	uint64_t size, id;
+
+	if (x->type->info == NULL)
+		return (ESPIPE);
+	x->type->info(x->obj, &size, &id);
+	if (offset != 0 || (whence != L_SET && whence != L_XTND))
+		return (EINVAL);
+	td->td_uretoff.tdu_off = whence == L_SET ? 0 : (off_t)size;
+	return (0);
+}
+
+static int
+fd_mmap(struct file *fp, vm_map_t map, vm_offset_t *addr, vm_size_t len,
+    vm_prot_t prot, vm_prot_t cap_maxprot, int flags, vm_ooffset_t off,
+    struct thread *td)
+{
+	struct xdrm_fd *x = fp->f_data;
+	vm_prot_t maxprot = VM_PROT_READ;
+	vm_object_t obj;
+	uint64_t size, id;
+	int error;
+
+	if (x->type->mem == NULL)
+		return (ENODEV);
+	if ((flags & MAP_SHARED) == 0)
+		return (EINVAL);
+	if ((fp->f_flag & FWRITE) != 0)
+		maxprot |= VM_PROT_WRITE;
+	maxprot &= cap_maxprot;
+	if ((prot & ~maxprot) != 0)
+		return (EACCES);
+	x->type->info(x->obj, &size, &id);
+	if (off < 0 || len > size || (uint64_t)off > size - len)
+		return (EINVAL);
+	obj = x->type->mem(x->obj)->obj;
+	vm_object_reference(obj);
+	error = vm_mmap_object(map, addr, len, prot, maxprot, flags, obj, off,
+	    FALSE, td);
+	if (error != 0)
+		vm_object_deallocate(obj);
+	return (error);
+}
+
+static int
+fd_fill_kinfo(struct file *fp, struct kinfo_file *kif, struct filedesc *fdp)
+{
+
+	kif->kf_type = KF_TYPE_DEV;
+	return (0);
+}
+
+static const struct fileops fd_ops = {
+	.fo_read = invfo_rdwr,
+	.fo_write = invfo_rdwr,
+	.fo_truncate = invfo_truncate,
+	.fo_ioctl = fd_ioctl,
+	.fo_poll = fd_poll,
+	.fo_kqfilter = fd_kqfilter,
+	.fo_stat = fd_stat,
+	.fo_close = fd_close,
+	.fo_chmod = invfo_chmod,
+	.fo_chown = invfo_chown,
+	.fo_sendfile = invfo_sendfile,
+	.fo_seek = fd_seek,
+	.fo_fill_kinfo = fd_fill_kinfo,
+	.fo_mmap = fd_mmap,
+	.fo_cmp = file_kcmp_generic,
+	.fo_flags = DFLAG_PASSABLE | DFLAG_SEEKABLE,
+};
+
+int
+xdrm_fd_create(const struct xdrm_fd_type *t, void *obj, bool writable,
+    bool cloexec, int *fd)
+{
+	struct thread *td = curthread;
+	struct xdrm_fd *x;
+	struct file *fp;
+	int error;
+
+	error = falloc_caps(td, &fp, fd, cloexec ? O_CLOEXEC : 0, NULL);
+	if (error != 0)
+		return (error);
+	x = xdrm_zalloc(sizeof(*x));
+	x->type = t;
+	x->obj = obj;
+	atomic_add_int(&nfds, 1);
+	finit(fp, FREAD | (writable ? FWRITE : 0), DTYPE_DEV, x, &fd_ops);
+	fdrop(fp, td);
+	return (0);
+}
+
+void *
+xdrm_fd_get(int fd, const struct xdrm_fd_type *t, void *arg)
+{
+	struct thread *td = curthread;
+	struct xdrm_fd *x;
+	struct file *fp;
+	void *obj = NULL;
+
+	if (fget(td, fd, &cap_no_rights, &fp) != 0)
+		return (NULL);
+	if (fp->f_ops == &fd_ops) {
+		x = fp->f_data;
+		if (x->type == t)
+			obj = t->ref(x->obj, arg);
+	}
+	fdrop(fp, td);
+	return (obj);
+}
+
 /* ── The character device ────────────────────────────────────────────── */
 
 struct xdrm_file_os {
@@ -365,7 +577,7 @@ xdrm_cdev_open(struct cdev *cdev, int oflags, int devtype, struct thread *td)
 		return (ENXIO);
 	os = malloc(sizeof(*os), M_XDRM, M_WAITOK | M_ZERO);
 	knlist_init_mtx(&os->sel.si_note, &dev->event_lock->mtx);
-	error = xdrm_file_open(dev, &f);
+	error = xdrm_file_open(dev, cdev->si_drv2 != NULL, &f);
 	if (error != 0) {
 		knlist_destroy(&os->sel.si_note);
 		free(os, M_XDRM);
@@ -454,6 +666,7 @@ static const struct filterops xdrm_kq_read = {
 	.f_isfd = 1,
 	.f_detach = xdrm_kq_detach,
 	.f_event = xdrm_kq_event,
+	.f_copy = knote_triv_copy,
 };
 
 static int
@@ -505,8 +718,11 @@ xdrm_cdev_mmap_single(struct cdev *cdev, vm_ooffset_t *offset, vm_size_t size,
 int
 xdrm_device_register(struct xdrm_device *dev)
 {
+	struct sysctl_ctx_list *ctx;
+	struct sysctl_oid *oid;
 	struct make_dev_args args;
-	struct cdev *cdev;
+	struct cdev *cdev, *alias;
+	char name[16];
 	int error = EEXIST, n;
 
 	make_dev_args_init(&args);
@@ -516,27 +732,61 @@ xdrm_device_register(struct xdrm_device *dev)
 	args.mda_gid = XDRM_GID_VIDEO;
 	args.mda_mode = 0660;
 	args.mda_si_drv1 = dev;
-	/* drm-kmod may hold card0: take the first free number. */
+	/*
+	 * The names drm-kmod uses, and libdrm knows: drm/N, dri/cardN for
+	 * short. It may hold card0: take the first free number.
+	 */
 	for (n = 0; n < 64 && error == EEXIST; n++)
-		error = make_dev_s(&args, &cdev, "dri/card%d", n);
+		error = make_dev_s(&args, &cdev, "drm/%d", n);
 	if (error != 0)
 		return (error);
 	dev->os = cdev;
 	dev->minor = n - 1;
 	dev->registered = true;
+	error = make_dev_alias_p(MAKEDEV_CHECKNAME | MAKEDEV_WAITOK, &alias,
+	    cdev, "dri/card%d", dev->minor);
+	if (error == 0 && dev->gpu != NULL) {
+		args.mda_si_drv2 = dev;	/* that it is this one */
+		error = make_dev_s(&args, &cdev, "drm/%d", 128 + dev->minor);
+		if (error == 0) {
+			dev->os_render = cdev;
+			error = make_dev_alias_p(MAKEDEV_CHECKNAME |
+			    MAKEDEV_WAITOK, &alias, cdev, "dri/renderD%d",
+			    128 + dev->minor);
+		}
+	}
+	if (error != 0) {
+		xdrm_device_unregister(dev);
+		return (error);
+	}
+	/* How libdrm finds the PCI device. */
+	if (dev->busid[0] != '\0') {
+		ctx = xdrm_zalloc(sizeof(*ctx));
+		sysctl_ctx_init(ctx);
+		oid = SYSCTL_ADD_NODE(ctx, SYSCTL_STATIC_CHILDREN(_hw),
+		    OID_AUTO, "dri", CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, "DRM");
+		snprintf(name, sizeof(name), "%d", dev->minor);
+		oid = oid == NULL ? NULL : SYSCTL_ADD_NODE(ctx,
+		    SYSCTL_CHILDREN(oid), OID_AUTO, name,
+		    CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, "a device");
+		if (oid != NULL)
+			SYSCTL_ADD_STRING(ctx, SYSCTL_CHILDREN(oid), OID_AUTO,
+			    "busid", CTLFLAG_RD, dev->busid, 0, "where it is");
+		dev->os_sysctl = ctx;
+	}
 	xdrm_log("%s on /dev/dri/card%d\n", dev->driver->name, dev->minor);
 	return (0);
 }
 
 bool
-xdrm_device_busy(struct xdrm_device *dev)
+xdrm_device_retire(struct xdrm_device *dev)
 {
-	bool busy;
 
 	xdrm_lock_lock(dev->lock);
-	busy = dev->nfiles > 0;
+	if (dev->nfiles == 0 && dev->nexports == 0)
+		dev->retired = true;
 	xdrm_lock_unlock(dev->lock);
-	return (busy);
+	return (dev->retired);
 }
 
 void
@@ -544,8 +794,16 @@ xdrm_device_unregister(struct xdrm_device *dev)
 {
 	if (!dev->registered)
 		return;
+	if (dev->os_sysctl != NULL) {
+		sysctl_ctx_free(dev->os_sysctl);
+		xdrm_free(dev->os_sysctl);
+		dev->os_sysctl = NULL;
+	}
 	/* Waits for threads inside the device; runs dtors of open files. */
+	if (dev->os_render != NULL)
+		destroy_dev(dev->os_render);
 	destroy_dev(dev->os);
+	dev->os = dev->os_render = NULL;
 	dev->registered = false;
 }
 
@@ -554,8 +812,10 @@ xdrm_modevent(module_t mod, int type, void *data)
 {
 	switch (type) {
 	case MOD_LOAD:
-	case MOD_UNLOAD:
 		return (0);
+	case MOD_QUIESCE:
+	case MOD_UNLOAD:
+		return (atomic_load_int(&nfds) != 0 ? EBUSY : 0);
 	default:
 		return (EOPNOTSUPP);
 	}

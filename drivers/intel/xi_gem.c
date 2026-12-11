@@ -20,6 +20,7 @@
 #include <drm/i915_drm.h>
 
 #define MAX_CONTEXTS	64	/* per file */
+#define MAX_FENCES	4096	/* per batch */
 #define MAX_OBJECTS	16384	/* per batch */
 #define BATCH_MS	5000
 #define RENDER_CLOCK	12000000	/* Hz */
@@ -456,10 +457,121 @@ bind(struct gpu *gpu, struct context *c, struct xdrm_gem *g, uint64_t va)
 }
 
 #define EXEC_FLAGS	(I915_EXEC_RING_MASK | I915_EXEC_NO_RELOC | \
-	I915_EXEC_HANDLE_LUT | I915_EXEC_BATCH_FIRST)
+	I915_EXEC_HANDLE_LUT | I915_EXEC_BATCH_FIRST | \
+	I915_EXEC_FENCE_ARRAY | I915_EXEC_USE_EXTENSIONS)
 #define OBJECT_FLAGS	(EXEC_OBJECT_WRITE | EXEC_OBJECT_PINNED | \
 	EXEC_OBJECT_SUPPORTS_48B_ADDRESS | EXEC_OBJECT_ASYNC | \
 	EXEC_OBJECT_CAPTURE)
+
+/* A batch's sync objects: what it waits for, what it signals. */
+struct fences {
+	uint32_t n;
+	struct fence {
+		struct xdrm_syncobj *s;
+		uint64_t point;
+		bool signal;
+	} *f;
+};
+
+static void
+fences_free(struct fences *fs)
+{
+	uint32_t i;
+
+	for (i = 0; i < fs->n; i++)
+		xdrm_syncobj_put(fs->f[i].s);
+	xdrm_free(fs->f);
+	memset(fs, 0, sizeof(*fs));
+}
+
+static int
+fences_read(struct xdrm_file *f, struct fences *fs, uint64_t n, uint64_t at,
+    uint64_t points)
+{
+	struct drm_i915_gem_exec_fence e;
+	struct fence *to;
+	uint64_t i;
+	int error;
+
+	if (fs->f != NULL || n > MAX_FENCES)
+		return (EINVAL);
+	if (n == 0)
+		return (0);
+	fs->f = xdrm_zalloc(n * sizeof(*fs->f));
+	if (fs->f == NULL)
+		return (ENOMEM);
+	for (i = 0; i < n; i++) {
+		to = &fs->f[i];
+		error = xdrm_copyin(at + i * sizeof(e), &e, sizeof(e));
+		if (error == 0 && points != 0)
+			error = xdrm_copyin(points + i * sizeof(to->point),
+			    &to->point, sizeof(to->point));
+		if (error != 0)
+			return (error);
+		if ((e.flags & ~(uint32_t)(I915_EXEC_FENCE_WAIT |
+		    I915_EXEC_FENCE_SIGNAL)) != 0 || e.flags == 0)
+			return (EINVAL);
+		to->s = xdrm_syncobj_lookup(f, e.handle);
+		if (to->s == NULL)
+			return (ENOENT);
+		fs->n++;
+		to->signal = (e.flags & I915_EXEC_FENCE_SIGNAL) != 0;
+		/* Nothing to wait for that could still come: it is there. */
+		if ((e.flags & I915_EXEC_FENCE_WAIT) &&
+		    !xdrm_syncobj_done(to->s, to->point))
+			return (EINVAL);
+	}
+	return (0);
+}
+
+static int
+fences_get(struct xdrm_file *f, const struct drm_i915_gem_execbuffer2 *r,
+    struct fences *fs)
+{
+	struct drm_i915_gem_execbuffer_ext_timeline_fences t;
+	uint64_t at;
+	unsigned n;
+	int error;
+
+	if (r->flags & I915_EXEC_FENCE_ARRAY)
+		return (r->flags & I915_EXEC_USE_EXTENSIONS ? EINVAL :
+		    fences_read(f, fs, r->num_cliprects, r->cliprects_ptr, 0));
+	if (r->num_cliprects != 0)
+		return (EINVAL);
+	if (!(r->flags & I915_EXEC_USE_EXTENSIONS))
+		return (r->cliprects_ptr != 0 ? EINVAL : 0);
+	for (at = r->cliprects_ptr, n = 0; at != 0; n++) {
+		if (n >= 8)
+			return (E2BIG);
+		error = xdrm_copyin(at, &t.base, sizeof(t.base));
+		if (error != 0)
+			return (error);
+		if (t.base.name != DRM_I915_GEM_EXECBUFFER_EXT_TIMELINE_FENCES ||
+		    t.base.flags != 0)
+			return (EINVAL);
+		error = xdrm_copyin(at, &t, sizeof(t));
+		if (error != 0)
+			return (error);
+		if (t.values_ptr == 0 && t.fence_count != 0)
+			return (EFAULT);
+		error = fences_read(f, fs, t.fence_count, t.handles_ptr,
+		    t.values_ptr);
+		if (error != 0)
+			return (error);
+		at = t.base.next_extension;
+	}
+	return (0);
+}
+
+static void
+fences_signal(const struct fences *fs)
+{
+	uint32_t i;
+
+	for (i = 0; i < fs->n; i++)
+		if (fs->f[i].signal)
+			xdrm_syncobj_signal(fs->f[i].s, fs->f[i].point);
+}
 
 static int
 ioctl_execbuffer2(struct xdrm_file *f, void *data)
@@ -472,12 +584,12 @@ ioctl_execbuffer2(struct xdrm_file *f, void *data)
 	struct gpu *gpu;
 	uint64_t va, start = 0;
 	uint32_t i, n = r->buffer_count, batch;
+	struct fences fs;
 	int error;
 
 	if ((r->flags & ~(uint64_t)EXEC_FLAGS) != 0 ||
 	    (r->flags & I915_EXEC_RING_MASK) > I915_EXEC_RENDER ||
-	    r->num_cliprects != 0 || r->cliprects_ptr != 0 || r->DR1 != 0 ||
-	    r->DR4 != 0 || n == 0 || n > MAX_OBJECTS ||
+	    r->DR1 != 0 || r->DR4 != 0 || n == 0 || n > MAX_OBJECTS ||
 	    r->batch_start_offset % 8 != 0)
 		return (EINVAL);
 	batch = r->flags & I915_EXEC_BATCH_FIRST ? 0 : n - 1;
@@ -488,6 +600,9 @@ ioctl_execbuffer2(struct xdrm_file *f, void *data)
 
 	gpu = enter(f);
 	gpu->serial++;
+	memset(&fs, 0, sizeof(fs));
+	if (error == 0)
+		error = fences_get(f, r, &fs);
 	if (error == 0)
 		error = context_find(gpu, f, (uint32_t)r->rsvd1, &c);
 	if (error == 0 && (c->hung || xi_gt_lost(gpu->gt)))
@@ -523,6 +638,8 @@ ioctl_execbuffer2(struct xdrm_file *f, void *data)
 		xdrm_lock_unlock(dev->lock);
 		error = xi_ctx_run(c->ctx, start, BATCH_MS);
 		xdrm_lock_lock(dev->lock);
+		/* Nobody is to wait forever for one that hung. */
+		fences_signal(&fs);
 		if (error != 0) {
 			c->hung = true;
 			error = EIO;
@@ -531,6 +648,7 @@ ioctl_execbuffer2(struct xdrm_file *f, void *data)
 	for (i = 0; gems != NULL && i < n; i++)
 		if (gems[i] != NULL)
 			xdrm_gem_put(gems[i]);
+	fences_free(&fs);
 	leave(gpu);
 	xdrm_free(gems);
 	xdrm_free(obj);
@@ -750,6 +868,8 @@ ioctl_getparam(struct xdrm_file *f, void *data)
 	case I915_PARAM_HAS_EXEC_ASYNC:
 	case I915_PARAM_HAS_EXEC_CAPTURE:
 	case I915_PARAM_HAS_EXEC_BATCH_FIRST:
+	case I915_PARAM_HAS_EXEC_FENCE_ARRAY:
+	case I915_PARAM_HAS_EXEC_TIMELINE_FENCES:
 	case I915_PARAM_HAS_CONTEXT_ISOLATION:	/* classes: render */
 	case I915_PARAM_HAS_GPU_RESET:
 	case I915_PARAM_MMAP_VERSION:
@@ -792,8 +912,6 @@ ioctl_getparam(struct xdrm_file *f, void *data)
 	case I915_PARAM_HAS_POOLED_EU:
 	case I915_PARAM_HAS_SCHEDULER:
 	case I915_PARAM_HAS_EXEC_FENCE:
-	case I915_PARAM_HAS_EXEC_FENCE_ARRAY:
-	case I915_PARAM_HAS_EXEC_TIMELINE_FENCES:
 	case I915_PARAM_HAS_EXEC_SUBMIT_FENCE:
 	case I915_PARAM_NUM_FENCES_AVAIL:
 	case I915_PARAM_CMD_PARSER_VERSION:
@@ -817,7 +935,7 @@ ioctl_reg_read(struct xdrm_file *f, void *data)
 	return (0);
 }
 
-#define IOCTL(c, f) { DRM_IOCTL_I915_##c, 0, f, "I915_" #c }
+#define IOCTL(c, f) { DRM_IOCTL_I915_##c, XDRM_IOCTL_RENDER, f, "I915_" #c }
 
 static const struct xdrm_ioctl_desc gem_ioctls[] = {
 	IOCTL(GETPARAM, ioctl_getparam),
@@ -843,6 +961,9 @@ static const struct xdrm_ioctl_desc gem_ioctls[] = {
 };
 
 static const struct xdrm_gpu xi_gpu = {
+	.name = "i915",
+	.major = 1,
+	.minor = 6,
 	.ioctls = gem_ioctls,
 	.nioctls = XDRM_ARRAY_SIZE(gem_ioctls),
 	.file_close = gem_file_close,

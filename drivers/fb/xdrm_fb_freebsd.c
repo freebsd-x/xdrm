@@ -149,7 +149,7 @@ xdrm_fb_unload(void)
 {
 	if (fb_dev == NULL)
 		return (0);
-	if (xdrm_device_busy(fb_dev))
+	if (!xdrm_device_retire(fb_dev))
 		return (EBUSY);
 	xdrm_device_unregister(fb_dev);
 	xdrm_device_free(fb_dev);

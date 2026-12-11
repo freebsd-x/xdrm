@@ -14,7 +14,7 @@
 /* ── Files ───────────────────────────────────────────────────────────── */
 
 int
-xdrm_file_open(struct xdrm_device *dev, struct xdrm_file **out)
+xdrm_file_open(struct xdrm_device *dev, bool render, struct xdrm_file **out)
 {
 	struct xdrm_file *f = xdrm_zalloc(sizeof(*f));
 
@@ -25,12 +25,18 @@ xdrm_file_open(struct xdrm_device *dev, struct xdrm_file **out)
 	LIST_INIT(&f->blobs);
 	TAILQ_INIT(&f->events);
 	f->event_space = XDRM_EVENT_SPACE;
+	f->render = render;
 	xdrm_lock_lock(dev->lock);
+	if (dev->retired) {
+		xdrm_lock_unlock(dev->lock);
+		xdrm_free(f);
+		return (ENXIO);
+	}
 	f->magic = dev->next_magic++;
 	TAILQ_INSERT_TAIL(&dev->files, f, link);
 	dev->nfiles++;
 	/* As in Linux: the first opener with no master around becomes it. */
-	if (dev->master == NULL) {
+	if (dev->master == NULL && !render) {
 		dev->master = f;
 		f->was_master = true;
 		f->authenticated = true;
@@ -57,6 +63,7 @@ xdrm_file_close(struct xdrm_file *f)
 		xdrm_blob_put(dev, b);
 	}
 	xdrm_gem_file_release(f);
+	xdrm_syncobj_file_release(f);
 	xdrm_file_events_release(f);
 	if (dev->master == f) {
 		dev->master = NULL;
@@ -101,12 +108,14 @@ ioctl_version(struct xdrm_file *f, void *data)
 {
 	struct drm_version *v = data;
 	const struct xdrm_driver *d = f->dev->driver;
+	const struct xdrm_gpu *gpu = f->dev->gpu;
 	int error;
 
-	v->version_major = d->major;
-	v->version_minor = d->minor;
+	v->version_major = gpu != NULL ? gpu->major : d->major;
+	v->version_minor = gpu != NULL ? gpu->minor : d->minor;
 	v->version_patchlevel = d->patchlevel;
-	error = copy_string((uint64_t)(uintptr_t)v->name, &v->name_len, d->name);
+	error = copy_string((uint64_t)(uintptr_t)v->name, &v->name_len,
+	    gpu != NULL ? gpu->name : d->name);
 	if (error == 0)
 		error = copy_string((uint64_t)(uintptr_t)v->date, &v->date_len,
 		    d->date);
@@ -122,7 +131,10 @@ ioctl_get_unique(struct xdrm_file *f, void *data)
 	struct drm_unique *u = data;
 	char buf[64];
 
-	snprintf(buf, sizeof(buf), "platform:%s", f->dev->driver->name);
+	if (f->dev->busid[0] != '\0')
+		strlcpy(buf, f->dev->busid, sizeof(buf));
+	else
+		snprintf(buf, sizeof(buf), "platform:%s", f->dev->driver->name);
 	return (copy_string((uint64_t)(uintptr_t)u->unique, &u->unique_len, buf));
 }
 
@@ -130,17 +142,18 @@ static int
 ioctl_set_version(struct xdrm_file *f, void *data)
 {
 	struct drm_set_version *sv = data;
+	const struct xdrm_gpu *gpu = f->dev->gpu;
+	int major = gpu != NULL ? gpu->major : f->dev->driver->major;
 
-	(void)f;
 	if (sv->drm_di_major != -1 && (sv->drm_di_major != XDRM_VERSION_MAJOR ||
 	    sv->drm_di_minor < 0 || sv->drm_di_minor > XDRM_VERSION_MINOR))
 		return (EINVAL);
-	if (sv->drm_dd_major != -1 && sv->drm_dd_major != f->dev->driver->major)
+	if (sv->drm_dd_major != -1 && sv->drm_dd_major != major)
 		return (EINVAL);
 	sv->drm_di_major = XDRM_VERSION_MAJOR;
 	sv->drm_di_minor = XDRM_VERSION_MINOR;
-	sv->drm_dd_major = f->dev->driver->major;
-	sv->drm_dd_minor = f->dev->driver->minor;
+	sv->drm_dd_major = major;
+	sv->drm_dd_minor = gpu != NULL ? gpu->minor : f->dev->driver->minor;
 	return (0);
 }
 
@@ -154,7 +167,11 @@ ioctl_get_cap(struct xdrm_file *f, void *data)
 	case DRM_CAP_DUMB_BUFFER:		c->value = 1; break;
 	case DRM_CAP_DUMB_PREFERRED_DEPTH:	c->value = dev->preferred_depth; break;
 	case DRM_CAP_DUMB_PREFER_SHADOW:	c->value = 0; break;
-	case DRM_CAP_PRIME:			c->value = 0; break;
+	/* Only where there is something to share with. */
+	case DRM_CAP_PRIME:
+		c->value = dev->gpu == NULL ? 0 :
+		    DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
+		break;
 	case DRM_CAP_TIMESTAMP_MONOTONIC:	c->value = 1; break;
 	case DRM_CAP_ASYNC_PAGE_FLIP:		c->value = 0; break;
 	case DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP:	c->value = 0; break;
@@ -163,8 +180,8 @@ ioctl_get_cap(struct xdrm_file *f, void *data)
 	case DRM_CAP_ADDFB2_MODIFIERS:		c->value = 1; break;
 	case DRM_CAP_PAGE_FLIP_TARGET:		c->value = 0; break;
 	case DRM_CAP_CRTC_IN_VBLANK_EVENT:	c->value = 1; break;
-	case DRM_CAP_SYNCOBJ:			c->value = 0; break;
-	case DRM_CAP_SYNCOBJ_TIMELINE:		c->value = 0; break;
+	case DRM_CAP_SYNCOBJ:			c->value = 1; break;
+	case DRM_CAP_SYNCOBJ_TIMELINE:		c->value = 1; break;
 	case DRM_CAP_VBLANK_HIGH_CRTC:		c->value = 1; break;
 	default:
 		return (EINVAL);
@@ -700,25 +717,37 @@ int xdrm_ioctl_conn_setproperty(struct xdrm_file *, void *);
 
 #define F_MASTER	XDRM_IOCTL_MASTER
 #define F_AUTH		XDRM_IOCTL_AUTH
+#define F_RENDER	XDRM_IOCTL_RENDER
 
 #define IOCTL(c, fl, f) { c, fl, f, #c }
 
 static const struct xdrm_ioctl_desc ioctls[] = {
-	IOCTL(DRM_IOCTL_VERSION, 0, ioctl_version),
+	IOCTL(DRM_IOCTL_VERSION, F_RENDER, ioctl_version),
 	IOCTL(DRM_IOCTL_GET_UNIQUE, 0, ioctl_get_unique),
 	IOCTL(DRM_IOCTL_GET_MAGIC, 0, ioctl_get_magic),
 	IOCTL(DRM_IOCTL_SET_VERSION, F_MASTER, ioctl_set_version),
 	IOCTL(DRM_IOCTL_MODESET_CTL, 0, ioctl_modeset_ctl),
-	IOCTL(DRM_IOCTL_GEM_CLOSE, 0, xdrm_ioctl_gem_close),
+	IOCTL(DRM_IOCTL_GEM_CLOSE, F_RENDER, xdrm_ioctl_gem_close),
 	IOCTL(DRM_IOCTL_GEM_FLINK, F_AUTH, ioctl_not_supported),
 	IOCTL(DRM_IOCTL_GEM_OPEN, F_AUTH, ioctl_not_supported),
-	IOCTL(DRM_IOCTL_GET_CAP, 0, ioctl_get_cap),
+	IOCTL(DRM_IOCTL_GET_CAP, F_RENDER, ioctl_get_cap),
 	IOCTL(DRM_IOCTL_SET_CLIENT_CAP, 0, ioctl_set_client_cap),
 	IOCTL(DRM_IOCTL_AUTH_MAGIC, F_AUTH | F_MASTER, ioctl_auth_magic),
 	IOCTL(DRM_IOCTL_SET_MASTER, 0, ioctl_set_master),
 	IOCTL(DRM_IOCTL_DROP_MASTER, 0, ioctl_drop_master),
-	IOCTL(DRM_IOCTL_PRIME_HANDLE_TO_FD, 0, ioctl_not_supported),
-	IOCTL(DRM_IOCTL_PRIME_FD_TO_HANDLE, 0, ioctl_not_supported),
+	IOCTL(DRM_IOCTL_PRIME_HANDLE_TO_FD, F_RENDER, xdrm_ioctl_prime_to_fd),
+	IOCTL(DRM_IOCTL_PRIME_FD_TO_HANDLE, F_RENDER, xdrm_ioctl_prime_from_fd),
+	IOCTL(DRM_IOCTL_SYNCOBJ_CREATE, F_RENDER, xdrm_ioctl_syncobj_create),
+	IOCTL(DRM_IOCTL_SYNCOBJ_DESTROY, F_RENDER, xdrm_ioctl_syncobj_destroy),
+	IOCTL(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, F_RENDER, xdrm_ioctl_syncobj_to_fd),
+	IOCTL(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, F_RENDER, xdrm_ioctl_syncobj_from_fd),
+	IOCTL(DRM_IOCTL_SYNCOBJ_WAIT, F_RENDER, xdrm_ioctl_syncobj_wait),
+	IOCTL(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, F_RENDER, xdrm_ioctl_syncobj_timeline_wait),
+	IOCTL(DRM_IOCTL_SYNCOBJ_RESET, F_RENDER, xdrm_ioctl_syncobj_reset),
+	IOCTL(DRM_IOCTL_SYNCOBJ_SIGNAL, F_RENDER, xdrm_ioctl_syncobj_signal),
+	IOCTL(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, F_RENDER, xdrm_ioctl_syncobj_timeline_signal),
+	IOCTL(DRM_IOCTL_SYNCOBJ_QUERY, F_RENDER, xdrm_ioctl_syncobj_query),
+	IOCTL(DRM_IOCTL_SYNCOBJ_TRANSFER, F_RENDER, xdrm_ioctl_syncobj_transfer),
 	IOCTL(DRM_IOCTL_WAIT_VBLANK, 0, xdrm_ioctl_wait_vblank),
 	IOCTL(DRM_IOCTL_CRTC_GET_SEQUENCE, 0, xdrm_ioctl_get_sequence),
 	IOCTL(DRM_IOCTL_CRTC_QUEUE_SEQUENCE, 0, xdrm_ioctl_queue_sequence),
@@ -795,7 +824,9 @@ xdrm_ioctl(struct xdrm_file *f, unsigned long cmd, void *data)
 
 	xdrm_lock_lock(dev->lock);
 	xdrm_run_cleanup(dev);
-	if ((d->flags & F_MASTER) && !xdrm_is_master(f))
+	if (f->render && !(d->flags & F_RENDER))
+		error = EACCES;
+	else if ((d->flags & F_MASTER) && !xdrm_is_master(f))
 		error = EACCES;
 	else if ((d->flags & F_AUTH) && !f->authenticated &&
 	    !xdrm_caller_privileged())

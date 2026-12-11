@@ -1,0 +1,291 @@
+// The installed Mesa's Vulkan driver for Intel GPUs, on xdrm_intel, on the
+// simulated GPU: does it start, and does what it sends run? The simulation
+// draws nothing, but it does follow the commands.
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026 The FreeBSD-X Project
+#include <gtest/gtest.h>
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <vulkan/vulkan.h>
+#include <xf86drm.h>
+
+#include <cerrno>
+#include <cstdarg>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "../os/user/xdrm_test.h"
+#include "xi_gpu_sim.h"
+#include "xi_sim.h"
+
+extern "C" int xdrm_test_is_ours(int fd);
+
+namespace {
+constexpr char kNode[] = "/dev/dri/renderD128", kCard[] = "/dev/dri/card0";
+std::mutex g_maps_lock;
+std::set<void*> g_maps;
+}  // namespace
+
+// What Mesa calls, and gets our device from.
+extern "C" {
+
+__attribute__((visibility("default"))) int open(const char* path, int flags, ...) {
+    va_list ap;
+    va_start(ap, flags);
+    const int mode = va_arg(ap, int);
+    va_end(ap);
+    if (strcmp(path, kNode) == 0) return xdrm_test_open_render();
+    static auto real = reinterpret_cast<int (*)(const char*, int, ...)>(dlsym(RTLD_NEXT, "open"));
+    return real(path, flags, mode);
+}
+
+__attribute__((visibility("default"))) void* mmap(void* at, size_t len, int prot, int flags, int fd,
+                                                  off_t off) {
+    if (xdrm_test_is_ours(fd)) {
+        void* p = xdrm_test_mmap(fd, off, len);
+        if (p == nullptr || (flags & MAP_FIXED)) return errno = EINVAL, MAP_FAILED;
+        std::lock_guard<std::mutex> l(g_maps_lock);
+        g_maps.insert(p);
+        return p;
+    }
+    static auto real = reinterpret_cast<void* (*)(void*, size_t, int, int, int, off_t)>(
+        dlsym(RTLD_NEXT, "mmap"));
+    return real(at, len, prot, flags, fd, off);
+}
+
+__attribute__((visibility("default"))) int munmap(void* at, size_t len) {
+    {
+        std::lock_guard<std::mutex> l(g_maps_lock);
+        if (g_maps.count(at)) return 0;
+    }
+    static auto real = reinterpret_cast<int (*)(void*, size_t)>(dlsym(RTLD_NEXT, "munmap"));
+    return real(at, len);
+}
+
+__attribute__((visibility("default"))) int drmGetDevices2(uint32_t, drmDevicePtr devices[], int n) {
+    if (devices == nullptr || n < 1) return 1;
+    struct All {
+        drmDevice d;
+        char* nodes[DRM_NODE_MAX];
+        drmPciBusInfo bus;
+        drmPciDeviceInfo info;
+    };
+    auto* a = static_cast<All*>(calloc(1, sizeof(All)));
+    a->d.nodes = a->nodes;
+    a->nodes[DRM_NODE_PRIMARY] = const_cast<char*>(kCard);
+    a->nodes[DRM_NODE_RENDER] = const_cast<char*>(kNode);
+    a->d.available_nodes = 1 << DRM_NODE_PRIMARY | 1 << DRM_NODE_RENDER;
+    a->d.bustype = DRM_BUS_PCI;
+    a->bus.dev = 2;
+    a->d.businfo.pci = &a->bus;
+    a->info.vendor_id = 0x8086;
+    a->info.device_id = 0x5917;
+    a->info.revision_id = 7;
+    a->d.deviceinfo.pci = &a->info;
+    devices[0] = &a->d;
+    return 1;
+}
+
+__attribute__((visibility("default"))) int drmGetDevice2(int, uint32_t f, drmDevicePtr* d) {
+    return drmGetDevices2(f, d, 1) == 1 ? 0 : -ENODEV;
+}
+
+__attribute__((visibility("default"))) void drmFreeDevice(drmDevicePtr* d) {
+    free(*d);
+    *d = nullptr;
+}
+
+__attribute__((visibility("default"))) void drmFreeDevices(drmDevicePtr devices[], int n) {
+    for (int i = 0; i < n; i++) free(devices[i]);
+}
+
+}  // extern "C"
+
+namespace {
+
+class Mesa : public ::testing::Test {
+protected:
+    PFN_vkGetInstanceProcAddr get = nullptr;
+    VkInstance inst = nullptr;
+    VkPhysicalDevice phys = nullptr;
+    VkDevice dev = nullptr;
+    VkQueue queue = nullptr;
+
+    template <typename F> F fn(const char* name) {
+        auto p = get(inst, name);
+        EXPECT_NE(nullptr, p) << name;
+        return reinterpret_cast<F>(p);
+    }
+#define VK(name) fn<PFN_##name>(#name)
+
+    void SetUp() override {
+        setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+        void* lib = dlopen("/usr/local/lib/libvulkan_intel.so", RTLD_NOW | RTLD_LOCAL);
+        if (lib == nullptr) GTEST_SKIP() << "no Mesa: " << dlerror();
+        get = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vk_icdGetInstanceProcAddr"));
+        ASSERT_NE(nullptr, get);
+        sim_reset();
+        gpu_reset(GPU_OK);
+        const char* why = nullptr;
+        ASSERT_EQ(0, sim_create(&why)) << why;
+        ASSERT_EQ(0, gpu_attach());
+
+        VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ci = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        ci.pApplicationInfo = &app;
+        ASSERT_EQ(VK_SUCCESS, VK(vkCreateInstance)(&ci, nullptr, &inst));
+        uint32_t n = 1;
+        ASSERT_EQ(VK_SUCCESS, VK(vkEnumeratePhysicalDevices)(inst, &n, &phys));
+        ASSERT_EQ(1u, n) << "Mesa does not take the device";
+
+        const float one = 1;
+        VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        qi.queueCount = 1;
+        qi.pQueuePriorities = &one;
+        VkPhysicalDeviceVulkan12Features f12 = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        f12.timelineSemaphore = VK_TRUE;
+        const char* ext[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
+                             "VK_KHR_external_semaphore_fd", "VK_EXT_image_drm_format_modifier"};
+        VkDeviceCreateInfo di = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12};
+        di.queueCreateInfoCount = 1;
+        di.pQueueCreateInfos = &qi;
+        di.enabledExtensionCount = 4;
+        di.ppEnabledExtensionNames = ext;
+        ASSERT_EQ(VK_SUCCESS, VK(vkCreateDevice)(phys, &di, nullptr, &dev));
+        VK(vkGetDeviceQueue)(dev, 0, 0, &queue);
+    }
+    void TearDown() override {
+        if (dev != nullptr) VK(vkDestroyDevice)(dev, nullptr);
+        if (inst != nullptr) VK(vkDestroyInstance)(inst, nullptr);
+        if (xdrm_test_device() != nullptr) xdrm_test_destroy_device();
+        EXPECT_EQ(0u, gpu_bad()) << gpu_bad_why();
+    }
+
+    uint32_t memoryType(uint32_t bits, VkMemoryPropertyFlags want) {
+        VkPhysicalDeviceMemoryProperties p;
+        VK(vkGetPhysicalDeviceMemoryProperties)(phys, &p);
+        for (uint32_t i = 0; i < p.memoryTypeCount; i++)
+            if ((bits & 1u << i) && (p.memoryTypes[i].propertyFlags & want) == want) return i;
+        ADD_FAILURE() << "no such memory";
+        return 0;
+    }
+    VkCommandBuffer begin(VkCommandPool* pool) {
+        VkCommandPoolCreateInfo ci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        EXPECT_EQ(VK_SUCCESS, VK(vkCreateCommandPool)(dev, &ci, nullptr, pool));
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = *pool;
+        ai.commandBufferCount = 1;
+        VkCommandBuffer cb = nullptr;
+        EXPECT_EQ(VK_SUCCESS, VK(vkAllocateCommandBuffers)(dev, &ai, &cb));
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        EXPECT_EQ(VK_SUCCESS, VK(vkBeginCommandBuffer)(cb, &bi));
+        return cb;
+    }
+};
+
+TEST_F(Mesa, TakesTheDevice) {
+    VkPhysicalDeviceProperties p;
+    VK(vkGetPhysicalDeviceProperties)(phys, &p);
+    EXPECT_EQ(0x8086u, p.vendorID);
+    EXPECT_EQ(0x5917u, p.deviceID);
+    EXPECT_NE(std::string::npos, std::string(p.deviceName).find("620")) << p.deviceName;
+    EXPECT_EQ(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, p.deviceType);
+    std::printf("Mesa says: %s\n", p.deviceName);
+}
+
+TEST_F(Mesa, RunsCommands) {
+    VkCommandPool pool;
+    VkCommandBuffer cb = begin(&pool);
+    VkEventCreateInfo ei = {VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    VkEvent ev;
+    ASSERT_EQ(VK_SUCCESS, VK(vkCreateEvent)(dev, &ei, nullptr, &ev));
+    EXPECT_EQ(VK_EVENT_RESET, VK(vkGetEventStatus)(dev, ev));
+    VK(vkCmdSetEvent)(cb, ev, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    ASSERT_EQ(VK_SUCCESS, VK(vkEndCommandBuffer)(cb));
+
+    VkSemaphoreTypeCreateInfo ti = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    ti.initialValue = 3;
+    VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ti};
+    VkSemaphore sem;
+    ASSERT_EQ(VK_SUCCESS, VK(vkCreateSemaphore)(dev, &si, nullptr, &sem));
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    ASSERT_EQ(VK_SUCCESS, VK(vkCreateFence)(dev, &fi, nullptr, &fence));
+
+    const uint64_t from = 3, to = 8;
+    VkTimelineSemaphoreSubmitInfo tl = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    tl.waitSemaphoreValueCount = tl.signalSemaphoreValueCount = 1;
+    tl.pWaitSemaphoreValues = &from;
+    tl.pSignalSemaphoreValues = &to;
+    const VkPipelineStageFlags at = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo sub = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &tl};
+    sub.waitSemaphoreCount = sub.signalSemaphoreCount = sub.commandBufferCount = 1;
+    sub.pWaitSemaphores = sub.pSignalSemaphores = &sem;
+    sub.pWaitDstStageMask = &at;
+    sub.pCommandBuffers = &cb;
+    const unsigned ran = gpu_batches();
+    ASSERT_EQ(VK_SUCCESS, VK(vkQueueSubmit)(queue, 1, &sub, fence));
+    EXPECT_EQ(VK_SUCCESS, VK(vkWaitForFences)(dev, 1, &fence, VK_TRUE, 1000000000));
+    EXPECT_EQ(VK_SUCCESS, VK(vkQueueWaitIdle)(queue));
+    EXPECT_GT(gpu_batches(), ran);
+    EXPECT_EQ(VK_EVENT_SET, VK(vkGetEventStatus)(dev, ev));
+    uint64_t v = 0;
+    EXPECT_EQ(VK_SUCCESS, VK(vkGetSemaphoreCounterValue)(dev, sem, &v));
+    EXPECT_EQ(8u, v);
+    VK(vkDestroyFence)(dev, fence, nullptr);
+    VK(vkDestroySemaphore)(dev, sem, nullptr);
+    VK(vkDestroyEvent)(dev, ev, nullptr);
+    VK(vkDestroyCommandPool)(dev, pool, nullptr);
+}
+
+TEST_F(Mesa, PassesMemoryOn) {
+    VkExternalMemoryBufferCreateInfo eb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    eb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &eb};
+    bi.size = 65536;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer b;
+    ASSERT_EQ(VK_SUCCESS, VK(vkCreateBuffer)(dev, &bi, nullptr, &b));
+    VkMemoryRequirements req;
+    VK(vkGetBufferMemoryRequirements)(dev, b, &req);
+    VkExportMemoryAllocateInfo em = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+    em.handleTypes = eb.handleTypes;
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &em};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    VkDeviceMemory m, n;
+    ASSERT_EQ(VK_SUCCESS, VK(vkAllocateMemory)(dev, &ai, nullptr, &m));
+    void *p = nullptr, *q = nullptr;
+    ASSERT_EQ(VK_SUCCESS, VK(vkMapMemory)(dev, m, 0, VK_WHOLE_SIZE, 0, &p));
+    strcpy(static_cast<char*>(p), "hello");
+
+    VkMemoryGetFdInfoKHR gi = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+    gi.memory = m;
+    gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    int fd = -1;
+    ASSERT_EQ(VK_SUCCESS,
+              reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+                  VK(vkGetDeviceProcAddr)(dev, "vkGetMemoryFdKHR"))(dev, &gi, &fd));
+    VkImportMemoryFdInfoKHR im = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR};
+    im.handleType = gi.handleType;
+    im.fd = fd;
+    ai.pNext = &im;
+    ASSERT_EQ(VK_SUCCESS, VK(vkAllocateMemory)(dev, &ai, nullptr, &n));
+    ASSERT_EQ(VK_SUCCESS, VK(vkMapMemory)(dev, n, 0, VK_WHOLE_SIZE, 0, &q));
+    EXPECT_STREQ("hello", static_cast<char*>(q));
+    VK(vkFreeMemory)(dev, n, nullptr);
+    VK(vkFreeMemory)(dev, m, nullptr);
+    VK(vkDestroyBuffer)(dev, b, nullptr);
+}
+
+}  // namespace
