@@ -544,6 +544,112 @@ wait_until(struct xi_gt *gt, bool (*ready)(struct xi_gt *, struct xi_ctx *),
 	}
 }
 
+/* ── The clock ───────────────────────────────────────────────────────── */
+
+/* Fast while there is something to do, and for so long after. */
+#define CLOCK_HOLD_NS	50000000u
+
+static void
+clock_ask(struct xi_gt *gt, bool fast)
+{
+
+	gt->clock_fast = fast;
+	wr(gt, XI_RP_REQUEST,
+	    XI_RP_FREQ(fast ? gt->clock_max : gt->clock_min));
+}
+
+static void
+clock_idle(void *arg)
+{
+
+	clock_ask(arg, false);
+}
+
+static void
+clock_setup(struct xi_gt *gt)
+{
+
+	wr(gt, XI_PM_INTR_MASK, 0xffffffff);
+	wr(gt, XI_RP_LIMITS, XI_RP_FREQ(gt->clock_max));
+	wr(gt, XI_RP_CONTROL, XI_RP_ON);
+	xdrm_lock_lock(gt->clock_lock);
+	clock_ask(gt, false);
+	xdrm_lock_unlock(gt->clock_lock);
+}
+
+static int
+clock_start(struct xi_gt *gt)
+{
+	uint32_t cap = rd(gt, XI_RP_CAP);
+	uint32_t min = XI_RP_CAP_MIN(cap), max = XI_RP_CAP_MAX(cap);
+	char line[64];
+
+	if (gt->hw.keep_clock)
+		return (0);
+	/* 100 MHz to 2 GHz, or it is not what we think. */
+	if (min < 2 || max <= min || max > 40) {
+		snprintf(line, sizeof(line), "GPU clock: %08x? Left alone",
+		    cap);
+		say(gt, line);
+		return (0);
+	}
+	gt->clock_lock = xdrm_lock_create("xigpuclk", false);
+	if (gt->clock_lock == NULL)
+		return (ENOMEM);
+	gt->clock_timer = xdrm_timer_create(clock_idle, gt, gt->clock_lock);
+	if (gt->clock_timer == NULL) {
+		xdrm_lock_destroy(gt->clock_lock);
+		gt->clock_lock = NULL;
+		return (ENOMEM);
+	}
+	gt->clock_old[0] = rd(gt, XI_RP_REQUEST);
+	gt->clock_old[1] = rd(gt, XI_RP_CONTROL);
+	gt->clock_max = max * 3;
+	gt->clock_min = min * 3;
+	clock_setup(gt);
+	return (0);
+}
+
+static void
+clock_stop(struct xi_gt *gt)
+{
+
+	if (gt->clock_min == 0)
+		return;
+	xdrm_lock_lock(gt->clock_lock);
+	xdrm_timer_cancel(gt->clock_timer);
+	xdrm_lock_unlock(gt->clock_lock);
+	xdrm_timer_destroy(gt->clock_timer);
+	xdrm_lock_destroy(gt->clock_lock);
+	wr(gt, XI_RP_REQUEST, gt->clock_old[0]);
+	wr(gt, XI_RP_CONTROL, gt->clock_old[1]);
+	gt->clock_min = 0;
+}
+
+static void
+clock_busy(struct xi_gt *gt)
+{
+
+	if (gt->clock_min == 0)
+		return;
+	xdrm_lock_lock(gt->clock_lock);
+	xdrm_timer_cancel(gt->clock_timer);
+	if (!gt->clock_fast)
+		clock_ask(gt, true);
+	xdrm_lock_unlock(gt->clock_lock);
+}
+
+static void
+clock_done(struct xi_gt *gt)
+{
+
+	if (gt->clock_min == 0)
+		return;
+	xdrm_lock_lock(gt->clock_lock);
+	xdrm_timer_arm(gt->clock_timer, xdrm_now_ns() + CLOCK_HOLD_NS);
+	xdrm_lock_unlock(gt->clock_lock);
+}
+
 static int make_image(struct xi_gt *gt);
 
 int
@@ -593,7 +699,9 @@ xi_gt_create(const struct xi_hw *hw, uint32_t start, uint32_t end,
 	wr(gt, XI_PAT_HI, 0x0bu | 0x1bu << 8 | 0x2bu << 16 | 0x3bu << 24);
 	engine_init(gt);
 	irq_start(gt);
-	error = make_image(gt);
+	error = clock_start(gt);
+	if (error == 0)
+		error = make_image(gt);
 	if (error != 0) {
 		if (error != ENOMEM && error != ENOSPC)
 			*why = "the render engine does not run";
@@ -613,6 +721,7 @@ xi_gt_destroy(struct xi_gt *gt)
 	if (gt == NULL)
 		return;
 	irq_stop(gt);
+	clock_stop(gt);
 	/* It must not write to its status page any more. */
 	(void)engine_reset(gt);
 	wr(gt, XI_HWS_PGA, 0);
@@ -790,6 +899,7 @@ xi_ctx_run(struct xi_ctx *c, uint64_t va, unsigned timeout_ms)
 
 	if (c->dead || gt->lost)
 		return (EIO);
+	clock_busy(gt);
 	emit(c, va);
 	regs[XI_LRC_TAIL] = c->tail;
 	submit(gt, c->id, c->image.ggtt | XI_DESC_VALID | XI_DESC_48BIT |
@@ -801,8 +911,10 @@ xi_ctx_run(struct xi_ctx *c, uint64_t va, unsigned timeout_ms)
 	if (!done)
 		done = wait_until(gt, finished, c, timeout_ms);
 	/* And its context saved. */
-	if (done && wait_until(gt, idle, c, 100))
+	if (done && wait_until(gt, idle, c, 100)) {
+		clock_done(gt);
 		return (0);
+	}
 
 	snprintf(line, sizeof(line), "GPU hang: at %08x, command %08x, "
 	    "fault %08x, error %08x, status %08x", rd(gt, XI_ACTHD),
@@ -814,6 +926,8 @@ xi_ctx_run(struct xi_ctx *c, uint64_t va, unsigned timeout_ms)
 	wr(gt, XI_FAULT, 0);
 	if (engine_reset(gt))
 		engine_init(gt);
+	if (gt->clock_min != 0)
+		clock_setup(gt);	/* it may have been reset too */
 	return (ETIMEDOUT);
 }
 
@@ -979,6 +1093,13 @@ xi_gt_selftest(struct xi_gt *gt, bool hang)
 	    gt->hw.irqs(gt->hw.arg) - irqs : 0, gt->polling ||
 	    !gt->irq_on ? " (polled)" : "");
 	say(gt, line);
+	if (gt->clock_min != 0) {
+		snprintf(line, sizeof(line), "GPU clock: %u to %u MHz, "
+		    "was %u at the end of that", gt->clock_min * 50 / 3,
+		    gt->clock_max * 50 / 3,
+		    XI_RP_ACTUAL(rd(gt, XI_RP_STATUS)) * 50 / 3);
+		say(gt, line);
+	}
 	if (error == 0 && hang) {
 		/* Jump to itself; then the other context must still run. */
 		t[0].kva[0] = XI_MI_BATCH_START | XI_MI_BATCH_PPGTT;

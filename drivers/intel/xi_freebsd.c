@@ -230,6 +230,7 @@ xi_gt_start(struct xi_softc *sc, const struct xi_hw *machine)
 	if (gt == 0 || pci_get_device(sc->self) >> 8 != 0x59 ||
 	    hw.ggtt_size < GT_GGTT_END)
 		return;
+	TUNABLE_BOOL_FETCH("hw.xdrm_intel.keep_clock", &hw.keep_clock);
 	if (xi_irq_alloc(sc)) {
 		hw.irqs = xi_irqs;
 		hw.irq_wait = xi_irq_wait;

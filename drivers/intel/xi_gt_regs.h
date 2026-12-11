@@ -92,6 +92,20 @@
 #define XI_PCU_IER		0x444ec
 #define XI_SDE_IER		0xc400c
 
+/* The GPU's clock. What it can be: in units of 50 MHz; else, of a third. */
+#define XI_RP_CAP		0x145998
+#define   XI_RP_CAP_MAX(v)	((v) & 0xff)
+#define   XI_RP_CAP_MIN(v)	(((v) >> 16) & 0xff)
+#define XI_RP_REQUEST		0xa008
+#define   XI_RP_FREQ(x)		((uint32_t)(x) << 23)
+#define XI_RP_LIMITS		0xa014
+#define XI_RP_STATUS		0xa01c
+#define   XI_RP_ACTUAL(v)	((v) >> 23)
+#define XI_RP_CONTROL		0xa024
+#define   XI_RP_ON		(XI_BIT(11) | 2u << 9 | XI_BIT(8) | XI_BIT(7) |\
+				    2u << 3 | 2u)	/* as we ask */
+#define XI_PM_INTR_MASK		0xa168
+
 /* A context's descriptor: 48-bit address space of its own. */
 #define XI_DESC_VALID		XI_BIT(0)
 #define XI_DESC_FORCE_RESTORE	XI_BIT(2)

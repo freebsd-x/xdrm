@@ -184,6 +184,74 @@ TEST_F(Gt, AContextNeverSavedIsAHang) {
     EXPECT_EQ(ETIMEDOUT, xi_ctx_run(u.ctx, kVa, 50));
 }
 
+// 1150 MHz and 300, in units of 50/3 MHz.
+constexpr uint32_t kFast = 69u << 23, kSlow = 18u << 23;
+
+TEST_F(Gt, FastWhileBusy) {
+    ASSERT_EQ(0, start());
+    EXPECT_EQ(0xd92u, gpu_reg(0xa024));
+    EXPECT_EQ(kFast, gpu_reg(0xa014));
+    xdrm_test_advance(60'000'000);
+    EXPECT_EQ(kSlow, gpu_reg(0xa008));
+    {
+        User u(gt);
+        u.store(kVa + 4096, 1);
+        for (int i = 0; i < 10; i++) {
+            ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+            EXPECT_EQ(kFast, gpu_reg(0xa008)) << i;
+            xdrm_test_advance(40'000'000);  // a frame or two of nothing
+            EXPECT_EQ(kFast, gpu_reg(0xa008)) << i;
+        }
+        xdrm_test_advance(11'000'000);
+        EXPECT_EQ(kSlow, gpu_reg(0xa008));
+        // One batch that takes long is not nothing.
+        ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+        xdrm_test_advance(49'000'000);
+        gpu_set_mode(GPU_SLOW);  // 3 ms: past the 50
+        ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+        EXPECT_EQ(kFast, gpu_reg(0xa008));
+        gpu_set_mode(GPU_OK);
+        const uint32_t loop[] = {0x18800101, uint32_t(kVa), uint32_t(kVa >> 32)};
+        memcpy(u.p, loop, sizeof(loop));
+        EXPECT_EQ(ETIMEDOUT, xi_ctx_run(u.ctx, kVa, 200));
+        // Reset, and set up again.
+        EXPECT_EQ(0xd92u, gpu_reg(0xa024));
+        EXPECT_EQ(kSlow, gpu_reg(0xa008));
+        User v(gt);
+        v.store(kVa + 4096, 1);
+        ASSERT_EQ(0, xi_ctx_run(v.ctx, kVa, 100));
+        EXPECT_EQ(kFast, gpu_reg(0xa008));
+    }
+    stop();
+    EXPECT_EQ(before, xdrm_test_allocations());
+    EXPECT_EQ(0x77u, gpu_reg(0xa008));  // as it was
+    EXPECT_EQ(0x88u, gpu_reg(0xa024));
+    xdrm_test_advance(100'000'000);
+    EXPECT_EQ(0x77u, gpu_reg(0xa008));
+}
+
+TEST_F(Gt, AClockWeDoNotKnowIsLeftAlone) {
+    for (uint32_t cap : {0u, 0x171217u, 0x061206u, 0x0612ffu, 0x011217u}) {
+        before = xdrm_test_allocations();
+        gpu_reset(GPU_OK);
+        gpu_set_reg(0x145998, cap);
+        xi_hw hw;
+        gpu_hw(&hw);
+        ASSERT_EQ(0, xi_gt_create(&hw, kGgtt, kGgttEnd, &gt, &why));
+        EXPECT_EQ(0, xi_gt_selftest(gt, false));
+        EXPECT_EQ(0x77u, gpu_reg(0xa008)) << std::hex << cap;
+        EXPECT_EQ(0x88u, gpu_reg(0xa024));
+        stop();
+        EXPECT_EQ(before, xdrm_test_allocations());
+    }
+    gpu_reset(GPU_OK);
+    xi_hw hw;
+    gpu_hw(&hw);
+    hw.keep_clock = true;
+    ASSERT_EQ(0, xi_gt_create(&hw, kGgtt, kGgttEnd, &gt, &why));
+    EXPECT_EQ(0x77u, gpu_reg(0xa008));
+}
+
 TEST_F(Gt, AnInterruptSaysWhen) {
     ASSERT_EQ(0, start());
     EXPECT_EQ(0xfffffeffu, gpu_reg(0x44304));
@@ -285,7 +353,7 @@ TEST_F(Gt, LostWhileRunning) {
     xi_ctx_destroy(ctx);
     xi_vm_destroy(vm);
     stop();
-    EXPECT_EQ(n - 4, xdrm_test_allocations());  // only what the CPU alone had
+    EXPECT_EQ(n - 6, xdrm_test_allocations());  // only what the CPU alone had
 }
 
 TEST_F(Gt, NoRoom) {

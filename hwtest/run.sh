@@ -68,5 +68,5 @@ desktop) [ $OK = 0 ] || run unload ;;	# not on that
 esac
 sync
 [ $OK = 0 ] && say "PASSED" || say "FAILED"
-grep -E 'flips in|^pipe|takeover|GPU |no 3D|interrupt|^device:|: right|: WRONG|^FAILED:|VULKAN' "$R"
+grep -E 'flips in|^pipe|takeover|GPU |no 3D|interrupt|GPU clock|^device:|: right|: WRONG|^FAILED:|VULKAN' "$R"
 echo "Details: $R"

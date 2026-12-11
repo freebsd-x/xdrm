@@ -40,6 +40,12 @@ struct xi_gt {
 	unsigned csb;		/* entry last read */
 	unsigned resets;
 	bool irq_on;
+	/* Its clock, in units of 50/3 MHz: 0 for min if it is left alone. */
+	struct xdrm_lock *clock_lock;	/* spin; for clock_fast */
+	struct xdrm_timer *clock_timer;	/* nothing to do: slow again */
+	uint32_t clock_min, clock_max;
+	uint32_t clock_old[2];		/* XI_RP_REQUEST, _CONTROL */
+	bool clock_fast;
 	unsigned irq_missed;	/* in a row */
 	bool polling;		/* they do not come */
 	bool lost;		/* does not even reset: free nothing it has */

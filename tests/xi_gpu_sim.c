@@ -433,6 +433,8 @@ needs_wake(uint32_t reg)
 
 	return ((reg >= 0x2000 && reg < 0x2700) || (reg >= 0x4000 &&
 	    reg < 0x5000) || (reg >= 0x7000 && reg < 0x8000) ||
+	    (reg >= 0x9800 &&
+	    reg < 0xb000 && reg != 0xa278 && reg != 0xa188 && reg != 0xa270) ||
 	    (reg >= 0xb000 && reg < 0xb480) || (reg >= 0xc800 &&
 	    reg < 0xd000) || (reg >= 0xe000 && reg < 0xe900));
 }
@@ -624,6 +626,9 @@ gpu_reset(int how)
 	mode = how;
 	bad = denied = batches = elsp_n = ntlb = irqs = waits = 0;
 	hung = reset_ready = in_irq = pending = false;
+	regs[0x145998 / 4] = 0x061217;	/* 300 to 1150 MHz */
+	regs[0xa008 / 4] = 0x77;
+	regs[0xa024 / 4] = 0x88;
 	regs[0x4440c / 4] = regs[0xc400c / 4] = 1;	/* the firmware's */
 	why[0] = last_log[0] = '\0';
 	/* One slice; subslice 3 of 4 is not there; each 8 EUs. */
@@ -650,6 +655,13 @@ gpu_set_gem_limit(uint64_t bytes)
 {
 
 	xdrm_test_device()->gem_limit = bytes;
+}
+
+void
+gpu_set_reg(uint32_t reg, uint32_t val)
+{
+
+	regs[reg / 4] = val;
 }
 
 void
