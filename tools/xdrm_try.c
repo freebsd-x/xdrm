@@ -7,6 +7,8 @@
  *   xdrm_try [/dev/dri/cardN] --show S   S seconds of test pattern: atomic
  *                                         modeset, page flips with events,
  *                                         a moving cursor; then restore
+ *                                         (and as many seconds of each
+ *                                         tiled layout the screen offers)
  *
  * Works on any DRM driver (xdrm_fb, i915, ...), so results can be compared.
  * Showing needs DRM master: run it from a text console, not under a
@@ -16,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -164,6 +167,126 @@ on_flip(int f, unsigned seq, unsigned sec, unsigned usec, unsigned crtc,
 	flips_done++;
 }
 
+/* ── Tiles (Intel's: 4 KB, X 512 bytes by 8 rows, Y 128 by 32) ─────── */
+
+static bool
+offers(uint32_t plane, uint64_t mod)
+{
+	drmModeObjectProperties *p = drmModeObjectGetProperties(fd, plane,
+	    DRM_MODE_OBJECT_PLANE);
+	bool yes = false;
+
+	for (uint32_t i = 0; p != NULL && i < p->count_props; i++) {
+		drmModePropertyRes *pr = drmModeGetProperty(fd, p->props[i]);
+
+		if (pr != NULL && strcmp(pr->name, "IN_FORMATS") == 0) {
+			drmModePropertyBlobRes *b = drmModeGetPropertyBlob(fd,
+			    (uint32_t)p->prop_values[i]);
+			drmModeFormatModifierIterator it = { 0 };
+
+			while (b != NULL &&
+			    drmModeFormatModifierBlobIterNext(b, &it))
+				if (it.fmt == DRM_FORMAT_XRGB8888 &&
+				    it.mod == mod)
+					yes = true;
+			drmModeFreePropertyBlob(b);
+		}
+		drmModeFreeProperty(pr);
+	}
+	drmModeFreeObjectProperties(p);
+	return (yes);
+}
+
+static int
+make_tiled(struct buf *b, uint32_t w, uint32_t h, uint64_t mod)
+{
+	uint32_t tw = mod == I915_FORMAT_MOD_X_TILED ? 512 : 128;
+	uint32_t th = mod == I915_FORMAT_MOD_X_TILED ? 8 : 32;
+	uint32_t pitch = (w * 4 + tw - 1) / tw * tw;
+	uint32_t handles[4] = { 0 }, pitches[4] = { 0 }, offsets[4] = { 0 };
+	uint64_t mods[4] = { mod }, off;
+
+	if (drmModeCreateDumbBuffer(fd, pitch / 4, (h + th - 1) / th * th, 32,
+	    0, &b->handle, &b->pitch, &b->size) != 0 ||
+	    drmModeMapDumbBuffer(fd, b->handle, &off) != 0)
+		return (-1);
+	b->pitch = pitch;
+	b->px = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+	    (off_t)off);
+	if (b->px == MAP_FAILED)
+		return (-1);
+	handles[0] = b->handle;
+	pitches[0] = pitch;
+	return (drmModeAddFB2WithModifiers(fd, w, h, DRM_FORMAT_XRGB8888,
+	    handles, pitches, offsets, mods, &b->fb, DRM_MODE_FB_MODIFIERS));
+}
+
+/* The same bars as paint(), laid out in tiles. */
+static void
+paint_tiled(struct buf *b, uint32_t w, uint32_t h, unsigned phase,
+    uint64_t mod)
+{
+	static const uint32_t bars[] = { 0xffffff, 0xffff00, 0x00ffff,
+	    0x00ff00, 0xff00ff, 0xff0000, 0x0000ff, 0x000000 };
+
+	for (uint32_t y = 0; y < h; y++)
+		for (uint32_t x = 0; x < w; x++) {
+			uint32_t bx = x * 4, at;
+
+			if (mod == I915_FORMAT_MOD_X_TILED)
+				at = (y / 8 * (b->pitch / 512) + bx / 512) *
+				    4096 + y % 8 * 512 + bx % 512;
+			else
+				at = (y / 32 * (b->pitch / 128) + bx / 128) *
+				    4096 + bx % 128 / 16 * 512 + y % 32 * 16 +
+				    bx % 16;
+			b->px[at / 4] = bars[((x * 8 / w) + phase) % 8];
+		}
+}
+
+/* Flip between two tiled pictures for `seconds`. */
+static int
+show_tiled(uint32_t crtc, const drmModeModeInfo *mode, uint64_t mod,
+    const char *name, double seconds)
+{
+	drmEventContext ev = { .version = 3, .page_flip_handler2 = on_flip };
+	struct buf b[2];
+	unsigned frame = 0;
+	double t0;
+
+	if (make_tiled(&b[0], mode->hdisplay, mode->vdisplay, mod) != 0 ||
+	    make_tiled(&b[1], mode->hdisplay, mode->vdisplay, mod) != 0) {
+		printf("tiles %s: WRONG, no framebuffer: %s\n", name,
+		    strerror(errno));
+		return (1);
+	}
+	flips_done = 0;
+	t0 = now();
+	while (now() - t0 < seconds) {
+		struct buf *next = &b[(frame + 1) % 2];
+		struct pollfd p = { fd, POLLIN, 0 };
+
+		paint_tiled(next, mode->hdisplay, mode->vdisplay, frame / 30,
+		    mod);
+		if (drmModePageFlip(fd, crtc, next->fb,
+		    DRM_MODE_PAGE_FLIP_EVENT, NULL) != 0) {
+			printf("tiles %s: WRONG, flip: %s\n", name,
+			    strerror(errno));
+			return (1);
+		}
+		if (poll(&p, 1, 1000) != 1) {
+			printf("tiles %s: WRONG, no flip event within 1 s\n",
+			    name);
+			return (1);
+		}
+		drmHandleEvent(fd, &ev);
+		frame++;
+	}
+	printf("tiles %s: %d flips in %.2f s: right\n", name, flips_done,
+	    now() - t0);
+	return (0);
+}
+
 static int
 show(double seconds)
 {
@@ -276,6 +399,13 @@ show(double seconds)
 	}
 	printf("%d flips in %.2f s = %.1f Hz (mode %s @%u)\n", flips_done,
 	    now() - t0, flips_done / (now() - t0), mode.name, mode.vrefresh);
+	/* Said, not failed on: the desktop does not need them (yet). */
+	if (offers(primary, I915_FORMAT_MOD_X_TILED))
+		(void)show_tiled(crtc, &mode, I915_FORMAT_MOD_X_TILED, "X",
+		    seconds < 3 ? seconds : 3);
+	if (offers(primary, I915_FORMAT_MOD_Y_TILED))
+		(void)show_tiled(crtc, &mode, I915_FORMAT_MOD_Y_TILED, "Y",
+		    seconds < 3 ? seconds : 3);
 
 	drmModeSetCursor(fd, crtc, 0, 0, 0);
 	if (saved != NULL && saved->mode_valid)

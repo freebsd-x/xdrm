@@ -114,6 +114,7 @@ sim_reset(void)
 	regs[0x70188 / 4] = SIM_W * 4 / 64;
 	regs[0x70190 / 4] = ((SIM_H - 1u) << 16) | (SIM_W - 1);
 	regs[0x7019c / 4] = FW_SURF;
+	regs[0x44404 / 4] = 0xffffffff;	/* all masked */
 	regs[0x64000 / 4] = 0x80000012;	/* 4 lanes to be had, 2 used */
 	regs[0x64040 / 4] = 0x80040300;
 	regs[0xc7200 / 4] = 0x80000008;
@@ -538,11 +539,24 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		return;
 	}
 	if ((reg >= 0x70240 && reg < 0x70260) ||
-	    (reg >= 0x70140 && reg < 0x70160)) {
+	    (reg >= 0x70140 && reg < 0x70160) || reg == 0x44404) {
 		regs[reg / 4] = val;
 		return;
 	}
+	if (reg == 0x44408) {		/* write 1 to clear */
+		regs[reg / 4] &= ~val;
+		return;
+	}
 	bad++;
+}
+
+/* The plane ran out of data: in IIR if IMR lets it. */
+void
+sim_underrun(void)
+{
+
+	if (!(regs[0x44404 / 4] & 0x80000000))
+		regs[0x44408 / 4] |= 0x80000000;
 }
 
 static void
@@ -613,6 +627,33 @@ fetch(uint32_t addr)
 	return (*(uint32_t *)(uintptr_t)((pte & ~0xfffull) + (addr & 0xfff)));
 }
 
+/*
+ * Where in the surface a pixel is (4 bytes each). PLANE_CTL 12:10 says
+ * how it is laid out; tiles are 4 KB, one after another along a row of
+ * tiles, rows of tiles one after another (gen9, no bit-6 swizzling):
+ * X: 512 bytes by 8 rows, row after row. Y: 128 bytes by 32 rows, in
+ * columns 16 bytes wide, each 32 rows deep, column after column.
+ */
+static uint32_t
+surface_offset(const struct plane *p, uint32_t x, uint32_t y)
+{
+	uint32_t bx = x * 4;
+
+	switch (p->ctl >> 10 & 7) {
+	case 1:
+		return ((y / 8 * p->stride + bx / 512) * 4096 +
+		    y % 8 * 512 + bx % 512);
+	case 4:
+		return ((y / 32 * p->stride + bx / 128) * 4096 +
+		    bx % 128 / 16 * 512 + y % 32 * 16 + bx % 16);
+	case 0:
+		return (y * p->stride * 64 + bx);
+	default:
+		bad++;		/* not a layout this plane shows */
+		return (0);
+	}
+}
+
 uint32_t
 sim_pixel(uint32_t x, uint32_t y)
 {
@@ -639,8 +680,8 @@ sim_pixel(uint32_t x, uint32_t y)
 	if (shown.surf == FW_SURF)
 		c = SIM_FIRMWARE;
 	else
-		c = fetch(shown.surf + (y + (shown.offset >> 16)) *
-		    (shown.stride * 64) + (x + (shown.offset & 0xffff)) * 4) &
+		c = fetch(shown.surf + surface_offset(&shown,
+		    x + (shown.offset & 0xffff), y + (shown.offset >> 16))) &
 		    0xffffff;
 	if (shown.ctl & (1u << 20))
 		c = (c & 0xff00) | (c >> 16 & 0xff) | (c & 0xff) << 16;

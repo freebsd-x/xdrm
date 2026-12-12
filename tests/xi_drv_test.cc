@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <set>
 #include <string>
 
 #include "../os/user/xdrm_test.h"
@@ -17,6 +18,7 @@
 extern "C" {  // xi_drv.h, which is not for C++ with libdrm's headers
 int xi_brightness(struct xdrm_device*);
 int xi_set_brightness(struct xdrm_device*, unsigned percent);
+unsigned xi_underruns(struct xdrm_device*);
 }
 
 namespace {
@@ -645,6 +647,203 @@ TEST_F(Intel, DoesNotTakeWhatItCannotKeep) {
     EXPECT_NE(0, sim_create(&s));
     EXPECT_STREQ("the GGTT is too small", s);
     EXPECT_EQ(0u, sim_writes());
+}
+
+// Tiles as the GPU lays them out (gen9, no bit-6 swizzling): 4 KB each,
+// X 512 bytes by 8 rows, Y 128 bytes by 32 in columns 16 bytes wide.
+uint32_t& tiledPixel(uint32_t* px, uint64_t mod, uint32_t pitch, uint32_t x, uint32_t y) {
+    const uint32_t bx = x * 4;
+    uint32_t at;
+    if (mod == I915_FORMAT_MOD_X_TILED) {
+        const uint32_t tile = (y / 8) * (pitch / 512) + bx / 512;
+        at = tile * 4096 + (y % 8) * 512 + bx % 512;
+    } else {
+        const uint32_t tile = (y / 32) * (pitch / 128) + bx / 128;
+        const uint32_t column = (bx % 128) / 16;
+        at = tile * 4096 + column * 32 * 16 + (y % 32) * 16 + bx % 16;
+    }
+    return px[at / 4];
+}
+
+int addTiled(int fd, const Dumb& d, uint32_t w, uint32_t h, uint32_t pitch, uint64_t mod,
+             uint32_t* fb, uint32_t offset = 0) {
+    uint32_t handles[4] = {d.handle}, pitches[4] = {pitch}, offsets[4] = {offset};
+    uint64_t mods[4] = {mod};
+    return drmModeAddFB2WithModifiers(fd, w, h, DRM_FORMAT_XRGB8888, handles, pitches,
+                                      offsets, mods, fb, DRM_MODE_FB_MODIFIERS);
+}
+
+std::set<uint64_t> modifiersOf(int fd, uint32_t plane) {
+    std::set<uint64_t> out;
+    drmModeObjectProperties* ps = drmModeObjectGetProperties(fd, plane, DRM_MODE_OBJECT_PLANE);
+    for (uint32_t i = 0; ps && i < ps->count_props; i++) {
+        drmModePropertyRes* p = drmModeGetProperty(fd, ps->props[i]);
+        if (std::string(p->name) == "IN_FORMATS") {
+            drmModePropertyBlobRes* b = drmModeGetPropertyBlob(fd, uint32_t(ps->prop_values[i]));
+            drmModeFormatModifierIterator it{};
+            while (b && drmModeFormatModifierBlobIterNext(b, &it))
+                if (it.fmt == DRM_FORMAT_XRGB8888) out.insert(it.mod);
+            drmModeFreePropertyBlob(b);
+        }
+        drmModeFreeProperty(p);
+    }
+    drmModeFreeObjectProperties(ps);
+    return out;
+}
+
+TEST_F(Intel, OffersTiles) {
+    start();
+    drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+    drmModePlaneRes* pr = drmModeGetPlaneResources(fd);
+    ASSERT_NE(nullptr, pr);
+    int primaries = 0, cursors = 0;
+    for (uint32_t i = 0; i < pr->count_planes; i++) {
+        const std::set<uint64_t> mods = modifiersOf(fd, pr->planes[i]);
+        if (mods.count(I915_FORMAT_MOD_X_TILED)) {
+            primaries++;
+            EXPECT_EQ((std::set<uint64_t>{DRM_FORMAT_MOD_LINEAR, I915_FORMAT_MOD_X_TILED,
+                                          I915_FORMAT_MOD_Y_TILED}),
+                      mods);
+        } else {
+            cursors++;  // ARGB only: no XRGB at all
+        }
+    }
+    drmModeFreePlaneResources(pr);
+    EXPECT_EQ(1, primaries);
+    EXPECT_EQ(1, cursors);
+}
+
+TEST_F(Intel, ShowsTiledPictures) {
+    start();
+    const uint32_t pitch = SIM_W * 4;  // 5 X tiles, 20 Y tiles
+    const uint64_t mods[] = {I915_FORMAT_MOD_X_TILED, I915_FORMAT_MOD_Y_TILED};
+    for (uint64_t mod : mods) {
+        SCOPED_TRACE(mod == I915_FORMAT_MOD_X_TILED ? "X" : "Y");
+        Dumb d = dumb(SIM_W, SIM_H, 0);
+        for (uint32_t y = 0; y < SIM_H; y++)
+            for (uint32_t x = 0; x < SIM_W; x++)
+                tiledPixel(d.px, mod, pitch, x, y) = x << 10 | y;
+        uint32_t fb = 0;
+        ASSERT_EQ(0, addTiled(fd, d, SIM_W, SIM_H, pitch, mod, &fb));
+        drmModeFB2* f2 = drmModeGetFB2(fd, fb);
+        ASSERT_NE(nullptr, f2);
+        EXPECT_EQ(mod, f2->modifier);
+        drmModeFreeFB2(f2);
+        ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, fb, 0, 0, &conn, 1, &mode));
+        frames(1);
+        const uint32_t xs[] = {0, 1, 3, 4, 31, 32, 127, 128, 300, SIM_W - 1};
+        const uint32_t ys[] = {0, 1, 7, 8, 31, 32, 200, SIM_H - 1};
+        for (uint32_t y : ys)
+            for (uint32_t x : xs) EXPECT_EQ(x << 10 | y, sim_pixel(x, y)) << x << "," << y;
+        const uint32_t ctl = sim_reg(0x70180);
+        EXPECT_EQ(mod == I915_FORMAT_MOD_X_TILED ? 1u : 4u, ctl >> 10 & 7);
+        EXPECT_EQ(pitch / (mod == I915_FORMAT_MOD_X_TILED ? 512 : 128), sim_reg(0x70188));
+        // Level 0 holds the latency (30 us: 2 lines here) and a line, or
+        // 8 rows for Y; the deeper levels, worked out for linear, are off.
+        const uint32_t wm = sim_reg(0x70240), per_line = SIM_W * 4 / 512;
+        const uint32_t lines = mod == I915_FORMAT_MOD_X_TILED ? 3 : 9;
+        EXPECT_NE(0u, wm & 0x80000000);
+        EXPECT_GE(wm & 0xfff, lines * per_line + 1);
+        EXPECT_GE(wm >> 14 & 0x1f, lines);
+        for (int l = 1; l < 8; l++) EXPECT_EQ(0u, sim_reg(0x70240 + l * 4) & 0x80000000) << l;
+        // And back to linear.
+        Dumb lin = screenful(0x123456);
+        ASSERT_EQ(0, flip(lin));
+        ASSERT_TRUE(waitFlip());
+        EXPECT_EQ(0x123456u, sim_pixel(300, 200));
+        EXPECT_EQ(0u, sim_reg(0x70180) >> 10 & 7);
+        EXPECT_EQ(pitch / 64, sim_reg(0x70188));
+        // A flip from linear to tiles.
+        ASSERT_EQ(0, drmModePageFlip(fd, crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, nullptr));
+        ASSERT_TRUE(waitFlip());
+        EXPECT_EQ(300u << 10 | 200, sim_pixel(300, 200));
+        drmModeRmFB(fd, lin.fb);
+    }
+}
+
+TEST_F(Intel, RefusesTilesItCannotShow) {
+    start();
+    uint32_t fb = 0;
+    // Tiles need a stride of whole tiles and whole rows of tiles in memory.
+    Dumb wide = dumb(SIM_W + 32, SIM_H, 0);  // 2688 bytes: 21 Y tiles, 5.25 X
+    EXPECT_NE(0, addTiled(fd, wide, SIM_W, SIM_H, wide.pitch, I915_FORMAT_MOD_X_TILED, &fb));
+    EXPECT_EQ(0, addTiled(fd, wide, SIM_W, SIM_H, wide.pitch, I915_FORMAT_MOD_Y_TILED, &fb));
+    Dumb shortish = dumb(SIM_W, 470, 0);
+    EXPECT_NE(0, addTiled(fd, shortish, SIM_W, 470, SIM_W * 4, I915_FORMAT_MOD_X_TILED, &fb));
+    EXPECT_NE(0, addTiled(fd, shortish, SIM_W, 470, SIM_W * 4, I915_FORMAT_MOD_Y_TILED, &fb));
+    EXPECT_EQ(0, addTiled(fd, shortish, SIM_W, 470, SIM_W * 4, DRM_FORMAT_MOD_LINEAR, &fb));
+    Dumb d = screenful(0);
+    EXPECT_NE(0, addTiled(fd, d, SIM_W, SIM_H, SIM_W * 4, I915_FORMAT_MOD_X_TILED, &fb, 4096));
+    EXPECT_NE(0, addTiled(fd, d, SIM_W, SIM_H, SIM_W * 4, I915_FORMAT_MOD_Yf_TILED, &fb));
+    EXPECT_NE(0, addTiled(fd, d, SIM_W, SIM_H, SIM_W * 4, I915_FORMAT_MOD_Y_TILED_CCS, &fb));
+    // The cursor shows linear pictures only.
+    Dumb c = dumb(128, 64, 0);  // a stride of one X tile
+    uint32_t handles[4] = {c.handle}, pitches[4] = {512}, offsets[4] = {};
+    uint64_t mods[4] = {I915_FORMAT_MOD_X_TILED};
+    uint32_t cfb = 0;
+    ASSERT_EQ(0, drmModeAddFB2WithModifiers(fd, 64, 64, DRM_FORMAT_ARGB8888, handles,
+                                            pitches, offsets, mods, &cfb,
+                                            DRM_MODE_FB_MODIFIERS));
+    drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+    drmModePlaneRes* pr = drmModeGetPlaneResources(fd);
+    ASSERT_NE(nullptr, pr);
+    ASSERT_EQ(0, on(d));
+    int refused = 0;
+    for (uint32_t i = 0; i < pr->count_planes; i++) {
+        drmModePlane* p = drmModeGetPlane(fd, pr->planes[i]);
+        if (!modifiersOf(fd, p->plane_id).count(I915_FORMAT_MOD_X_TILED)) {
+            EXPECT_NE(0, drmModeSetPlane(fd, p->plane_id, crtc, cfb, 0, 0, 0, 64, 64, 0, 0,
+                                         64 << 16, 64 << 16));
+            refused++;
+        }
+        drmModeFreePlane(p);
+    }
+    drmModeFreePlaneResources(pr);
+    EXPECT_EQ(1, refused);
+}
+
+// Y tiles need 8 rows of the display buffer before memory is asked for.
+TEST_F(Intel, TilesThatDoNotFitTheDisplayBuffer) {
+    sim_set_reg(0x7027c, 40u << 16);  // 41 blocks, no cursor
+    start();
+    const uint32_t pitch = SIM_W * 4;
+    Dumb d = screenful(0);
+    uint32_t xfb = 0, yfb = 0;
+    ASSERT_EQ(0, addTiled(fd, d, SIM_W, SIM_H, pitch, I915_FORMAT_MOD_X_TILED, &xfb));
+    ASSERT_EQ(0, addTiled(fd, d, SIM_W, SIM_H, pitch, I915_FORMAT_MOD_Y_TILED, &yfb));
+    EXPECT_NE(0, drmModeSetCrtc(fd, crtc, yfb, 0, 0, &conn, 1, &mode));
+    EXPECT_EQ(0, drmModeSetCrtc(fd, crtc, xfb, 0, 0, &conn, 1, &mode));
+    EXPECT_NE(0, drmModePageFlip(fd, crtc, yfb, 0, nullptr));
+}
+
+TEST_F(Intel, CountsUnderruns) {
+    start();
+    sim_underrun();  // before it shows anything: not its business
+    ASSERT_EQ(0, on(screenful(0)));
+    EXPECT_EQ(0u, xi_underruns(xdrm_test_device()));
+    EXPECT_EQ(0u, sim_reg(0x44404) & 0x80000000) << "unmasked, to stay in IIR";
+    sim_underrun();
+    EXPECT_EQ(1u, xi_underruns(xdrm_test_device()));
+    EXPECT_EQ(1u, xi_underruns(xdrm_test_device())) << "seen once";
+    sim_underrun();
+    frames(1);
+    ASSERT_EQ(0, on(screenful(1)));  // a commit looks too
+    sim_underrun();
+    EXPECT_EQ(3u, xi_underruns(xdrm_test_device()));
+    xdrm_test_close(fd);
+    fd = -1;
+    xdrm_test_destroy_device();
+    created = false;
+    EXPECT_EQ(0xffffffffu, sim_reg(0x44404)) << "as the firmware left it";
+}
+
+TEST_F(Intel, LeavesUnderrunsAloneIfTheyWouldInterrupt) {
+    sim_set_reg(0x4440c, 0x80000000);
+    start();
+    ASSERT_EQ(0, on(screenful(0)));
+    EXPECT_EQ(0xffffffffu, sim_reg(0x44404));
+    sim_underrun();
+    EXPECT_EQ(0u, xi_underruns(xdrm_test_device()));
 }
 
 }  // namespace

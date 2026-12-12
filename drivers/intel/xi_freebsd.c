@@ -280,6 +280,15 @@ xi_sysctl_status(SYSCTL_HANDLER_ARGS)
 }
 
 static int
+xi_sysctl_underruns(SYSCTL_HANDLER_ARGS)
+{
+	struct xi_softc *sc = arg1;
+	u_int n = xi_underruns(sc->dev);
+
+	return (sysctl_handle_int(oidp, &n, 0, req));
+}
+
+static int
 xi_attach(device_t dev)
 {
 	struct xi_softc *sc = device_get_softc(dev);
@@ -363,6 +372,11 @@ xi_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_slept_ms", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
 	    0, xi_sysctl_slept, "IU", "how long the GPU has slept");
+	SYSCTL_ADD_PROC(&sc->sysctls,
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "underruns", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
+	    0, xi_sysctl_underruns, "IU",
+	    "times the display was seen to run out of data");
 	/* Batches run in the order they are asked for, whoever asks. */
 	if (sc->gt != NULL)
 		SYSCTL_ADD_INT(&sc->sysctls,

@@ -454,7 +454,8 @@ check_plane(struct xdrm_atomic_state *st, struct xdrm_plane_state *ps)
 		return (0);
 	if (!(pl->possible_crtcs & (1u << ps->crtc->index)))
 		return (EINVAL);
-	if (!plane_has_format(pl, fb->format))
+	if (!plane_has_format(pl, fb->format) ||
+	    !xdrm_plane_has_modifier(pl, fb->modifier))
 		return (EINVAL);
 	if (ps->crtc_w > INT32_MAX || ps->crtc_h > INT32_MAX ||
 	    ps->crtc_x > INT32_MAX - (int32_t)ps->crtc_w ||

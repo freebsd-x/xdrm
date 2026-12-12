@@ -59,8 +59,11 @@
 #define   XI_PLANE_FMT_565	14
 #define   XI_PLANE_RGBX		(1u << 20)
 #define   XI_PLANE_TILING(v)	(((v) >> 10) & 7)
+#define   XI_PLANE_TILING_MASK	(7u << 10)
+#define   XI_PLANE_TILED_X	(1u << 10)
+#define   XI_PLANE_TILED_Y	(4u << 10)
 #define   XI_PLANE_ROTATE(v)	((v) & 3)
-#define XI_PLANE_STRIDE(p)	XI_PIPE(p, 0x70188)	/* linear: 64 bytes */
+#define XI_PLANE_STRIDE(p)	XI_PIPE(p, 0x70188)	/* in tiles' widths; linear 64 bytes */
 #define XI_PLANE_POS(p)		XI_PIPE(p, 0x7018c)
 #define XI_PLANE_SIZE(p)	XI_PIPE(p, 0x70190)
 #define XI_PLANE_SURF(p)	XI_PIPE(p, 0x7019c)
@@ -84,6 +87,13 @@
 #define XI_CURPOS(p)		XI_PIPE(p, 0x70088)
 #define   XI_CURPOS_FIELD(v)	((v) < 0 ? 0x8000u | (uint32_t)-(v) : (uint32_t)(v))
 #define XI_CUR_FBC_CTL(p)	XI_PIPE(p, 0x700a0)
+
+/* A pipe's events: IMR unmasked, they stay in IIR (write 1 to clear); with
+ * IER off (xi_gt.c), no interrupt comes of them. */
+#define XI_DE_PIPE_IMR(p)	(0x44404u + (uint32_t)(p) * 16)
+#define XI_DE_PIPE_IIR(p)	(0x44408u + (uint32_t)(p) * 16)
+#define XI_DE_PIPE_IER(i)	(0x4440cu + (uint32_t)(i) * 16)	/* as xi_gt_regs.h */
+#define   XI_PIPE_UNDERRUN	(1u << 31)	/* the plane ran out of data */
 
 /* The display buffer, shared out in 512-byte blocks, and watermarks. */
 #define XI_PLANE_BUF_CFG(p)	XI_PIPE(p, 0x7027c)

@@ -1,6 +1,7 @@
 #!/bin/sh
 # xdrm_intel on this machine, after a test boot (arm.sh). As root:
-#   run.sh          10 s of moving colour bars, then back to the console
+#   run.sh          10 s of moving colour bars (and 3 s each in tiles), then
+#                   back to the console
 #   run.sh keep     the same, and leave the driver loaded for a desktop
 #   run.sh keep paneloff   ...and let it turn a dark panel's power off
 #   run.sh gpu      set up the render engine too, and try it
@@ -46,9 +47,10 @@ if [ ! -c /dev/dri/card0 ]; then
 	unload
 	exit 1
 fi
-echo "Colour bars on the laptop's screen now, for 10 seconds..."
+echo "Colour bars on the laptop's screen now, for 16 seconds..."
 (sleep 5; timeout 5 "$D/xi_dump" > "$D/during.txt" 2>&1; sync) &
 run timeout -k 5 40 "$D/xdrm_try" --show 10; OK=$?
+say "underruns: $(sysctl -n dev.drmn.0.underruns 2>/dev/null)"
 sleep 1
 wait
 say "== the display while the bars showed"; cat "$D/during.txt" >> "$R"
@@ -68,5 +70,5 @@ desktop) [ $OK = 0 ] || run unload ;;	# not on that
 esac
 sync
 [ $OK = 0 ] && say "PASSED" || say "FAILED"
-grep -E 'flips in|^pipe|takeover|GPU |no 3D|interrupt|GPU clock|^device:|: right|: WRONG|^FAILED:|VULKAN' "$R"
+grep -E 'flips in|^underruns|^pipe|takeover|GPU |no 3D|interrupt|GPU clock|^device:|: right|: WRONG|^FAILED:|VULKAN' "$R"
 echo "Details: $R"

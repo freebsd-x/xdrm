@@ -338,6 +338,143 @@ TEST_F(Mesa, PicturesReachTheScreen) {
     VK(vkFreeMemory)(dev, m, nullptr);
 }
 
+// What the compositor does to draw straight into what the screen shows:
+// a tiled layout that the plane offers (IN_FORMATS) and Mesa can draw in.
+TEST_F(Mesa, TiledPicturesReachTheScreen) {
+    const int card = xdrm_test_open();
+    ASSERT_GE(card, 0);
+    drmSetClientCap(card, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+    std::set<uint64_t> offered;
+    drmModePlaneRes* pr = drmModeGetPlaneResources(card);
+    ASSERT_NE(nullptr, pr);
+    for (uint32_t i = 0; i < pr->count_planes; i++) {
+        drmModeObjectProperties* ps =
+            drmModeObjectGetProperties(card, pr->planes[i], DRM_MODE_OBJECT_PLANE);
+        for (uint32_t j = 0; j < ps->count_props; j++) {
+            drmModePropertyRes* prop = drmModeGetProperty(card, ps->props[j]);
+            if (std::string(prop->name) == "IN_FORMATS") {
+                drmModePropertyBlobRes* b = drmModeGetPropertyBlob(card, uint32_t(ps->prop_values[j]));
+                drmModeFormatModifierIterator it{};
+                while (drmModeFormatModifierBlobIterNext(b, &it))
+                    if (it.fmt == DRM_FORMAT_XRGB8888) offered.insert(it.mod);
+                drmModeFreePropertyBlob(b);
+            }
+            drmModeFreeProperty(prop);
+        }
+        drmModeFreeObjectProperties(ps);
+    }
+    drmModeFreePlaneResources(pr);
+
+    // What Mesa can draw in, of B8G8R8A8.
+    VkDrmFormatModifierPropertiesListEXT ml = {
+        VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
+    VkFormatProperties2 fp = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &ml};
+    VK(vkGetPhysicalDeviceFormatProperties2)(phys, VK_FORMAT_B8G8R8A8_UNORM, &fp);
+    std::vector<VkDrmFormatModifierPropertiesEXT> mp(ml.drmFormatModifierCount);
+    ml.pDrmFormatModifierProperties = mp.data();
+    VK(vkGetPhysicalDeviceFormatProperties2)(phys, VK_FORMAT_B8G8R8A8_UNORM, &fp);
+    std::set<uint64_t> drawable;
+    for (const auto& m : mp)
+        if (m.drmFormatModifierPlaneCount == 1 &&
+            (m.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+            drawable.insert(m.drmFormatModifier);
+
+    drmModeRes* res = drmModeGetResources(card);
+    ASSERT_NE(nullptr, res);
+    drmModeConnector* c = drmModeGetConnector(card, res->connectors[0]);
+    ASSERT_NE(nullptr, c);
+    const uint64_t mods[] = {I915_FORMAT_MOD_X_TILED, I915_FORMAT_MOD_Y_TILED};
+    for (uint64_t mod : mods) {
+        SCOPED_TRACE(mod == I915_FORMAT_MOD_X_TILED ? "X" : "Y");
+        EXPECT_TRUE(offered.count(mod));
+        ASSERT_TRUE(drawable.count(mod)) << "Mesa does not draw in it";
+
+        VkImageDrmFormatModifierListCreateInfoEXT li = {
+            VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT};
+        li.drmFormatModifierCount = 1;
+        li.pDrmFormatModifiers = &mod;
+        VkExternalMemoryImageCreateInfo ei = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, &li};
+        ei.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ei};
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_B8G8R8A8_UNORM;
+        ii.extent = {SIM_W, SIM_H, 1};
+        ii.mipLevels = ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VkImage img;
+        ASSERT_EQ(VK_SUCCESS, VK(vkCreateImage)(dev, &ii, nullptr, &img));
+        VkImageDrmFormatModifierPropertiesEXT ip = {
+            VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT};
+        ASSERT_EQ(VK_SUCCESS, fn<PFN_vkGetImageDrmFormatModifierPropertiesEXT>(
+                                  "vkGetImageDrmFormatModifierPropertiesEXT")(dev, img, &ip));
+        EXPECT_EQ(mod, ip.drmFormatModifier);
+        const VkImageSubresource sub = {VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0};
+        VkSubresourceLayout l;
+        VK(vkGetImageSubresourceLayout)(dev, img, &sub, &l);
+        VkMemoryRequirements req;
+        VK(vkGetImageMemoryRequirements)(dev, img, &req);
+        VkMemoryDedicatedAllocateInfo ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        ded.image = img;
+        VkExportMemoryAllocateInfo em = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &ded};
+        em.handleTypes = ei.handleTypes;
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &em};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        VkDeviceMemory m;
+        ASSERT_EQ(VK_SUCCESS, VK(vkAllocateMemory)(dev, &ai, nullptr, &m));
+        ASSERT_EQ(VK_SUCCESS, VK(vkBindImageMemory)(dev, img, m, 0));
+
+        // Tiles as the GPU lays them out (as xi_drv_test writes them).
+        void* p = nullptr;
+        ASSERT_EQ(VK_SUCCESS, VK(vkMapMemory)(dev, m, 0, VK_WHOLE_SIZE, 0, &p));
+        const uint32_t pitch = uint32_t(l.rowPitch);
+        for (uint32_t y = 0; y < SIM_H; y++)
+            for (uint32_t x = 0; x < SIM_W; x++) {
+                const uint32_t bx = x * 4;
+                uint32_t at;
+                if (mod == I915_FORMAT_MOD_X_TILED)
+                    at = ((y / 8) * (pitch / 512) + bx / 512) * 4096 + (y % 8) * 512 + bx % 512;
+                else
+                    at = ((y / 32) * (pitch / 128) + bx / 128) * 4096 + (bx % 128) / 16 * 512 +
+                         (y % 32) * 16 + bx % 16;
+                *reinterpret_cast<uint32_t*>(static_cast<char*>(p) + l.offset + at) = x << 10 | y;
+            }
+        VK(vkUnmapMemory)(dev, m);
+
+        VkMemoryGetFdInfoKHR gi = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+        gi.memory = m;
+        gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        int fd = -1;
+        ASSERT_EQ(VK_SUCCESS,
+                  reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+                      VK(vkGetDeviceProcAddr)(dev, "vkGetMemoryFdKHR"))(dev, &gi, &fd));
+        uint32_t h = 0, fb = 0;
+        ASSERT_EQ(0, drmPrimeFDToHandle(card, fd, &h));
+        const uint32_t hs[4] = {h}, pitches[4] = {pitch}, offs[4] = {uint32_t(l.offset)};
+        const uint64_t fbmods[4] = {mod};
+        ASSERT_EQ(0, drmModeAddFB2WithModifiers(card, SIM_W, SIM_H, DRM_FORMAT_XRGB8888, hs,
+                                                pitches, offs, fbmods, &fb,
+                                                DRM_MODE_FB_MODIFIERS))
+            << "pitch " << pitch << " offset " << l.offset << " size " << req.size;
+        EXPECT_EQ(0, drmCloseBufferHandle(card, h));
+        EXPECT_EQ(0, drmModeSetCrtc(card, res->crtcs[0], fb, 0, 0, res->connectors, 1, c->modes));
+        xdrm_test_advance(50'000'000);
+        EXPECT_EQ(0u, sim_pixel(0, 0));
+        EXPECT_EQ(300u << 10 | 200, sim_pixel(300, 200));
+        EXPECT_EQ((SIM_W - 1u) << 10 | (SIM_H - 1u), sim_pixel(SIM_W - 1, SIM_H - 1));
+        EXPECT_EQ(0, drmModeSetCrtc(card, res->crtcs[0], 0, 0, 0, nullptr, 0, nullptr));
+        drmModeRmFB(card, fb);
+        close(fd);
+        VK(vkDestroyImage)(dev, img, nullptr);
+        VK(vkFreeMemory)(dev, m, nullptr);
+    }
+    drmModeFreeConnector(c);
+    drmModeFreeResources(res);
+    xdrm_test_close(card);
+}
+
 TEST_F(Mesa, PassesMemoryOn) {
     VkExternalMemoryBufferCreateInfo eb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
     eb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;

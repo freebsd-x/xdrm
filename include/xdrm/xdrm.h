@@ -214,6 +214,9 @@ struct xdrm_plane {
 	uint32_t possible_crtcs;
 	const uint32_t *formats;
 	unsigned nformats;
+	/* Layouts besides linear, which every plane takes, for every format. */
+	const uint64_t *modifiers;
+	unsigned nmodifiers;
 	uint32_t max_w, max_h;		/* cursor planes: largest image */
 	struct xdrm_plane_state *state;
 	void *priv;
@@ -285,6 +288,14 @@ struct xdrm_driver {
 
 	/* Optional: refresh connector status and modes (GETCONNECTOR probe). */
 	void (*probe)(struct xdrm_device *dev, struct xdrm_connector *c);
+	/*
+	 * Optional: ADDFB2 with a layout besides linear that a plane lists.
+	 * The core has checked the format, the handle and that the pixels
+	 * would fit in the buffer were it linear; the driver checks the rest
+	 * (stride, the size of whole tiles). Without it only linear is taken.
+	 */
+	int (*fb_check)(struct xdrm_device *dev,
+	    const struct drm_mode_fb_cmd2 *r, const struct xdrm_gem *g);
 	/* Optional: driver checks after the core's (new states in `st`). */
 	int (*atomic_check)(struct xdrm_device *dev, struct xdrm_atomic_state *st);
 	/*

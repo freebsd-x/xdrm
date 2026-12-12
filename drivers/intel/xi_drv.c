@@ -46,6 +46,12 @@
  * than it needs: too high only costs power, too low flickers.
  */
 #define PLANE_WM0_BLOCKS 128
+/*
+ * Tiled pictures: the memory latency the plane's watermark must cover, in
+ * picoseconds. Linux reads level 0's from the firmware (2 us or so on Kaby
+ * Lake) and adds 4 us (IPC) and, gen9, 15 us for X tiles: more than that.
+ */
+#define TILED_LATENCY_PS 30000000ull
 
 struct slot {
 	struct xdrm_gem *gem;	/* what the PTEs map (+1 ref), or NULL */
@@ -68,6 +74,9 @@ struct xi {
 	bool wm_ready;		/* watermarks suit a whole panel */
 	bool cursor_ready;	/* it has display buffer space */
 	bool cursor_on;
+	bool watching;		/* underruns stay in IIR */
+	uint32_t fw_imr;	/* the pipe's IMR as the firmware left it */
+	unsigned underruns;	/* times they were seen */
 	struct {
 		bool ours;	/* a light we know how to switch */
 		bool off;
@@ -83,6 +92,37 @@ static const uint32_t primary_formats[] = {
 	DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888,
 };
 static const uint32_t cursor_formats[] = { DRM_FORMAT_ARGB8888 };
+/* Tiles as the GPU draws them; with no bit-6 swizzling from gen8 on. */
+static const uint64_t primary_modifiers[] = {
+	I915_FORMAT_MOD_X_TILED, I915_FORMAT_MOD_Y_TILED,
+};
+
+/* A tile is 4 KB: X 512 bytes by 8 rows, Y 128 bytes by 32. */
+static uint32_t
+tile_rows(uint64_t mod)
+{
+
+	return (mod == I915_FORMAT_MOD_X_TILED ? 8 :
+	    mod == I915_FORMAT_MOD_Y_TILED ? 32 : 1);
+}
+
+/* PLANE_STRIDE counts these. */
+static uint32_t
+stride_unit(uint64_t mod)
+{
+
+	return (mod == I915_FORMAT_MOD_X_TILED ? 512 :
+	    mod == I915_FORMAT_MOD_Y_TILED ? 128 : 64);
+}
+
+/* What the display reads of it: whole rows of tiles. */
+static uint64_t
+fb_bytes(const struct xdrm_framebuffer *fb)
+{
+	uint32_t rows = tile_rows(fb->modifier);
+
+	return ((uint64_t)fb->pitches[0] * ((fb->height + rows - 1) / rows * rows));
+}
 
 static inline uint32_t
 rd(struct xi *x, uint32_t reg)
@@ -287,6 +327,50 @@ xi_set_brightness(struct xdrm_device *dev, unsigned percent)
 	return (0);
 }
 
+/* ── Underruns ───────────────────────────────────────────────────────── */
+
+/*
+ * When the display buffer runs dry the screen shows garbage for a moment:
+ * a watermark too low. Each look counts one, however many there were.
+ */
+static void
+count_underruns(struct xi *x)
+{
+
+	if (x->watching &&
+	    (rd(x, XI_DE_PIPE_IIR(x->pipe)) & XI_PIPE_UNDERRUN)) {
+		wr(x, XI_DE_PIPE_IIR(x->pipe), XI_PIPE_UNDERRUN);
+		x->underruns++;
+	}
+}
+
+static void
+watch_underruns(struct xi *x)
+{
+
+	/* Not if it would interrupt: nothing here would take it. */
+	if (x->watching ||
+	    (rd(x, XI_DE_PIPE_IER(x->pipe)) & XI_PIPE_UNDERRUN))
+		return;
+	x->fw_imr = rd(x, XI_DE_PIPE_IMR(x->pipe));
+	wr(x, XI_DE_PIPE_IMR(x->pipe), x->fw_imr & ~XI_PIPE_UNDERRUN);
+	wr(x, XI_DE_PIPE_IIR(x->pipe), XI_PIPE_UNDERRUN);
+	x->watching = true;
+}
+
+unsigned
+xi_underruns(struct xdrm_device *dev)
+{
+	struct xi *x = dev->priv;
+	unsigned n;
+
+	xdrm_lock_lock(dev->lock);
+	count_underruns(x);
+	n = x->underruns;
+	xdrm_lock_unlock(dev->lock);
+	return (n);
+}
+
 /* ── The firmware's scaling ──────────────────────────────────────────── */
 
 static void
@@ -303,6 +387,64 @@ raise_watermark(struct xi *x)
 	if (XI_WM_BLOCKS(rd(x, XI_PLANE_WM(x->pipe, 0))) < blocks)
 		wr(x, XI_PLANE_WM(x->pipe, 0), XI_WM_ENABLE |
 		    XI_WM_LINES((blocks + per_line - 1) / per_line) | blocks);
+}
+
+/*
+ * Level 0 of the plane's watermark for a tiled picture: enough lines to
+ * cover TILED_LATENCY_PS, and for Y tiles 8 (4 rows, doubled: gen9's
+ * memory bandwidth workaround). As Linux works it out (skl_watermark.c),
+ * with more latency.
+ */
+static uint32_t
+tiled_wm_blocks(const struct xi *x, uint64_t mod, uint32_t *lines)
+{
+	uint32_t per_line = (x->p.hdisplay * 4 + 511) / 512;
+	uint32_t n = x->line_ps == 0 ? 8 :
+	    (uint32_t)((TILED_LATENCY_PS + x->line_ps - 1) / x->line_ps) + 1;
+
+	if (mod == I915_FORMAT_MOD_Y_TILED && n < 8)
+		n = 8;
+	if (n > 30)
+		n = 30;		/* the field holds 31 */
+	*lines = n + 1;
+	return ((n + 1) * per_line + 1);
+}
+
+/* The plane's share of the display buffer, once the cursor has had its. */
+static uint32_t
+plane_buf_blocks(struct xi *x)
+{
+	uint32_t p = rd(x, XI_PLANE_BUF_CFG(x->pipe));
+	uint32_t size = XI_BUF_END(p) - XI_BUF_START(p) + 1;
+
+	if (x->cursor != NULL && !x->cursor_ready)
+		size = size > CUR_BLOCKS ? size - CUR_BLOCKS : 0;
+	return (size);
+}
+
+/*
+ * A tiled picture needs more of the display buffer before memory is
+ * asked for: raise level 0 (it arms with PLANE_SURF), and turn off the
+ * deeper levels, worked out for linear by the firmware.
+ */
+static void
+tiled_watermark(struct xi *x, uint64_t mod)
+{
+	uint32_t lines, blocks = tiled_wm_blocks(x, mod, &lines), wm, l;
+
+	wm = rd(x, XI_PLANE_WM(x->pipe, 0));
+	if (!(wm & XI_WM_ENABLE) || XI_WM_BLOCKS(wm) < blocks ||
+	    (wm >> 14 & 0x1f) < lines)
+		wr(x, XI_PLANE_WM(x->pipe, 0), XI_WM_ENABLE |
+		    XI_WM_LINES(lines) | blocks);
+	for (l = 1; l < XI_WM_LEVELS; l++) {
+		wm = rd(x, XI_PLANE_WM(x->pipe, l));
+		if (wm & XI_WM_ENABLE)
+			wr(x, XI_PLANE_WM(x->pipe, l), wm & ~XI_WM_ENABLE);
+	}
+	wm = rd(x, XI_PLANE_WM_TRANS(x->pipe));
+	if (wm & XI_WM_ENABLE)
+		wr(x, XI_PLANE_WM_TRANS(x->pipe), wm & ~XI_WM_ENABLE);
 }
 
 /* Both: with the plane's registers, in the same frame. */
@@ -405,15 +547,21 @@ show_primary(struct xi *x, const struct xdrm_plane_state *s, bool first)
 	uint32_t addr, ctl;
 
 	addr = bind(x, x->surf, SURF_SLOTS, SLOTS_BASE, SURF_SLOT_SIZE,
-	    &x->surf_now, fb->gem[0], (size_t)fb->pitches[0] * fb->height);
-	ctl = x->fw.ctl & ~XI_PLANE_RGBX;
+	    &x->surf_now, fb->gem[0], (size_t)fb_bytes(fb));
+	ctl = x->fw.ctl & ~(XI_PLANE_RGBX | XI_PLANE_TILING_MASK);
 	if (fb->format == DRM_FORMAT_XBGR8888)
 		ctl |= XI_PLANE_RGBX;
+	if (fb->modifier == I915_FORMAT_MOD_X_TILED)
+		ctl |= XI_PLANE_TILED_X;
+	else if (fb->modifier == I915_FORMAT_MOD_Y_TILED)
+		ctl |= XI_PLANE_TILED_Y;
+	if (fb->modifier != DRM_FORMAT_MOD_LINEAR)
+		tiled_watermark(x, fb->modifier);
 	if (first && x->p.fit) {
 		early_in_frame(x);
 		scaler_off(x);
 	}
-	wr(x, XI_PLANE_STRIDE(pipe), fb->pitches[0] / 64);
+	wr(x, XI_PLANE_STRIDE(pipe), fb->pitches[0] / stride_unit(fb->modifier));
 	wr(x, XI_PLANE_POS(pipe), 0);
 	wr(x, XI_PLANE_SIZE(pipe), (x->p.vdisplay - 1) << 16 |
 	    (x->p.hdisplay - 1));
@@ -539,6 +687,22 @@ in_memory(const struct xdrm_gem *g)
 }
 
 static int
+xi_fb_check(struct xdrm_device *dev, const struct drm_mode_fb_cmd2 *r,
+    const struct xdrm_gem *g)
+{
+	uint64_t mod = r->modifier[0];
+	uint32_t rows = tile_rows(mod);
+
+	(void)dev;
+	if (r->offsets[0] != 0 || r->pitches[0] % stride_unit(mod) != 0 ||
+	    r->pitches[0] > 32768 ||
+	    (uint64_t)r->pitches[0] * ((r->height + rows - 1) / rows * rows) >
+	    g->size)
+		return (EINVAL);
+	return (0);
+}
+
+static int
 xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 {
 	struct xi *x = dev->priv;
@@ -559,10 +723,19 @@ xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 			return (EINVAL);
 	}
 	if (p->fb != NULL && (!in_memory(p->fb->gem[0]) || p->fb->offsets[0] != 0 ||
-	    p->fb->pitches[0] % 64 != 0 || p->fb->pitches[0] / 64 > 0x3ff ||
-	    (uint64_t)p->fb->pitches[0] * p->fb->height > SURF_SLOT_SIZE ||
+	    p->fb->pitches[0] % stride_unit(p->fb->modifier) != 0 ||
+	    p->fb->pitches[0] / stride_unit(p->fb->modifier) > 0x3ff ||
+	    fb_bytes(p->fb) > SURF_SLOT_SIZE ||
 	    p->src_x >> 16 > 0x1fff || p->src_y >> 16 > 0x1fff))
 		return (EINVAL);
+	if (p->fb != NULL && p->fb->modifier != DRM_FORMAT_MOD_LINEAR) {
+		uint32_t lines, per_line = (x->p.hdisplay * 4 + 511) / 512;
+
+		/* Its watermark and a line more must fit in the buffer. */
+		if (tiled_wm_blocks(x, p->fb->modifier, &lines) + per_line >
+		    plane_buf_blocks(x))
+			return (EINVAL);
+	}
 	if (x->cursor != NULL) {
 		c = st->planes[x->cursor->index] ?
 		    st->planes[x->cursor->index] : x->cursor->state;
@@ -598,6 +771,8 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 		return;
 	}
 	first = !x->showing;
+	count_underruns(x);
+	watch_underruns(x);
 	/* What changed in the dark was not shown. */
 	all = first || x->light.off || st == NULL;
 	x->showing = true;
@@ -642,6 +817,8 @@ xi_release(struct xdrm_device *dev)
 
 	if (x != NULL) {
 		show_firmware(x);
+		if (x->watching)
+			wr(x, XI_DE_PIPE_IMR(x->pipe), x->fw_imr);
 		xdrm_free(x);
 	}
 }
@@ -653,6 +830,7 @@ static const struct xdrm_driver xi_driver = {
 	.major = 1,
 	.minor = 0,
 	.patchlevel = 0,
+	.fb_check = xi_fb_check,
 	.atomic_check = xi_check,
 	.atomic_commit = xi_commit,
 	.master_changed = xi_master,
@@ -778,6 +956,8 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	    primary_formats, XDRM_ARRAY_SIZE(primary_formats));
 	if (x->primary == NULL)
 		goto fail;
+	x->primary->modifiers = primary_modifiers;
+	x->primary->nmodifiers = XDRM_ARRAY_SIZE(primary_modifiers);
 	if (hw->hw_cursor && cursor_can_have_space(x)) {
 		x->cursor = xdrm_plane_create(dev, DRM_PLANE_TYPE_CURSOR, 1,
 		    cursor_formats, XDRM_ARRAY_SIZE(cursor_formats));

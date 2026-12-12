@@ -61,6 +61,8 @@ struct xdrm_blob *xdrm_blob_find(struct xdrm_device *dev, uint32_t id);
 int xdrm_mode_validate(const struct drm_mode_modeinfo *m);
 bool xdrm_mode_equal(const struct drm_mode_modeinfo *a,
     const struct drm_mode_modeinfo *b);
+bool xdrm_plane_has_modifier(const struct xdrm_plane *p, uint64_t mod);
+bool xdrm_modifier_known(const struct xdrm_device *dev, uint64_t mod);
 int xdrm_copy_ids(uint64_t uptr, uint32_t ucount, const uint32_t *ids,
     uint32_t n);
 int xdrm_prop_value_valid(struct xdrm_device *dev, struct xdrm_property *p,

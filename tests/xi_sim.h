@@ -47,6 +47,7 @@ void sim_set_hw_cursor(bool on);
 /* The panel's real speed differs from what the registers say by this. */
 void sim_set_drift_ppm(int ppm);
 uint32_t sim_pixel(uint32_t x, uint32_t y);	/* on the screen now */
+void sim_underrun(void);		/* the display buffer ran dry */
 uint32_t sim_surface(void);	/* GGTT address shown now */
 uint64_t sim_last_vblank(void);	/* when it began (the fake clock) */
 unsigned sim_console_restores(void);

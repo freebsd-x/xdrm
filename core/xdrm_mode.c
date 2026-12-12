@@ -484,7 +484,32 @@ xdrm_connector_create(struct xdrm_device *dev, uint32_t type,
 	return (c);
 }
 
-/* IN_FORMATS: every format with the linear modifier. */
+bool
+xdrm_plane_has_modifier(const struct xdrm_plane *p, uint64_t mod)
+{
+	unsigned i;
+
+	if (mod == DRM_FORMAT_MOD_LINEAR)
+		return (true);
+	for (i = 0; i < p->nmodifiers; i++)
+		if (p->modifiers[i] == mod)
+			return (true);
+	return (false);
+}
+
+/* Does any plane take it? */
+bool
+xdrm_modifier_known(const struct xdrm_device *dev, uint64_t mod)
+{
+	unsigned i;
+
+	for (i = 0; i < dev->nplanes; i++)
+		if (xdrm_plane_has_modifier(dev->planes[i], mod))
+			return (true);
+	return (false);
+}
+
+/* IN_FORMATS: every format with linear and with each of the plane's layouts. */
 static struct xdrm_blob *
 in_formats_blob(struct xdrm_device *dev, const struct xdrm_plane *p)
 {
@@ -493,8 +518,9 @@ in_formats_blob(struct xdrm_device *dev, const struct xdrm_plane *p)
 	struct xdrm_blob *b;
 	size_t fmt_off = sizeof(*h);
 	size_t mod_off = fmt_off + ((p->nformats * 4 + 7) & ~(size_t)7);
-	size_t len = mod_off + sizeof(*mod);
-	unsigned i;
+	unsigned nmods = 1 + p->nmodifiers;
+	size_t len = mod_off + nmods * sizeof(*mod);
+	unsigned i, j;
 
 	b = xdrm_blob_create(dev, NULL, len);
 	if (b == NULL)
@@ -503,14 +529,17 @@ in_formats_blob(struct xdrm_device *dev, const struct xdrm_plane *p)
 	h->version = FORMAT_BLOB_CURRENT;
 	h->count_formats = p->nformats;
 	h->formats_offset = (uint32_t)fmt_off;
-	h->count_modifiers = 1;
+	h->count_modifiers = nmods;
 	h->modifiers_offset = (uint32_t)mod_off;
 	memcpy(b->data + fmt_off, p->formats, p->nformats * 4);
 	mod = (struct drm_format_modifier *)(b->data + mod_off);
-	mod->modifier = DRM_FORMAT_MOD_LINEAR;
-	mod->offset = 0;
-	for (i = 0; i < p->nformats && i < 64; i++)
-		mod->formats |= 1ull << i;
+	for (j = 0; j < nmods; j++, mod++) {
+		mod->modifier = j == 0 ? DRM_FORMAT_MOD_LINEAR :
+		    p->modifiers[j - 1];
+		mod->offset = 0;
+		for (i = 0; i < p->nformats && i < 64; i++)
+			mod->formats |= 1ull << i;
+	}
 	return (b);
 }
 

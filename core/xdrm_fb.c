@@ -88,6 +88,7 @@ xdrm_fb_create(struct xdrm_file *f, const struct drm_mode_fb_cmd2 *r,
 {
 	struct xdrm_device *dev = f->dev;
 	struct xdrm_framebuffer *fb;
+	uint64_t mod;
 	unsigned cpp, i;
 	int error;
 
@@ -99,10 +100,11 @@ xdrm_fb_create(struct xdrm_file *f, const struct drm_mode_fb_cmd2 *r,
 	if (r->width < dev->min_width || r->width > dev->max_width ||
 	    r->height < dev->min_height || r->height > dev->max_height)
 		return (EINVAL);
-	if (r->flags & DRM_MODE_FB_MODIFIERS) {
-		if (r->modifier[0] != DRM_FORMAT_MOD_LINEAR)
-			return (EINVAL);
-	}
+	mod = (r->flags & DRM_MODE_FB_MODIFIERS) ? r->modifier[0] :
+	    DRM_FORMAT_MOD_LINEAR;
+	if (mod != DRM_FORMAT_MOD_LINEAR &&
+	    (dev->driver->fb_check == NULL || !xdrm_modifier_known(dev, mod)))
+		return (EINVAL);
 	/* Single-plane formats only: planes 1-3 must be unused. */
 	for (i = 1; i < 4; i++)
 		if (r->handles[i] != 0 || r->pitches[i] != 0 ||
@@ -127,6 +129,14 @@ xdrm_fb_create(struct xdrm_file *f, const struct drm_mode_fb_cmd2 *r,
 		xdrm_free(fb);
 		return (EINVAL);
 	}
+	if (mod != DRM_FORMAT_MOD_LINEAR) {
+		error = dev->driver->fb_check(dev, r, fb->gem[0]);
+		if (error != 0) {
+			xdrm_gem_put(fb->gem[0]);
+			xdrm_free(fb);
+			return (error);
+		}
+	}
 	/* A cursor's: there is no other time to wait. (Lets go of the lock.) */
 	error = !internal ? 0 : xdrm_gpu_wait(dev, fb->gem[0]->last_batch, 0,
 	    true);
@@ -149,7 +159,7 @@ xdrm_fb_create(struct xdrm_file *f, const struct drm_mode_fb_cmd2 *r,
 	fb->height = r->height;
 	fb->format = r->pixel_format;
 	fb->flags = r->flags;
-	fb->modifier = DRM_FORMAT_MOD_LINEAR;
+	fb->modifier = mod;
 	fb->nplanes = 1;
 	fb->pitches[0] = r->pitches[0];
 	fb->offsets[0] = r->offsets[0];

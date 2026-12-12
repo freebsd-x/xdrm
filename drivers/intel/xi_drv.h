@@ -52,6 +52,8 @@ int xi_create(const struct xi_hw *hw, struct xdrm_device **out,
  */
 int xi_brightness(struct xdrm_device *dev);
 int xi_set_brightness(struct xdrm_device *dev, unsigned percent);
+/* How many times the display was seen to run out of data (an underrun). */
+unsigned xi_underruns(struct xdrm_device *dev);
 
 #ifdef __cplusplus
 }
