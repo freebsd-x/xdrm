@@ -162,6 +162,36 @@ main(int argc, char **argv)
 		    p->plane_ctl, p->plane_w, p->plane_h, p->stride, p->ggtt);
 		printf("  takeover: %s\n", why != NULL ? why : "possible");
 	}
+	/*
+	 * The GGTT's entries behind the firmware's picture and the driver's
+	 * GPU area: compared before and after a suspend, they say whether S3
+	 * keeps the GGTT.
+	 */
+	if (bm.pbm_bar_length >= 0x1000000) {
+		const struct { const char *what; uint32_t at, pages; } r[] = {
+			{ "picture", st.pipe[0].ggtt, (st.pipe[0].stride *
+			    st.pipe[0].plane_h + 4095) / 4096 },
+			{ "GPU", 0x30000000u, 4096 },
+		};
+		unsigned k, n;
+
+		for (k = 0; k < 2; k++) {
+			const volatile uint32_t *pte = (const volatile uint32_t *)
+			    (mmio + 0x800000 + (size_t)(r[k].at / 4096) * 8);
+			uint32_t sum = 0, used = 0;
+
+			if (r[k].pages == 0 || r[k].at / 4096 + r[k].pages >
+			    0x800000 / 8)
+				continue;
+			for (n = 0; n < r[k].pages * 2; n++)
+				sum = sum * 31 + pte[n];
+			for (n = 0; n < r[k].pages; n++)
+				used += pte[n * 2] & 1;
+			printf("ggtt %s 0x%08x: %u pages, %u mapped, first "
+			    "0x%08x%08x, sum 0x%08x\n", r[k].what, r[k].at,
+			    r[k].pages, used, pte[1], pte[0], sum);
+		}
+	}
 	printf("registers:\n");
 	for (i = 0; i < nseen; i++)
 		printf("  0x%05x 0x%08x\n", seen[i].reg, seen[i].val);
