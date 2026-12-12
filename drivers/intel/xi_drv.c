@@ -26,6 +26,7 @@
 #include "xi_drv.h"
 #include "xi_link.h"
 #include "xi_readout.h"
+#include "xi_wm.h"
 
 /* GGTT addresses: one slot per buffer that can be on screen or about to be. */
 #define SLOTS_BASE	0x20000000u	/* 512 MB */
@@ -72,6 +73,11 @@ struct xi {
 	unsigned surf_now, cur_now;	/* slots last shown */
 	bool showing;		/* the plane shows our buffers */
 	bool wm_ready;		/* watermarks suit a whole panel */
+	uint16_t lat[XI_WM_NLEVELS];	/* memory latencies, us */
+	bool lat_ok;		/* known: watermarks are worked out */
+	bool wm_set;		/* the plane's are, for wm_mod */
+	uint64_t wm_mod;
+	unsigned wm_levels;	/* the plane's levels on */
 	bool cursor_ready;	/* it has display buffer space */
 	bool cursor_on;
 	bool watching;		/* underruns stay in IIR */
@@ -389,6 +395,108 @@ raise_watermark(struct xi *x)
 		    XI_WM_LINES((blocks + per_line - 1) / per_line) | blocks);
 }
 
+/* ── Watermarks from memory latencies ────────────────────────────────── */
+
+/* Ask the firmware; false if it does not answer. */
+static bool
+pcode_read(struct xi *x, uint32_t cmd, uint32_t *val)
+{
+	uint32_t mb;
+	unsigned i;
+
+	if (rd(x, XI_PCODE_MAILBOX) & XI_PCODE_READY)
+		return (false);
+	wr(x, XI_PCODE_DATA0, *val);
+	wr(x, XI_PCODE_DATA1, 0);
+	wr(x, XI_PCODE_MAILBOX, XI_PCODE_READY | cmd);
+	for (i = 0; i < 200; i++) {	/* 20 ms */
+		mb = rd(x, XI_PCODE_MAILBOX);
+		if (!(mb & XI_PCODE_READY)) {
+			*val = rd(x, XI_PCODE_DATA0);
+			return (XI_PCODE_ERROR(mb) == 0);
+		}
+		x->hw.delay_us(x->hw.arg, 100);
+	}
+	return (false);
+}
+
+static void
+read_latency(struct xi *x)
+{
+	uint32_t v[2] = { 0, 1 };
+	char line[96];
+	unsigned l, n;
+
+	if (!pcode_read(x, XI_PCODE_MEM_LATENCY, &v[0]) ||
+	    !pcode_read(x, XI_PCODE_MEM_LATENCY, &v[1])) {
+		if (x->hw.log != NULL)
+			x->hw.log(x->hw.arg,
+			    "no memory latencies: the firmware's watermarks");
+		return;
+	}
+	for (l = 0; l < XI_WM_NLEVELS; l++)
+		x->lat[l] = (uint16_t)(v[l / 4] >> (8 * (l % 4)) & 0xff);
+	n = xi_wm_adjust_latency(x->lat);
+	x->lat_ok = true;
+	snprintf(line, sizeof(line), "memory latencies %u %u %u %u %u %u %u %u "
+	    "us, %u levels", x->lat[0], x->lat[1], x->lat[2], x->lat[3],
+	    x->lat[4], x->lat[5], x->lat[6], x->lat[7], n);
+	if (x->hw.log != NULL)
+		x->hw.log(x->hw.arg, line);
+}
+
+static void
+wm_plane(struct xi *x, uint32_t width, uint64_t mod,
+    struct xi_wm_plane *p)
+{
+
+	*p = (struct xi_wm_plane){
+		.width = width, .cpp = 4, .htotal = x->p.htotal,
+		.pixel_khz = x->p.dotclock_khz,
+		.x_tiled = mod == I915_FORMAT_MOD_X_TILED,
+		.y_tiled = mod == I915_FORMAT_MOD_Y_TILED,
+		.ipc = (rd(x, XI_DISP_ARB_CTL2) & XI_IPC_ENABLE) != 0,
+	};
+}
+
+static uint32_t plane_buf_blocks(struct xi *x);
+
+/* Level 0 of a picture in this layout, or 0 if none fits. */
+static uint32_t
+wm0_blocks(struct xi *x, uint64_t mod)
+{
+	struct xi_wm_level lv[XI_WM_NLEVELS];
+	struct xi_wm_plane p;
+
+	wm_plane(x, x->p.hdisplay, mod, &p);
+	if (xi_wm_levels(&p, x->lat, plane_buf_blocks(x), lv) == 0)
+		return (0);
+	return (lv[0].blocks);
+}
+
+/*
+ * The plane's levels for a whole-panel picture in this layout; they arm
+ * with PLANE_SURF. No transition watermark: not on gen9.
+ */
+static void
+plane_watermarks(struct xi *x, uint64_t mod)
+{
+	struct xi_wm_level lv[XI_WM_NLEVELS];
+	struct xi_wm_plane p;
+	unsigned l;
+
+	wm_plane(x, x->p.hdisplay, mod, &p);
+	x->wm_levels = xi_wm_levels(&p, x->lat, plane_buf_blocks(x), lv);
+	if (x->wm_levels == 0)
+		return;		/* keep what there is */
+	for (l = 0; l < XI_WM_NLEVELS; l++)
+		wr(x, XI_PLANE_WM(x->pipe, l), xi_wm_reg(&lv[l]));
+	wr(x, XI_PLANE_WM_TRANS(x->pipe), 0);
+	x->wm_set = true;
+	x->wm_mod = mod;
+	x->wm_ready = true;
+}
+
 /*
  * Level 0 of the plane's watermark for a tiled picture: enough lines to
  * cover TILED_LATENCY_PS, and for Y tiles 8 (4 rows, doubled: gen9's
@@ -529,6 +637,22 @@ cursor_make_space(struct xi *x)
 		wr(x, XI_CUR_BUF_CFG(pipe),
 		    XI_BUF_CFG(end + 1, end + CUR_BLOCKS));
 	}
+	if (x->lat_ok) {
+		/* For the biggest cursor, 256 wide: then any fits. */
+		uint32_t c = rd(x, XI_CUR_BUF_CFG(pipe));
+		struct xi_wm_level lv[XI_WM_NLEVELS];
+		struct xi_wm_plane cp;
+
+		wm_plane(x, 256, DRM_FORMAT_MOD_LINEAR, &cp);
+		if (xi_wm_levels(&cp, x->lat,
+		    XI_BUF_END(c) - XI_BUF_START(c) + 1, lv) > 0) {
+			for (l = 0; l < XI_WM_LEVELS; l++)
+				wr(x, XI_CUR_WM(pipe, l), xi_wm_reg(&lv[l]));
+			wr(x, XI_CUR_WM_TRANS(pipe), 0);
+			x->cursor_ready = true;
+			return;
+		}
+	}
 	wr(x, XI_CUR_WM(pipe, 0), XI_WM_ENABLE | XI_WM_LINES(CUR_WM0_LINES) |
 	    CUR_WM0_BLOCKS);
 	for (l = 1; l < XI_WM_LEVELS; l++)
@@ -555,7 +679,10 @@ show_primary(struct xi *x, const struct xdrm_plane_state *s, bool first)
 		ctl |= XI_PLANE_TILED_X;
 	else if (fb->modifier == I915_FORMAT_MOD_Y_TILED)
 		ctl |= XI_PLANE_TILED_Y;
-	if (fb->modifier != DRM_FORMAT_MOD_LINEAR)
+	if (x->lat_ok) {
+		if (!x->wm_set || x->wm_mod != fb->modifier)
+			plane_watermarks(x, fb->modifier);
+	} else if (fb->modifier != DRM_FORMAT_MOD_LINEAR)
 		tiled_watermark(x, fb->modifier);
 	if (first && x->p.fit) {
 		early_in_frame(x);
@@ -656,6 +783,8 @@ show_firmware(struct xi *x)
 	wr(x, XI_PLANE_SIZE(pipe), x->fw.size);
 	wr(x, XI_PLANE_OFFSET(pipe), x->fw.offset);
 	wr(x, XI_PLANE_CTL(pipe), x->fw.ctl);
+	if (x->lat_ok)
+		plane_watermarks(x, DRM_FORMAT_MOD_LINEAR);
 	wr(x, XI_PLANE_SURF(pipe), x->fw.surf);
 	/* Our buffers may be freed once nothing reads them any more. */
 	wait_frame(x);
@@ -732,8 +861,13 @@ xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 		uint32_t lines, per_line = (x->p.hdisplay * 4 + 511) / 512;
 
 		/* Its watermark and a line more must fit in the buffer. */
-		if (tiled_wm_blocks(x, p->fb->modifier, &lines) + per_line >
-		    plane_buf_blocks(x))
+		if (x->lat_ok) {
+			uint32_t b = wm0_blocks(x, p->fb->modifier);
+
+			if (b == 0 || b + per_line > plane_buf_blocks(x))
+				return (EINVAL);
+		} else if (tiled_wm_blocks(x, p->fb->modifier, &lines) +
+		    per_line > plane_buf_blocks(x))
 			return (EINVAL);
 	}
 	if (x->cursor != NULL) {
@@ -777,7 +911,7 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 	all = first || x->light.off || st == NULL;
 	x->showing = true;
 	wake_panel(x);
-	if (first && x->p.fit && !x->wm_ready)
+	if (first && x->p.fit && !x->wm_ready && !x->lat_ok)
 		raise_watermark(x);
 	if (first && x->cursor != NULL && !x->cursor_ready)
 		cursor_make_space(x);
@@ -929,6 +1063,7 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	x->p = st.pipe[pipe];
 	x->pipe = pipe;
 	x->line_ps = (uint64_t)x->p.htotal * 1000000000ull / x->p.dotclock_khz;
+	read_latency(x);
 	x->fw.ctl = rd(x, XI_PLANE_CTL(pipe));
 	x->fw.stride = rd(x, XI_PLANE_STRIDE(pipe));
 	x->fw.pos = rd(x, XI_PLANE_POS(pipe));

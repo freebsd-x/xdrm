@@ -344,8 +344,10 @@ TEST_F(Intel, TurnsTheFirmwaresScalingOff) {
         EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(639, 479));
         for (int i = 0; i < 10; i++) EXPECT_EQ(before[i], sim_reg(regs[i])) << i;
     }
-    // Enough watermark, within the plane's share of the buffer.
-    EXPECT_EQ(0x80000000u | 26u << 14 | 128, sim_reg(0x70240));
+    // Watermarks for a whole panel (more than the firmware's small picture
+    // needs), within the plane's share of the buffer: 3 us is 0.59 blocks, +1.
+    EXPECT_EQ(0x80000000u | 2, sim_reg(0x70240));
+    for (int l = 1; l < 8; l++) EXPECT_NE(0u, sim_reg(0x70240 + l * 4) & 0x80000000) << l;
     EXPECT_EQ(413u << 16, sim_reg(0x7027c));
     EXPECT_EQ((445u << 16) | 414, sim_reg(0x7017c));
 }
@@ -599,7 +601,7 @@ TEST_F(Intel, AsksThePanelWhatItIs) {
     // With the panel's power off there is nobody to ask.
     sim_set_reg(0xc7200, 0);
     start();
-    EXPECT_STREQ("", sim_log_line());
+    EXPECT_EQ(std::string::npos, std::string(sim_log_line()).find("panel")) << sim_log_line();
 }
 
 // What a VT switch does: the console's picture while nobody is master.
@@ -738,14 +740,16 @@ TEST_F(Intel, ShowsTiledPictures) {
         const uint32_t ctl = sim_reg(0x70180);
         EXPECT_EQ(mod == I915_FORMAT_MOD_X_TILED ? 1u : 4u, ctl >> 10 & 7);
         EXPECT_EQ(pitch / (mod == I915_FORMAT_MOD_X_TILED ? 512 : 128), sim_reg(0x70188));
-        // Level 0 holds the latency (30 us: 2 lines here) and a line, or
-        // 8 rows for Y; the deeper levels, worked out for linear, are off.
-        const uint32_t wm = sim_reg(0x70240), per_line = SIM_W * 4 / 512;
-        const uint32_t lines = mod == I915_FORMAT_MOD_X_TILED ? 3 : 9;
-        EXPECT_NE(0u, wm & 0x80000000);
-        EXPECT_GE(wm & 0xfff, lines * per_line + 1);
-        EXPECT_GE(wm >> 14 & 0x1f, lines);
-        for (int l = 1; l < 8; l++) EXPECT_EQ(0u, sim_reg(0x70240 + l * 4) & 0x80000000) << l;
+        // Worked out for the layout: Y tiles hold 8 rows (the bandwidth
+        // workaround) at every level, more past level 0; X tiles 15 us more.
+        const uint32_t per_line = SIM_W * 4 / 512;
+        for (int l = 0; l < 8; l++) {
+            const uint32_t wm = sim_reg(0x70240 + l * 4);
+            EXPECT_NE(0u, wm & 0x80000000) << l;
+            if (mod == I915_FORMAT_MOD_Y_TILED)
+                EXPECT_GE(wm & 0x3ff, (l == 0 ? 8 : 16) * per_line + 1) << l;
+        }
+        EXPECT_EQ(0u, sim_reg(0x70268)) << "no transition watermark on gen9";
         // And back to linear.
         Dumb lin = screenful(0x123456);
         ASSERT_EQ(0, flip(lin));
@@ -814,6 +818,70 @@ TEST_F(Intel, TilesThatDoNotFitTheDisplayBuffer) {
     EXPECT_NE(0, drmModeSetCrtc(fd, crtc, yfb, 0, 0, &conn, 1, &mode));
     EXPECT_EQ(0, drmModeSetCrtc(fd, crtc, xfb, 0, 0, &conn, 1, &mode));
     EXPECT_NE(0, drmModePageFlip(fd, crtc, yfb, 0, nullptr));
+}
+
+// The watermarks: from the firmware's memory latencies, every level.
+TEST_F(Intel, WatermarksFromMemoryLatencies) {
+    start();
+    ASSERT_EQ(0, on(screenful(0)));
+    frames(1);
+    uint32_t prev = 0;
+    for (int l = 0; l < 8; l++) {
+        const uint32_t wm = sim_reg(0x70240 + l * 4), cur = sim_reg(0x70140 + l * 4);
+        SCOPED_TRACE(l);
+        EXPECT_NE(0u, wm & 0x80000000);
+        EXPECT_GE(wm & 0x3ff, prev) << "deeper levels hold no less";
+        prev = wm & 0x3ff;
+        EXPECT_NE(0u, cur & 0x80000000) << "the cursor too, or memory never sleeps";
+        // Level 0's lines are ignored on gen9; the others cover their latency.
+        if (l > 0) EXPECT_GE(wm >> 14 & 0x1f, 1u);
+    }
+    // 640x480 at 25.2 MHz: a line is 31.7 us. Level 7 (70 us + 1) holds
+    // what is read meanwhile, 13.98 blocks: 14, +1, +1 (wa 1126); 3 lines.
+    EXPECT_EQ(16u, sim_reg(0x7025c) & 0x3ff);
+    EXPECT_EQ(3u, sim_reg(0x7025c) >> 14 & 0x1f);
+}
+
+// Deep levels the display buffer cannot hold stay off, and so do all deeper.
+TEST_F(Intel, WatermarksThatDoNotFit) {
+    const uint8_t slow[8] = {2, 4, 9, 15, 25, 35, 200, 250};
+    sim_set_latency(slow);
+    sim_set_reg(0x7027c, 79u << 16);  // 80 blocks; the cursor takes 32 of them
+    start();
+    const uint32_t pitch = SIM_W * 4;
+    Dumb d = screenful(0);
+    uint32_t yfb = 0;
+    ASSERT_EQ(0, addTiled(fd, d, SIM_W, SIM_H, pitch, I915_FORMAT_MOD_Y_TILED, &yfb));
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, yfb, 0, 0, &conn, 1, &mode));
+    frames(1);
+    int on = 0;
+    bool off = false;
+    for (int l = 0; l < 8; l++) {
+        const uint32_t wm = sim_reg(0x70240 + l * 4);
+        if (wm & 0x80000000) {
+            EXPECT_FALSE(off) << "level " << l << " on after one off";
+            EXPECT_LT(wm & 0x3ff, 48u) << l;
+            on++;
+        } else {
+            off = true;
+        }
+    }
+    EXPECT_GE(on, 1);
+    EXPECT_LT(on, 8);
+}
+
+// A firmware that does not answer: its watermarks, patched as before.
+TEST_F(Intel, NoMemoryLatencies) {
+    sim_set_pcode(false);
+    start();
+    const uint32_t pitch = SIM_W * 4;
+    Dumb d = screenful(0);
+    uint32_t yfb = 0;
+    ASSERT_EQ(0, addTiled(fd, d, SIM_W, SIM_H, pitch, I915_FORMAT_MOD_Y_TILED, &yfb));
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, yfb, 0, 0, &conn, 1, &mode));
+    frames(1);
+    EXPECT_NE(0u, sim_reg(0x70240) & 0x80000000);
+    for (int l = 1; l < 8; l++) EXPECT_EQ(0u, sim_reg(0x70240 + l * 4) & 0x80000000) << l;
 }
 
 TEST_F(Intel, CountsUnderruns) {

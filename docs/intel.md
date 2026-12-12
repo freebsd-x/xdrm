@@ -24,6 +24,13 @@ Native Intel display driver, no LinuxKPI. First target: Kaby Lake-R UHD 620
    again when it lights. Then clocks, watermarks, hotplug, external screens
    over HDMI and DP.
 
+5. **Power** (watermarks written, tested on the simulated display; not yet
+   on hardware): every watermark level worked out from the memory latencies
+   the firmware reports (`drivers/intel/xi_wm.c`, Intel's formulas), for the
+   plane and the cursor, so that memory may sleep while the screen is lit;
+   the firmware's, patched, if it does not answer. Then PSR (the panel keeps
+   its picture by itself) and DC5/DC6 with the DMC firmware.
+
 Testing on hardware needs a boot without i915kms; only one driver can own
 the GPU. `hwtest/`: `prepare.sh` builds (no root), `arm.sh` makes the next
 boot, and only that one, skip i915kms, `run.sh` then shows colour bars for

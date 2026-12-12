@@ -104,6 +104,15 @@
 #define XI_WM_LEVELS		8
 #define XI_PLANE_WM(p, l)	(XI_PIPE(p, 0x70240) + (uint32_t)(l) * 4)
 #define XI_PLANE_WM_TRANS(p)	XI_PIPE(p, 0x70268)
+#define XI_DISP_ARB_CTL2	0x45004
+#define   XI_IPC_ENABLE		(1u << 3)
+/* The firmware's mailbox (pcode): memory latencies for the watermarks. */
+#define XI_PCODE_MAILBOX	0x138124
+#define   XI_PCODE_READY	(1u << 31)
+#define   XI_PCODE_ERROR(v)	((v) & 0xff)
+#define   XI_PCODE_MEM_LATENCY	0x6
+#define XI_PCODE_DATA0		0x138128
+#define XI_PCODE_DATA1		0x13812c
 #define XI_CUR_WM(p, l)		(XI_PIPE(p, 0x70140) + (uint32_t)(l) * 4)
 #define XI_CUR_WM_TRANS(p)	XI_PIPE(p, 0x70168)
 #define   XI_WM_ENABLE		(1u << 31)

@@ -19,6 +19,9 @@
 #define FW_SURF 0x40000u
 
 static uint32_t regs[0x180000 / 4];
+/* The firmware's memory latencies (pcode), us, levels 0-7; and whether it answers. */
+static uint8_t latency[8];
+static bool pcode_answers;
 static uint64_t ptes[NPTES];
 
 struct plane {
@@ -141,6 +144,11 @@ sim_reset(void)
 	ggtt_size = (uint64_t)NPTES * 4096;
 	hw_cursor = true;
 	restores = writes = bad = 0;
+	{
+		static const uint8_t kbl[8] = { 2, 4, 9, 15, 25, 35, 50, 70 };
+		memcpy(latency, kbl, sizeof(latency));
+	}
+	pcode_answers = true;
 	edid_reset();
 }
 
@@ -448,6 +456,30 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		regs[reg / 4] = val;
 		return;
 	}
+	/* The firmware's mailbox: not the display's state. */
+	if (reg == 0x138128 || reg == 0x13812c) {
+		regs[reg / 4] = val;
+		return;
+	}
+	if (reg == 0x138124) {
+		if (regs[reg / 4] & 0x80000000)
+			bad++;		/* while it is busy */
+		regs[reg / 4] = val;
+		if (!pcode_answers)
+			return;		/* busy for good */
+		if (val == (0x80000000u | 0x6) && regs[0x138128 / 4] < 2) {
+			unsigned s = regs[0x138128 / 4] * 4;
+
+			regs[0x138128 / 4] = (uint32_t)latency[s] |
+			    (uint32_t)latency[s + 1] << 8 |
+			    (uint32_t)latency[s + 2] << 16 |
+			    (uint32_t)latency[s + 3] << 24;
+			regs[reg / 4] = 0;
+		} else {
+			regs[reg / 4] = 0x1;	/* not a command it knows */
+		}
+		return;
+	}
 	writes++;
 	switch (reg) {
 	case 0x101008:		/* GTT flush */
@@ -731,6 +763,8 @@ uint32_t sim_reg(uint32_t reg) { return (regs[reg / 4]); }
 void sim_set_reg(uint32_t reg, uint32_t val) { regs[reg / 4] = val; }
 void sim_set_ggtt_size(uint64_t bytes) { ggtt_size = bytes; }
 void sim_set_hw_cursor(bool on) { hw_cursor = on; }
+void sim_set_latency(const uint8_t us[8]) { memcpy(latency, us, sizeof(latency)); }
+void sim_set_pcode(bool answers) { pcode_answers = answers; }
 void sim_set_drift_ppm(int ppm) { drift_ppm = ppm; uint64_t s; last_frame = vblanks(&s); }
 unsigned sim_console_restores(void) { return (restores); }
 unsigned sim_writes(void) { return (writes); }
