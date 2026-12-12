@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
@@ -22,6 +23,8 @@ int xi_set_brightness(struct xdrm_device*, unsigned percent);
 unsigned xi_underruns(struct xdrm_device*);
 void xi_psr_status(struct xdrm_device*, char*, size_t);
 void xi_dc_status(struct xdrm_device*, char*, size_t);
+int xi_display_suspend(struct xdrm_device*);
+int xi_display_resume(struct xdrm_device*);
 void xi_dc_gpu(struct xdrm_device*, bool);
 }
 
@@ -1119,6 +1122,55 @@ TEST_F(Intel, PowerLossLeavesTheScreenDark) {
     EXPECT_EQ(0u, sim_reg(0x6f400)) << "transcoder off";
     EXPECT_EQ(0u, sim_reg(0x46010)) << "no display clock";
     sim_reset();  // (no resume yet: the firmware's state back, for the driver to go)
+}
+
+// Resume step 2: the display core back from nothing, as the firmware had
+// it: power well 1, DPLL0 and CDCLK at the recorded rate (pcode told before
+// and after, WA 1183 kept: the sim counts a bad write otherwise), the
+// display buffer. Suspend takes it down again.
+TEST_F(Intel, ResumeBringsTheDisplayCoreBack) {
+    start();
+    ASSERT_EQ(0, on(screenful(3)));
+    frames(1);
+    const uint32_t cdclk = sim_reg(0x46000), dpll1 = sim_reg(0x6c058) & 0x3f;
+    ASSERT_EQ(0, xi_display_suspend(xdrm_test_device()));
+    EXPECT_FALSE(sim_core_on());
+    EXPECT_EQ(0u, sim_bad_writes());
+    sim_power_loss();
+    EXPECT_FALSE(sim_core_on());
+    ASSERT_EQ(0, xi_display_resume(xdrm_test_device())) << sim_log_line();
+    EXPECT_TRUE(sim_core_on());
+    EXPECT_EQ(cdclk & 0x0c0007ffu, sim_reg(0x46000) & 0x0c0007ffu);
+    EXPECT_EQ(0u, sim_reg(0x46000) & (1u << 19)) << "override off again";
+    EXPECT_EQ(dpll1 | 1u, sim_reg(0x6c058) & 0x3f);
+    EXPECT_EQ(1, sim_cdclk_level()) << "450 MHz needs level 1";
+    EXPECT_EQ(0x10u, sim_reg(0x46408) & 0x10u) << "PCH handshake";
+    EXPECT_EQ(0u, sim_bad_writes());
+    sim_reset();
+}
+
+// Already up (a resume with the display kept, or suspend refused late):
+// nothing to change, and pcode is not bothered.
+TEST_F(Intel, ResumeLeavesARunningCoreAlone) {
+    start();
+    const unsigned before = sim_writes();
+    ASSERT_EQ(0, xi_display_resume(xdrm_test_device()));
+    EXPECT_TRUE(sim_core_on());
+    EXPECT_EQ(-1, sim_cdclk_level());
+    EXPECT_LE(sim_writes() - before, 5u) << "deep sleep off, the PCH bit, the wells, DBUF";
+    EXPECT_EQ(0u, sim_bad_writes());
+}
+
+// pcode never ready: resume says so, and writes no clock.
+TEST_F(Intel, ResumeWithoutPcodeSaysWhy) {
+    start();
+    sim_power_loss();
+    sim_set_pcode(false);
+    EXPECT_EQ(EIO, xi_display_resume(xdrm_test_device()));
+    EXPECT_NE(nullptr, strstr(sim_log_line(), "display clock")) << sim_log_line();
+    EXPECT_EQ(0u, sim_reg(0x46010));
+    sim_set_pcode(true);
+    sim_reset();
 }
 
 TEST_F(Intel, DeepSleepOnlyToDc5IfSoAsked) {

@@ -161,6 +161,29 @@
 #define   XI_PW_REQ(i)		(2u << ((i) * 2))
 #define   XI_PW_REQS		0xaaaaaaaau
 #define   XI_PW_MISC_IO		0
+#define   XI_PW_1		14
+#define   XI_PW_STATE(i)	(1u << ((i) * 2))
+
+/* The display core (gen9): what suspend takes down and resume brings up. */
+#define XI_FUSE_STATUS		0x42000
+#define   XI_FUSE_PG(n)		(1u << (27 - (n)))	/* power gate n ready */
+#define XI_NDE_RSTWRN_OPT	0x46408
+#define   XI_PCH_HANDSHAKE	(1u << 4)
+#define XI_CDCLK_CTL		0x46000
+#define   XI_CDCLK_FREQ		(3u << 26 | 0x7ffu)	/* select, decimal */
+#define   XI_CDCLK_337_308	(2u << 26)
+#define   XI_CDCLK_OVERRIDE	(1u << 19)	/* WA 1183 */
+#define XI_LCPLL1_CTL		0x46010		/* DPLL0, behind CDCLK */
+#define   XI_LCPLL_ON		(1u << 31)
+#define   XI_LCPLL_LOCKED	(1u << 30)
+#define   XI_DPLL0_BITS		0x3fu		/* its part of DPLL_CTRL1 */
+#define   XI_DPLL0_OVERRIDE	(1u << 0)
+#define XI_DBUF_CTL		0x45008
+#define   XI_DBUF_ON		(1u << 31)
+#define   XI_DBUF_POWERED	(1u << 30)
+#define   XI_PCODE_CDCLK	0x7
+#define     XI_CDCLK_PREPARE	0x3
+#define     XI_CDCLK_READY	0x1
 #define   XI_PW_DDI_A_E		1
 #define   XI_PW_2		15
 

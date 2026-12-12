@@ -808,6 +808,190 @@ dc_off(struct xi *x)
 	dc_write(x, 0);
 }
 
+/* ── Suspend and resume: the display core ────────────────────────────── */
+
+static bool
+wait_bits(struct xi *x, uint32_t reg, uint32_t mask, uint32_t want,
+    unsigned us)
+{
+	unsigned i;
+
+	for (i = 0; i <= us / 10; i++) {
+		if ((rd(x, reg) & mask) == want)
+			return (true);
+		x->hw.delay_us(x->hw.arg, 10);
+	}
+	return ((rd(x, reg) & mask) == want);
+}
+
+/* pcode, before the display clock changes: until it is ready (3 ms). */
+static bool
+cdclk_prepare(struct xi *x)
+{
+	uint32_t v;
+	unsigned i;
+
+	for (i = 0; i < 30; i++) {
+		v = XI_CDCLK_PREPARE;
+		if (pcode_read(x, XI_PCODE_CDCLK, &v) &&
+		    (v & XI_CDCLK_READY) == XI_CDCLK_READY)
+			return (true);
+		x->hw.delay_us(x->hw.arg, 100);
+	}
+	return (false);
+}
+
+/* ...and after: the voltage the new clock needs. */
+static void
+cdclk_done(struct xi *x, uint32_t ctl)
+{
+	uint32_t khz = (ctl & 0x7ff) * 500 + 1000, level;
+
+	level = khz > 540000 ? 3 : khz > 450000 ? 2 : khz > 337500 ? 1 : 0;
+	(void)pcode_read(x, XI_PCODE_CDCLK, &level);
+}
+
+/*
+ * CDCLK at freq (select and decimal of CDCLK_CTL), DPLL0 on with dpll0
+ * (its bits of DPLL_CTRL1), or off with dpll0 0. As Linux's
+ * skl_set_cdclk, with WA 1183's override around DPLL0.
+ */
+static bool
+cdclk_set(struct xi *x, uint32_t freq, uint32_t dpll0)
+{
+	uint32_t ctl;
+	bool ok = true;
+
+	if (!cdclk_prepare(x))
+		return (false);
+	if (rd(x, XI_LCPLL1_CTL) & XI_LCPLL_ON) {
+		wr(x, XI_LCPLL1_CTL, rd(x, XI_LCPLL1_CTL) & ~XI_LCPLL_ON);
+		ok = wait_bits(x, XI_LCPLL1_CTL, XI_LCPLL_LOCKED, 0, 1000);
+	}
+	ctl = (rd(x, XI_CDCLK_CTL) & ~XI_CDCLK_FREQ) | freq;
+	wr(x, XI_CDCLK_CTL, ctl);
+	ctl |= XI_CDCLK_OVERRIDE;
+	wr(x, XI_CDCLK_CTL, ctl);
+	(void)rd(x, XI_CDCLK_CTL);
+	if (dpll0 != 0) {
+		wr(x, XI_DPLL_CTRL1, (rd(x, XI_DPLL_CTRL1) & ~XI_DPLL0_BITS) |
+		    dpll0 | XI_DPLL0_OVERRIDE);
+		(void)rd(x, XI_DPLL_CTRL1);
+		wr(x, XI_LCPLL1_CTL, rd(x, XI_LCPLL1_CTL) | XI_LCPLL_ON);
+		ok = wait_bits(x, XI_LCPLL1_CTL, XI_LCPLL_LOCKED,
+		    XI_LCPLL_LOCKED, 5000) && ok;
+	}
+	ctl &= ~XI_CDCLK_FREQ;
+	wr(x, XI_CDCLK_CTL, ctl);
+	ctl |= freq;
+	wr(x, XI_CDCLK_CTL, ctl);
+	ctl &= ~XI_CDCLK_OVERRIDE;
+	wr(x, XI_CDCLK_CTL, ctl);
+	(void)rd(x, XI_CDCLK_CTL);
+	cdclk_done(x, freq);
+	return (ok);
+}
+
+static uint32_t
+recorded(struct xi *x, uint32_t reg)
+{
+	uint32_t v = 0;
+
+	(void)xi_record_get(&x->rec, reg, &v);
+	return (v);
+}
+
+/*
+ * The display core from nothing, as Linux's skl_display_core_init: PCH
+ * handshake, power well 1 and misc IO, CDCLK as the firmware had it,
+ * the display buffer. Then the DMC needs its program again. NULL if all
+ * came up, else what did not.
+ */
+static const char *
+core_on(struct xi *x)
+{
+	const uint32_t freq = recorded(x, XI_CDCLK_CTL) & XI_CDCLK_FREQ;
+	const uint32_t dpll0 = recorded(x, XI_DPLL_CTRL1) & XI_DPLL0_BITS;
+
+	dc_write(x, 0);
+	x->dc.on = false;
+	wr(x, XI_NDE_RSTWRN_OPT, rd(x, XI_NDE_RSTWRN_OPT) |
+	    (recorded(x, XI_NDE_RSTWRN_OPT) & XI_PCH_HANDSHAKE));
+	if (!wait_bits(x, XI_FUSE_STATUS, XI_FUSE_PG(0), XI_FUSE_PG(0), 1000))
+		return ("power gate 0 not ready");
+	wr(x, XI_PWR_WELL_CTL2, (rd(x, XI_PWR_WELL_CTL2) & XI_PW_REQS) |
+	    XI_PW_REQ(XI_PW_1));
+	if (!wait_bits(x, XI_PWR_WELL_CTL2, XI_PW_STATE(XI_PW_1),
+	    XI_PW_STATE(XI_PW_1), 1000) ||
+	    !wait_bits(x, XI_FUSE_STATUS, XI_FUSE_PG(1), XI_FUSE_PG(1), 1000))
+		return ("no power well 1");
+	wr(x, XI_PWR_WELL_CTL2, (rd(x, XI_PWR_WELL_CTL2) & XI_PW_REQS) |
+	    XI_PW_REQ(XI_PW_MISC_IO));
+	if (!wait_bits(x, XI_PWR_WELL_CTL2, XI_PW_STATE(XI_PW_MISC_IO),
+	    XI_PW_STATE(XI_PW_MISC_IO), 1000))
+		return ("no misc IO power");
+	if (freq == 0 || dpll0 == 0)
+		return ("no display clock recorded");
+	if (!(rd(x, XI_LCPLL1_CTL) & XI_LCPLL_LOCKED) ||
+	    (rd(x, XI_CDCLK_CTL) & XI_CDCLK_FREQ) != freq ||
+	    (rd(x, XI_DPLL_CTRL1) & (XI_DPLL0_BITS & ~XI_DPLL0_OVERRIDE)) !=
+	    (dpll0 & ~XI_DPLL0_OVERRIDE)) {
+		if (!cdclk_set(x, freq, dpll0))
+			return ("the display clock did not start");
+	}
+	wr(x, XI_DBUF_CTL, rd(x, XI_DBUF_CTL) | XI_DBUF_ON);
+	(void)rd(x, XI_DBUF_CTL);
+	x->hw.delay_us(x->hw.arg, 10);
+	if (!(rd(x, XI_DBUF_CTL) & XI_DBUF_POWERED))
+		return ("no display buffer");
+	x->dc.tried = x->dc.loaded = false;	/* the DMC lost its program */
+	return (NULL);
+}
+
+/* ...and down, as skl_display_core_uninit (misc IO stays asked for). */
+static void
+core_off(struct xi *x)
+{
+
+	dc_off(x);
+	wr(x, XI_DBUF_CTL, rd(x, XI_DBUF_CTL) & ~XI_DBUF_ON);
+	(void)rd(x, XI_DBUF_CTL);
+	x->hw.delay_us(x->hw.arg, 10);
+	(void)cdclk_set(x, XI_CDCLK_337_308 | 46, 0);	/* 24 MHz, bypassed */
+	wr(x, XI_PWR_WELL_CTL2, rd(x, XI_PWR_WELL_CTL2) & XI_PW_REQS &
+	    ~XI_PW_REQ(XI_PW_1));
+	x->hw.delay_us(x->hw.arg, 10);
+}
+
+int
+xi_display_suspend(struct xdrm_device *dev)
+{
+	struct xi *x = dev->priv;
+
+	xdrm_lock_lock(dev->lock);
+	core_off(x);
+	xdrm_lock_unlock(dev->lock);
+	return (0);
+}
+
+int
+xi_display_resume(struct xdrm_device *dev)
+{
+	struct xi *x = dev->priv;
+	const char *why;
+	char line[96];
+
+	xdrm_lock_lock(dev->lock);
+	why = core_on(x);
+	xdrm_lock_unlock(dev->lock);
+	if (why == NULL)
+		return (0);
+	snprintf(line, sizeof(line), "resume: %s", why);
+	if (x->hw.log != NULL)
+		x->hw.log(x->hw.arg, line);
+	return (EIO);
+}
+
 /* Give the DMC its program, if it is to be had. */
 static void
 dmc_load(struct xi *x)

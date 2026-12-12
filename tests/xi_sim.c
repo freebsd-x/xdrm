@@ -43,6 +43,11 @@ static unsigned restores, writes, bad;
 static const void *dmc_img;	/* the DMC's program file given, or NULL */
 static size_t dmc_len;
 static unsigned dc_asked;
+/* The display core: power well 1 kept on by the DMC (as the firmware left
+ * it), pcode told a clock change is coming, the voltage it was told last. */
+static bool pw1_dmc, cd_prepared;
+static uint64_t pg0_at;		/* when power gate 0's fuses are in */
+static int cd_level;
 
 static void edid_reset(void);
 
@@ -108,6 +113,14 @@ sim_reset(void)
 	memset(ptes, 0, sizeof(ptes));
 	/* The firmware asks for misc IO and DDI A; power well 1 is the DMC's. */
 	regs[0x45400 / 4] = 0xa;
+	pw1_dmc = true;
+	pg0_at = 0;
+	cd_prepared = false;
+	cd_level = -1;
+	regs[0x46408 / 4] = 0x10;		/* PCH reset handshake */
+	regs[0x46000 / 4] = 898;		/* 450 MHz */
+	regs[0x46010 / 4] = 0x80000000;		/* DPLL0 on (8100) */
+	regs[0x45008 / 4] = 0x80000000;		/* display buffer on */
 	dmc_img = NULL;
 	dmc_len = 0;
 	dc_asked = 0;
@@ -174,6 +187,10 @@ sim_power_loss(void)
 {
 
 	memset(regs, 0, sizeof(regs));
+	pw1_dmc = false;
+	pg0_at = xdrm_test_now() + 50000;	/* fuses load after power-up */
+	cd_prepared = false;
+	cd_level = -1;
 	memset(&armed, 0, sizeof(armed));
 	shown = armed;
 	memset(&carmed, 0, sizeof(carmed));
@@ -455,7 +472,14 @@ well_states(void)
 	uint32_t req = regs[0x45400 / 4] | regs[0x45404 / 4] |
 	    regs[0x45408 / 4] | regs[0x4540c / 4];
 
-	return ((req & 0xaaaaaaaau) >> 1 | 1u << 28);
+	return ((req & 0xaaaaaaaau) >> 1 | (pw1_dmc ? 1u << 28 : 0));
+}
+
+static bool
+pw1_on(void)
+{
+
+	return ((well_states() & (1u << 28)) != 0);
 }
 
 static uint32_t
@@ -473,6 +497,16 @@ sim_rd(void *arg, uint32_t reg)
 		return (power_status());
 	if (reg >= 0x45400 && reg <= 0x4540c)
 		return ((regs[reg / 4] & 0xaaaaaaaau) | well_states());
+	if (reg == 0x42000)	/* fuses: downloaded, power gates 0, 1, 2 */
+		return (0x80000000u |
+		    (xdrm_test_now() >= pg0_at ? 1u << 27 : 0) | (pw1_on() ? 1u << 26 : 0) |
+		    (well_states() & (1u << 30) ? 1u << 25 : 0));
+	if (reg == 0x46010)	/* DPLL0 locks as soon as it is on */
+		return ((regs[reg / 4] & ~0x40000000u) |
+		    (regs[reg / 4] & 0x80000000) >> 1);
+	if (reg == 0x45008)	/* the display buffer has power when asked */
+		return ((regs[reg / 4] & ~0x40000000u) |
+		    (regs[reg / 4] & 0x80000000) >> 1);
 	if (reg == 0x7f008)
 		return ((regs[reg / 4] & ~0x40000000u) |
 		    (regs[reg / 4] & 0x80000000) >> 1);
@@ -523,7 +557,20 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		regs[reg / 4] = val;
 		if (!pcode_answers)
 			return;		/* busy for good */
-		if (val == (0x80000000u | 0x6) && regs[0x138128 / 4] < 2) {
+		if (val == (0x80000000u | 0x7)) {	/* display clock */
+			if (regs[0x138128 / 4] == 3) {
+				cd_prepared = true;
+				regs[0x138128 / 4] = 1;	/* ready */
+			} else if (regs[0x138128 / 4] <= 3) {
+				if (!cd_prepared)
+					bad++;	/* told after, not before */
+				cd_level = (int)regs[0x138128 / 4];
+				cd_prepared = false;
+			} else {
+				bad++;
+			}
+			regs[reg / 4] = 0;
+		} else if (val == (0x80000000u | 0x6) && regs[0x138128 / 4] < 2) {
 			unsigned s = regs[0x138128 / 4] * 4;
 
 			regs[0x138128 / 4] = (uint32_t)latency[s] |
@@ -558,9 +605,46 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		pokes++;
 		return;
 	case 0x45400: case 0x45404:
+		if ((val & 1u << 29) && !(sim_rd(NULL, 0x42000) & 1u << 27))
+			bad++;		/* power well 1 before power gate 0 */
 		regs[reg / 4] = val & 0xaaaaaaaau;
-		if (!(well_states() & (1u << 2)))
+		if (!(well_states() & (1u << 2)) &&
+		    regs[0x7f008 / 4] & 0x80000000)
 			bad++;		/* DDI A's lanes lost their power */
+		return;
+	case 0x46408:
+		regs[reg / 4] = val;
+		return;
+	case 0x46000: {		/* CDCLK_CTL */
+		const uint32_t f = 3u << 26 | 0x7ff;
+
+		if (!pw1_on())
+			bad++;
+		/* Its frequency changes only with pcode told, and only
+		 * under the override while DPLL0 runs (WA 1183). */
+		if ((val & f) != (regs[reg / 4] & f) &&
+		    (!cd_prepared || (regs[0x46010 / 4] & 0x80000000 &&
+		    !(regs[reg / 4] & val & 1u << 19))))
+			bad++;
+		regs[reg / 4] = val;
+		return;
+	}
+	case 0x46010:		/* LCPLL1_CTL: DPLL0 */
+		if (!pw1_on() || ((val ^ regs[reg / 4]) & 0x80000000 &&
+		    !cd_prepared))
+			bad++;
+		regs[reg / 4] = val & ~0x40000000u;
+		return;
+	case 0x6c058:		/* DPLL_CTRL1: DPLL0's part not while it runs */
+		if (!pw1_on() || ((val ^ regs[reg / 4]) & 0x3f &&
+		    regs[0x46010 / 4] & 0x80000000))
+			bad++;
+		regs[reg / 4] = val;
+		return;
+	case 0x45008:		/* DBUF_CTL */
+		if (!pw1_on() || !(regs[0x46010 / 4] & 0x80000000))
+			bad++;		/* no power, or no clock */
+		regs[reg / 4] = val & ~0x40000000u;
 		return;
 	case 0x45504:
 		/* Deep sleep only with power well 2 off, a program, and PSR. */
@@ -877,3 +961,7 @@ sim_last_vblank(void)
 	(void)vblanks(&start);
 	return (start);
 }
+
+bool sim_core_on(void) { return (pw1_on() && (sim_rd(NULL, 0x46010) & 1u << 30) &&
+    (sim_rd(NULL, 0x45008) & 1u << 30)); }
+int sim_cdclk_level(void) { return (cd_level); }

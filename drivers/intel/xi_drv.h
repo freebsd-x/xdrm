@@ -53,6 +53,13 @@ void xi_dc_status(struct xdrm_device *dev, char *buf, size_t len);
 /* No deep sleep while the GPU is awake, nor for a little after. Does
  * not sleep: for xi_hw.gpu_awake. */
 void xi_dc_gpu(struct xdrm_device *dev, bool awake);
+/*
+ * Suspend (the display about to lose its power) and resume (it had none):
+ * 0, or EIO if it did not come back (the log says why). For now the display
+ * core only: power well 1, its clock, its buffer (docs/suspend.md).
+ */
+int xi_display_suspend(struct xdrm_device *dev);
+int xi_display_resume(struct xdrm_device *dev);
 
 /*
  * Build the device around the screen the firmware lit; the picture

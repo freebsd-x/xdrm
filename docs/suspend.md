@@ -48,8 +48,13 @@ run.sh desktop.
 
 ## Steps
 
-1. Record the firmware's registers at takeover; sim power loss.
-2. Display core init and uninit.
+1. Record the firmware's registers at takeover; sim power loss. (Done.)
+2. Display core init and uninit: xi_display_suspend/resume (not yet
+   called by the OS glue: suspend stays refused until step 4). (Done.)
+   CDCLK and DPLL0 go back to the recorded rate; pcode is told before
+   (prepare, until ready) and after (the voltage level); WA 1183's
+   override is held around the change. The sim refuses each of these
+   out of order, and power gate 0's fuses arrive late after power-up.
 3. Port, transcoder and pipe from the record; panel on and link training
    from cold.
 4. Suspend/resume methods wired up; GT resume.
