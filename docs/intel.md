@@ -24,8 +24,7 @@ Native Intel display driver, no LinuxKPI. First target: Kaby Lake-R UHD 620
    again when it lights. Then clocks, watermarks, hotplug, external screens
    over HDMI and DP.
 
-5. **Power** (watermarks and PSR1 work on hardware; deep sleep written,
-   simulated): every watermark level worked out from the memory latencies
+5. **Power** (watermarks, PSR1 and deep sleep work on hardware): every watermark level worked out from the memory latencies
    the firmware reports (`drivers/intel/xi_wm.c`, Intel's formulas), for the
    plane and the cursor, so that memory may sleep while the screen is lit;
    the firmware's, patched, if it does not answer. PSR1 (on unless
@@ -33,8 +32,8 @@ Native Intel display driver, no LinuxKPI. First target: Kaby Lake-R UHD 620
    the panel keeps its picture by itself after 6 idle frames; flips, the
    cursor and DIRTYFB wake it through CURSURFLIVE; off for the console and
    in the dark, and while any watermark level is off (workaround 1136).
-   `dev.drmn.0.psr` says how it is. Deep sleep (off unless
-   `hw.xdrm_intel.dc=6`, or 5): Intel's DMC program, read by our own
+   `dev.drmn.0.psr` says how it is. Deep sleep (up to DC6
+   unless `hw.xdrm_intel.dc=5`, or 0 for none; DC5 seen on hardware): Intel's DMC program, read by our own
    `drivers/intel/xi_dmc.c` from gpu-firmware-intel-kmod's module through
    firmware(9), is given to the DMC when PSR first goes on; power well 2
    goes off (nothing here needs it) and the DMC may take the display to DC5

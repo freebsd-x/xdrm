@@ -309,9 +309,9 @@ xi_dmc_get(struct xi_softc *sc, struct xi_hw *hw)
 {
 	const char *name = pci_get_device(sc->self) >> 8 == 0x19 ?
 	    "i915_skl_dmc_ver1_27_bin" : "i915_kbl_dmc_ver1_04_bin";
-	int dc = 0;
+	int dc = 6;
 
-	/* Not yet tried on enough machines to be the default. */
+	/* Up to DC6 unless hw.xdrm_intel.dc says less (0: none). */
 	TUNABLE_INT_FETCH("hw.xdrm_intel.dc", &dc);
 	if (dc <= 0)
 		return;

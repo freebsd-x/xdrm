@@ -5,7 +5,7 @@
 #   run.sh keep     the same, and leave the driver loaded for a desktop
 #   run.sh keep paneloff   ...and let it turn a dark panel's power off
 #   run.sh show nopsr  (or keep nopsr, desktop nopsr) without panel self refresh
-#   run.sh show dc     (or desktop dc; dc5 for DC5 only) with deep sleep in it
+#   run.sh show nodc   (or desktop nodc; dc5 for DC5 only) without deep sleep
 #   run.sh gpu      set up the render engine too, and try it
 #   run.sh gpuhang  ...and hang it on purpose: does it recover?
 #   run.sh vk       the render engine, and Vulkan on it
@@ -40,7 +40,7 @@ kenv -q -u hw.xdrm_intel.psr > /dev/null 2>&1
 kenv -q -u hw.xdrm_intel.dc > /dev/null 2>&1
 [ "${2:-}" = paneloff ] && run kenv hw.xdrm_intel.panel_off=1
 [ "${2:-}" = nopsr ] && run kenv hw.xdrm_intel.psr=0
-[ "${2:-}" = dc ] && run kenv hw.xdrm_intel.dc=6
+[ "${2:-}" = nodc ] && run kenv hw.xdrm_intel.dc=0
 [ "${2:-}" = dc5 ] && run kenv hw.xdrm_intel.dc=5
 [ "${1:-}" = gpu ] && run kenv hw.xdrm_intel.gt=1
 case "${1:-}" in vk|desktop) VK=1 ;; *) VK= ;; esac
