@@ -1105,6 +1105,22 @@ TEST_F(Intel, NoDeepSleepWhileTheGpuIsAwake) {
     xi_dc_gpu(xdrm_test_device(), false);  // and the end, held
 }
 
+// For suspend tests: the simulated power loss leaves nothing on the screen
+// and the display's registers at zero; resume has to bring it all back.
+TEST_F(Intel, PowerLossLeavesTheScreenDark) {
+    start();
+    ASSERT_EQ(0, on(screenful(3)));
+    frames(1);
+    ASSERT_NE(0u, sim_surface());
+    sim_power_loss();
+    frames(1);
+    EXPECT_EQ(0u, sim_surface());
+    EXPECT_EQ(0u, sim_pixel(10, 10));
+    EXPECT_EQ(0u, sim_reg(0x6f400)) << "transcoder off";
+    EXPECT_EQ(0u, sim_reg(0x46010)) << "no display clock";
+    sim_reset();  // (no resume yet: the firmware's state back, for the driver to go)
+}
+
 TEST_F(Intel, DeepSleepOnlyToDc5IfSoAsked) {
     std::vector<uint8_t> file = dmcFile();
     sim_set_psr(1, 0);

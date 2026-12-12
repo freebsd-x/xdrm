@@ -25,6 +25,7 @@ extern "C" {
 void sim_reset(void);		/* a panel lit by the firmware */
 /* ...with a half-size picture scaled up to it, few buffers, low watermark. */
 void sim_reset_scaled(void);
+void sim_power_loss(void);	/* suspend to RAM: registers lost */
 int sim_create(const char **why);	/* xi_create, for xdrm_test_open() */
 uint32_t sim_reg(uint32_t reg);
 void sim_set_reg(uint32_t reg, uint32_t val);

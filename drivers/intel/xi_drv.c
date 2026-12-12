@@ -63,6 +63,7 @@ struct slot {
 struct xi {
 	struct xi_hw hw;
 	struct xi_pipe p;	/* as the firmware left it */
+	struct xi_record rec;	/* its registers, for resume */
 	unsigned pipe;
 	struct {
 		uint32_t ctl, stride, pos, size, offset, surf;
@@ -1502,6 +1503,7 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	x->hw = *hw;
 	x->p = st.pipe[pipe];
 	x->pipe = pipe;
+	xi_record_take(hw->rd, hw->arg, &x->p, pipe, &x->rec);
 	x->line_ps = (uint64_t)x->p.htotal * 1000000000ull / x->p.dotclock_khz;
 	read_latency(x);
 	x->fw.ctl = rd(x, XI_PLANE_CTL(pipe));

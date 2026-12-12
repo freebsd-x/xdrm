@@ -193,3 +193,67 @@ TEST(XiReadout, AllOffAndAllOnesSurvive) {
 }
 
 }  // namespace
+
+// For resume: what the firmware set, in the order it goes back, read
+// without writing. Literal offsets again.
+TEST(XiRecord, KeepsWhatTheFirmwareSetInOrder) {
+    Regs r = edpPanel();
+    r.v[0x46000] = 0x0000038d;                       // CDCLK_CTL
+    r.v[0x46010] = 0xc0000000;                       // LCPLL1 on, locked
+    r.v[0x45008] = 0xc0000000;                       // DBUF on
+    r.v[0xc7208] = 0x40000000 | 2000;
+    r.v[0xc8254] = 0x1d4c0fa0;
+    for (uint32_t i = 0; i < 20; i++) r.v[0x64e00 + i * 4] = 0xa000 + i;
+    r.v[0x64000] = 0x80000012;
+    r.v[0x6f410] = 0x21;
+    xi_state st = r.readout();
+    xi_record rec;
+    r.read.clear();
+    xi_record_take(Regs::rd, &r, &st.pipe[0], 0, &rec);
+    ASSERT_LE(rec.n, unsigned(XI_RECORD_MAX));
+    EXPECT_EQ(rec.n, r.read.size()) << "each register once";
+    for (unsigned i = 0; i < rec.n; i++)
+        EXPECT_EQ(r.v.count(rec.reg[i]) ? r.v[rec.reg[i]] : 0u, rec.val[i]) << std::hex << rec.reg[i];
+    auto at = [&](uint32_t reg) {
+        for (unsigned i = 0; i < rec.n; i++) if (rec.reg[i] == reg) return int(i);
+        return -1;
+    };
+    for (uint32_t reg : {0x46408u, 0x46010u, 0x6c058u, 0x46000u, 0x45008u, 0x6c05cu, 0xc7208u, 0xc720cu,
+                         0xc7210u, 0xc8254u, 0xc8250u, 0x64e00u, 0x64e4cu, 0x64000u, 0x6f000u, 0x6f004u,
+                         0x6f008u, 0x6f00cu, 0x6f010u, 0x6f014u, 0x6f028u, 0x6f030u, 0x6f034u, 0x6f040u,
+                         0x6f044u, 0x6f410u, 0x6f400u, 0x7f008u, 0x6001cu})
+        EXPECT_GE(at(reg), 0) << std::hex << reg;
+    // The clock before what runs on it; the port and timings before the
+    // transcoder is turned on; the transcoder before the pipe.
+    EXPECT_LT(at(0x46010), at(0x46000));
+    EXPECT_LT(at(0x6c058), at(0x46000));
+    EXPECT_LT(at(0x46000), at(0x45008));
+    EXPECT_LT(at(0x64e4c), at(0x64000));
+    EXPECT_LT(at(0x64000), at(0x6f400));
+    EXPECT_LT(at(0x6f044), at(0x6f400));
+    EXPECT_LT(at(0x6f400), at(0x7f008));
+    EXPECT_LT(at(0x7f008), at(0x6001c));
+    uint32_t v = 0;
+    EXPECT_TRUE(xi_record_get(&rec, 0xc8254, &v));
+    EXPECT_EQ(0x1d4c0fa0u, v);
+    EXPECT_FALSE(xi_record_get(&rec, 0x70180, &v)) << "planes are the driver's";
+    for (uint32_t reg : r.read) EXPECT_NE(0x70180u, reg);
+}
+
+// A panel on another transcoder and pipe: its own registers.
+TEST(XiRecord, FollowsTheTranscoderAndPipe) {
+    Regs r;
+    xi_pipe p{};
+    p.trans = 1;
+    p.port = 2;
+    xi_record rec;
+    xi_record_take(Regs::rd, &r, &p, 1, &rec);
+    uint32_t v;
+    EXPECT_TRUE(xi_record_get(&rec, 0x61000, &v)) << "transcoder B's H total";
+    EXPECT_TRUE(xi_record_get(&rec, 0x71008, &v)) << "its TRANSCONF";
+    EXPECT_TRUE(xi_record_get(&rec, 0x6101c, &v)) << "pipe B's size";
+    EXPECT_TRUE(xi_record_get(&rec, 0x64ec0, &v)) << "port C's buffer levels";
+    EXPECT_TRUE(xi_record_get(&rec, 0x64200, &v)) << "port C's buffer";
+    EXPECT_FALSE(xi_record_get(&rec, 0x6f000, &v));
+}
+

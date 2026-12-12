@@ -1,0 +1,56 @@
+# Suspend and resume (xdrm_intel)
+
+Today `xi_suspend` refuses (EOPNOTSUPP), so the machine can't sleep while
+the driver is loaded. The driver only ever took over the picture the
+firmware lit; after S3 the display has no power, and on resume the
+firmware does not light it again. Resume therefore has to bring the
+display up from nothing.
+
+## Approach: replay what the firmware set
+
+The firmware already worked out the panel's clock, link, timings and
+power sequencing. At takeover the driver records those registers; on
+resume it writes them back in the order Linux's i915 (MIT) brings a
+gen9 display up, then trains the link and shows the last frame. Nothing
+is computed, so this covers exactly the configuration the firmware lit
+(one eDP panel on port A), which is all the driver takes over anyway.
+
+## Suspend
+
+1. No new GPU work; wait for the queue to drain.
+2. Deep sleep and PSR off; backlight off, panel off (PPS), link off.
+3. Interrupts off; GT parked (as at detach, without freeing anything).
+
+## Resume (gen9, after Linux's skl_display_core_init and modeset)
+
+1. Display core: DC off; PCH reset handshake; power well 1 and misc IO;
+   CDCLK (DPLL0, then CDCLK_CTL, with pcode told before and after);
+   DBUF power.
+2. DMC program again (S3 loses it).
+3. Panel power sequencer and backlight PWM registers as recorded.
+4. Port A: DDI buffer translations, DPLL_CTRL1/2 for its clock.
+5. Transcoder EDP timings, M/N, TRANS_DDI_FUNC_CTL, PIPECONF, PIPESRC,
+   panel fitter; planes as last shown.
+6. Panel power on, link training (xi_link: pattern 1, then 2/3), then
+   transcoder and pipe on; backlight as it was.
+7. Watermarks, PSR and deep sleep re-evaluated as after any change.
+8. GT: workarounds, golden state, engines, RC6, clock, interrupts, and
+   the GGTT entries rewritten; contexts restore from memory.
+
+## Testing
+
+The simulator gets a "power loss": every display and GT register back
+to zero (or its reset value), then resume must leave each recorded
+register as the firmware had it and the picture showing, in the right
+order (the sim refuses e.g. a transcoder before its clock). On hardware:
+`zzz` over SSH, wake with the power button, then the same checks as
+run.sh desktop.
+
+## Steps
+
+1. Record the firmware's registers at takeover; sim power loss.
+2. Display core init and uninit.
+3. Port, transcoder and pipe from the record; panel on and link training
+   from cold.
+4. Suspend/resume methods wired up; GT resume.
+5. Hardware: suspend with the console, then with the desktop.

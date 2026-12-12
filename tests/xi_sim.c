@@ -163,6 +163,28 @@ sim_reset(void)
 	edid_reset();
 }
 
+/*
+ * Suspend to RAM: the display and GPU lose their registers (all back to
+ * zero), and whatever the planes showed. The GGTT's entries (in memory
+ * kept refreshing) and the panel's EDID stay; so do the files and settings
+ * given (DMC program, latencies), which are the firmware's.
+ */
+void
+sim_power_loss(void)
+{
+
+	memset(regs, 0, sizeof(regs));
+	memset(&armed, 0, sizeof(armed));
+	shown = armed;
+	memset(&carmed, 0, sizeof(carmed));
+	cshown = carmed;
+	memset(&ps_armed, 0, sizeof(ps_armed));
+	ps_shown = ps_armed;
+	src_shown = 0;
+	buf_shown = 0;
+	psr_asked = false;
+}
+
 void
 sim_reset_scaled(void)
 {

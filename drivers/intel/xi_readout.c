@@ -212,3 +212,70 @@ xi_takeover_blocker(const struct xi_pipe *p)
 		return ("framebuffer compression is on");
 	return (NULL);
 }
+
+/* ── For resume ──────────────────────────────────────────────────────── */
+
+#define DDI_BUF_TRANS(port)	(0x64e00u + (uint32_t)(port) * 0x60)
+#define DDI_BUF_TRANS_WORDS	20	/* 10 levels, two words each */
+
+static void
+take(struct xi_record *r, xi_read_fn rd, void *arg, uint32_t reg)
+{
+
+	if (r->n < XI_RECORD_MAX) {
+		r->reg[r->n] = reg;
+		r->val[r->n] = rd(arg, reg);
+		r->n++;
+	}
+}
+
+void
+xi_record_take(xi_read_fn rd, void *arg, const struct xi_pipe *p,
+    unsigned pipe, struct xi_record *r)
+{
+	static const uint32_t core[] = {
+		0x46408,	/* NDE_RSTWRN_OPT: PCH reset handshake */
+		0x46010,	/* LCPLL1_CTL: DPLL0, behind CDCLK */
+		XI_DPLL_CTRL1,	/* DPLL0's link rate too (eDP's clock) */
+		0x46000,	/* CDCLK_CTL */
+		0x45008,	/* DBUF_CTL */
+		XI_DPLL_CTRL2,	/* which DPLL clocks which port */
+		XI_PP_ON_DELAYS, XI_PP_OFF_DELAYS,
+		0xc7210,	/* PP_DIVISOR */
+		XI_PWM_CTL2, XI_PWM_CTL1,
+	};
+	static const uint32_t timing[] = {	/* the transcoder's */
+		0x60000, 0x60004, 0x60008,	/* H total, blank, sync */
+		0x6000c, 0x60010, 0x60014,	/* V total, blank, sync */
+		0x60028,			/* V sync shift */
+		0x60030, 0x60034,		/* data M/N */
+		0x60040, 0x60044,		/* link M/N */
+		0x60410,			/* MSA misc */
+		0x60400,			/* DDI function */
+		0x70008,			/* TRANSCONF */
+	};
+	unsigned i;
+
+	r->n = 0;
+	for (i = 0; i < sizeof(core) / sizeof(core[0]); i++)
+		take(r, rd, arg, core[i]);
+	for (i = 0; i < DDI_BUF_TRANS_WORDS; i++)
+		take(r, rd, arg, DDI_BUF_TRANS(p->port) + i * 4);
+	take(r, rd, arg, XI_DDI_BUF_CTL(p->port));
+	for (i = 0; i < sizeof(timing) / sizeof(timing[0]); i++)
+		take(r, rd, arg, XI_TRANS(p->trans, timing[i]));
+	take(r, rd, arg, XI_PIPESRC(pipe));
+}
+
+bool
+xi_record_get(const struct xi_record *r, uint32_t reg, uint32_t *val)
+{
+	unsigned i;
+
+	for (i = 0; i < r->n; i++)
+		if (r->reg[i] == reg) {
+			*val = r->val[i];
+			return (true);
+		}
+	return (false);
+}

@@ -55,6 +55,24 @@ struct xi_state {
 };
 
 void xi_readout(xi_read_fn rd, void *arg, struct xi_state *st);
+
+/*
+ * What the firmware set for the pipe it lit, register by register, to set
+ * again after the display lost its power (suspend): the display core's
+ * clocks, the panel's power sequencer and backlight, port A's buffers and
+ * clock, the transcoder's timings, the pipe's size. In the order they are
+ * to be written back. Planes, watermarks, PSR and deep sleep are not in it:
+ * the driver sets those itself.
+ */
+#define XI_RECORD_MAX	64
+struct xi_record {
+	unsigned n;
+	uint32_t reg[XI_RECORD_MAX], val[XI_RECORD_MAX];
+};
+void xi_record_take(xi_read_fn rd, void *arg, const struct xi_pipe *p,
+    unsigned pipe, struct xi_record *r);
+/* Its value for reg; false if reg is not in it. */
+bool xi_record_get(const struct xi_record *r, uint32_t reg, uint32_t *val);
 /*
  * Can the driver take this pipe over as it is (keep the mode, replace only
  * the picture)? NULL if so, else the reason it cannot.
