@@ -19,6 +19,15 @@ extern "C" {
 int xi_gem_attach(struct xdrm_device *dev, struct xi_gt *gt, unsigned chip,
     unsigned rev);
 
+/*
+ * Suspend: wait for the batches asked for to be run, then suspend the GPU,
+ * and take no more until resume (ioctls that would wait meanwhile). The
+ * same thread is to call both. Nothing if dev has no GPU. Resume: EIO if
+ * the GPU did not come back (batches then fail).
+ */
+void xi_gem_suspend(struct xdrm_device *dev);
+int xi_gem_resume(struct xdrm_device *dev);
+
 #ifdef __cplusplus
 }
 #endif

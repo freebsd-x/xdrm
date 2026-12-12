@@ -217,6 +217,23 @@ bind(struct xi *x, struct slot *slots, unsigned nslots, uint32_t base,
 	return (addr);
 }
 
+/* After a power loss the GGTT may be the firmware's again: ours back in it. */
+static void
+slots_back(struct xi *x, struct slot *slots, unsigned nslots, uint32_t base,
+    uint32_t slot_size)
+{
+	size_t i;
+	unsigned n;
+
+	for (n = 0; n < nslots; n++)
+		for (i = 0; slots[n].gem != NULL && i < slots[n].pages; i++)
+			x->hw.wr64(x->hw.arg, XI_GGTT_PTE(base + n * slot_size +
+			    (uint32_t)i * 4096), xdrm_mem_paddr(
+			    xdrm_gem_mem(slots[n].gem), i) | XI_PTE_PRESENT);
+	wr(x, XI_GFX_FLSH, 1);
+	(void)rd(x, XI_GFX_FLSH);
+}
+
 /* ── Timing ──────────────────────────────────────────────────────────── */
 
 static uint64_t
@@ -1617,6 +1634,8 @@ xi_display_resume(struct xdrm_device *dev)
 		why = "the panel's power wells do not come on";
 	if (why == NULL) {
 		replay(x);
+		slots_back(x, x->surf, SURF_SLOTS, SLOTS_BASE, SURF_SLOT_SIZE);
+		slots_back(x, x->cur, CUR_SLOTS, CUR_BASE, CUR_SLOT_SIZE);
 		/* (Suspend left PSR, the light and cursor off, the panel
 		 * asleep.) */
 		x->watching = false;	/* (the replay put the firmware's IMR back) */

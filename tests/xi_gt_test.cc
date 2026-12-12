@@ -601,6 +601,83 @@ TEST_F(Gt, SetsUpTheEngine) {
     EXPECT_EQ(0xfffffeffu, gpu_reg(0x20a8));  // of its interrupts, one
 }
 
+// Suspend, the power lost (the GGTT the firmware's again, too), resume: the
+// same contexts run on, new ones too, set up as at the start, with
+// interrupts, and the GPU sleeps when idle again.
+TEST_F(Gt, ComesBackAfterThePowerWasLost) {
+    ASSERT_EQ(0, start());
+    {
+        User u(gt), v(gt, kVa + 0x100000);
+        u.store(kVa + 4096, 1);
+        ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+        for (bool ggtt : {true, false}) {
+            xi_gt_suspend(gt);
+            EXPECT_EQ(0u, gpu_reg(0x44200)) << "interrupts off";
+            EXPECT_EQ(0u, gpu_reg(0x2080)) << "its page let go of";
+            gpu_power_loss(ggtt);
+            xdrm_test_advance(1'000'000'000);
+            ASSERT_EQ(0, xi_gt_resume(gt)) << gpu_log();
+            EXPECT_EQ(0x00030907u, gpu_reg(0x40e0)) << "PAT";
+            EXPECT_EQ(0x09u, gpu_reg(0xc800)) << "MOCS";
+            EXPECT_EQ(0x00300010u, gpu_reg(0xb020)) << "workarounds";
+            EXPECT_EQ(0x8000u, gpu_reg(0x229c) & 0x8000) << "run lists";
+            EXPECT_EQ(0xfffffeffu, gpu_reg(0x44304)) << "its interrupt";
+            EXPECT_EQ(0x88040000u, gpu_reg(0xa090)) << "sleep";
+            for (uint32_t i = 0; i < 5; i++) {
+                const unsigned irqs = gpu_irqs();
+                u.store(kVa + 4096, 10 + i);
+                ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100)) << gpu_log();
+                EXPECT_EQ(10 + i, u.p[1024]);
+                EXPECT_GT(gpu_irqs(), irqs);
+                v.store(kVa + 0x100000 + 4096, 20 + i);
+                ASSERT_EQ(0, xi_ctx_run(v.ctx, kVa + 0x100000, 100));
+                EXPECT_EQ(20 + i, v.p[1024]);
+            }
+            User w(gt, kVa + 0x200000);
+            w.store(kVa + 0x200000 + 4096, 7);
+            ASSERT_EQ(0, xi_ctx_run(w.ctx, kVa + 0x200000, 100));
+            EXPECT_EQ(7u, w.p[1024]);
+            xdrm_test_advance(10'000'000);
+            EXPECT_EQ(0u, (gpu_reg(0x130044) | gpu_reg(0xd84) | gpu_reg(0xd88)) & 1)
+                << "asleep when idle";
+        }
+    }
+    stop();
+    EXPECT_EQ(before, xdrm_test_allocations());
+}
+
+// Suspended while asleep, and resumed without the power going: as well.
+TEST_F(Gt, SuspendWhileAsleep) {
+    ASSERT_EQ(0, start());
+    User u(gt);
+    u.store(kVa + 4096, 1);
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    xdrm_test_advance(100'000'000);
+    ASSERT_EQ(0u, gpu_reg(0x130044) & 1);
+    xi_gt_suspend(gt);
+    ASSERT_EQ(0, xi_gt_resume(gt));
+    u.store(kVa + 4096, 2);
+    ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+    EXPECT_EQ(2u, u.p[1024]);
+}
+
+// It does not wake up after resume: lost, and says so; nothing runs.
+TEST_F(Gt, DoesNotComeBack) {
+    ASSERT_EQ(0, start());
+    {
+        User u(gt);
+        xi_gt_suspend(gt);
+        gpu_power_loss(true);
+        gpu_set_mode(GPU_ASLEEP);
+        EXPECT_EQ(EIO, xi_gt_resume(gt));
+        EXPECT_TRUE(xi_gt_lost(gt));
+        EXPECT_NE(nullptr, strstr(gpu_log(), "resume")) << gpu_log();
+        u.store(kVa + 4096, 1);
+        EXPECT_NE(0, xi_ctx_run(u.ctx, kVa, 100));
+    }
+    gpu_set_mode(GPU_OK);
+}
+
 // What the machine's UHD 620 says of itself: one slice, 3 x 8 EUs, all on.
 TEST_F(Gt, AsksForAllEus) {
     ASSERT_EQ(0, start());

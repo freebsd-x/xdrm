@@ -1134,12 +1134,13 @@ struct Resume : Intel {
         Intel::SetUp();
         sim_set_panel_off(true);
     }
-    void suspendAndResume(bool lose = true) {
+    void suspendAndResume(bool lose = true, bool ggtt = false) {
         ASSERT_EQ(0, xi_display_suspend(xdrm_test_device())) << sim_log_line();
         EXPECT_FALSE(sim_panel_has_power());
         EXPECT_FALSE(sim_core_on());
         EXPECT_EQ(0u, sim_bad_writes());
         if (lose) sim_power_loss();
+        if (ggtt) sim_lose_ggtt();
         frames(30);
         ASSERT_EQ(0, xi_display_resume(xdrm_test_device())) << sim_log_line();
     }
@@ -1173,8 +1174,8 @@ TEST_F(Resume, TheClientsPictureComesBack) {
     ASSERT_EQ(0, flip(e));
     ASSERT_TRUE(waitFlip());
     EXPECT_EQ(0x66u, sim_pixel(300, 300));
-    // And again: nothing left over from the first time.
-    suspendAndResume();
+    // And again, the GGTT lost too: nothing left over from the first time.
+    suspendAndResume(true, true);
     frames(1);
     EXPECT_EQ(0x66u, sim_pixel(300, 300));
     EXPECT_EQ(0u, sim_bad_writes());

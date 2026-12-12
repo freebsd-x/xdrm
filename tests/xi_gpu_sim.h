@@ -28,6 +28,7 @@ enum { GPU_OK, GPU_ASLEEP, GPU_NO_RESET, GPU_ONLY_FULL_RESET, GPU_DEAF,
 
 void gpu_reset(int mode);
 void gpu_set_mode(int mode);
+void gpu_power_loss(bool ggtt);	/* suspend to RAM; ggtt: that too */
 void gpu_hw(struct xi_hw *hw);		/* an xi_hw that drives it */
 int gpu_attach(void);	/* to the test's device */
 void gpu_set_gem_limit(uint64_t bytes);

@@ -700,6 +700,34 @@ gpu_reset(int how)
 	regs[0x23a0 / 4] = 7;
 }
 
+/*
+ * Suspend to RAM: the registers are lost (but what the firmware sets at
+ * boot, which it sets again on resume), the engine and its interrupts with
+ * them. Memory stays. ggtt: the GGTT is the firmware's again, too.
+ */
+void
+gpu_power_loss(bool ggtt)
+{
+	const uint32_t fuses = regs[FUSES / 4], rp = regs[0x145998 / 4];
+	const uint32_t rc6a = regs[0xa008 / 4], rc6b = regs[0xa024 / 4];
+	unsigned i;
+
+	memset(regs, 0, sizeof(regs));
+	if (ggtt)
+		for (i = 0; i < NPTES; i++)
+			ptes[i] = 0xdead0001;
+	regs[0x8504 / 4] = 1;
+	regs[0x145998 / 4] = rp;
+	regs[0xa008 / 4] = rc6a;
+	regs[0xa024 / 4] = rc6b;
+	regs[0x4440c / 4] = regs[0xc400c / 4] = 1;
+	regs[FUSES / 4] = fuses;
+	regs[0x23a0 / 4] = 7;
+	hung = reset_ready = in_irq = pending = false;
+	elsp_n = ntlb = 0;
+	asleep_since = 0;
+}
+
 int
 gpu_attach(void)
 {

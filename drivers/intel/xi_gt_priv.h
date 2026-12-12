@@ -20,6 +20,7 @@ struct xi_buf {
 	uint64_t *old;		/* the GGTT entries there before */
 	unsigned pages;
 	uint32_t ggtt;
+	struct xi_buf *next;	/* all of them: for resume */
 };
 
 struct xi_gt {
@@ -29,6 +30,8 @@ struct xi_gt {
 	uint32_t ggtt_used[XI_GT_PAGES / 32];
 	struct xdrm_mem *scratch[XI_VM_LEVELS];
 	uint64_t scratch_pte[XI_VM_LEVELS];
+	struct xi_buf *bufs;	/* in the GGTT, from buf_alloc */
+	bool suspended;		/* its power may go: see xi_gt_suspend */
 	struct xi_buf status;	/* the engine's page */
 	struct xi_buf wa;	/* page 0: run at a context switch; 1: scratch */
 	unsigned wa_len;	/* bytes of page 0 */

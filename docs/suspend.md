@@ -70,5 +70,17 @@ run.sh desktop.
    settings and PSR, and now refuses port A on without its power well,
    the backlight PWM on before the panel's power, and timings, levels or
    power timing written while what they belong to runs.
-4. Suspend/resume methods wired up; GT resume.
+4. Suspend/resume methods wired up; GT resume. (Done.) xi_freebsd.c's
+   suspend stops the GPU's work (xi_gem_suspend: the queue run out, then
+   gpu->lock held until resume, so no ioctl gets in), then the display;
+   if the display refuses, the GPU is resumed and the refusal returned.
+   Resume: the display, then the GPU. xi_gt_resume sets the engine up as
+   at the start (reset, workarounds, PAT, MOCS, interrupts, sleep and
+   clock) and writes its buffers' GGTT entries back, from a list of them;
+   the display rewrites its slots' too: after S3 the GGTT may be the
+   firmware's again. A GPU that does not wake is lost (no 3D), the
+   screen still comes back. The PCI bus restores config space and MSI.
+   Open: the firmware's own picture (the console) is mapped by entries
+   the firmware wrote, not kept; if S3 loses the GGTT, the console needs
+   them back too. Step 5 will tell.
 5. Hardware: suspend with the console, then with the desktop.

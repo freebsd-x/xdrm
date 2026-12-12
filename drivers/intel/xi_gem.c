@@ -40,6 +40,8 @@ struct gpu {
 	TAILQ_HEAD(, binding) going;
 	struct xdrm_worker *worker;
 	STAILQ_HEAD(, job) jobs;	/* dev->lock */
+	bool running;		/* one of them, now; dev->lock */
+	bool suspending;	/* waits for them to be run; dev->lock */
 };
 
 struct job {
@@ -697,9 +699,11 @@ run_jobs(void *arg)
 	xdrm_lock_lock(dev->lock);
 	while ((j = STAILQ_FIRST(&gpu->jobs)) != NULL) {
 		STAILQ_REMOVE_HEAD(&gpu->jobs, link);
+		gpu->running = true;
 		xdrm_lock_unlock(dev->lock);
 		error = xi_ctx_run(j->c->ctx, j->start, BATCH_MS);
 		xdrm_lock_lock(dev->lock);
+		gpu->running = false;
 		if (error != 0)
 			j->c->hung = true;
 		/* Hung or not: nobody is to wait forever. */
@@ -707,6 +711,8 @@ run_jobs(void *arg)
 		xdrm_wakeup(&dev->syncobjs);
 		xdrm_free(j);
 	}
+	if (gpu->suspending)
+		xdrm_wakeup(&gpu->jobs);
 	xdrm_lock_unlock(dev->lock);
 }
 
@@ -1155,6 +1161,40 @@ static const struct xdrm_gpu xi_gpu = {
 	.scanout = gem_scanout,
 	.destroy = gem_destroy,
 };
+
+/*
+ * gpu->lock is held from suspend to resume: every ioctl here takes it
+ * first, so none runs meanwhile; the thread runs what was queued before.
+ */
+void
+xi_gem_suspend(struct xdrm_device *dev)
+{
+	struct gpu *gpu = dev->gpu_priv;
+
+	if (gpu == NULL)
+		return;
+	xdrm_lock_lock(gpu->lock);
+	xdrm_lock_lock(dev->lock);
+	gpu->suspending = true;
+	while (!STAILQ_EMPTY(&gpu->jobs) || gpu->running)
+		(void)xdrm_sleep(&gpu->jobs, dev->lock, 0, false);
+	gpu->suspending = false;
+	xdrm_lock_unlock(dev->lock);
+	xi_gt_suspend(gpu->gt);
+}
+
+int
+xi_gem_resume(struct xdrm_device *dev)
+{
+	struct gpu *gpu = dev->gpu_priv;
+	int error;
+
+	if (gpu == NULL)
+		return (0);
+	error = xi_gt_resume(gpu->gt);
+	xdrm_lock_unlock(gpu->lock);
+	return (error);
+}
 
 int
 xi_gem_attach(struct xdrm_device *dev, struct xi_gt *gt, unsigned chip,

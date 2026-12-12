@@ -208,6 +208,15 @@ sim_power_loss(void)
 	unlit = xdrm_test_now();
 }
 
+/* ...and the GGTT is not ours any more either (the firmware's picture, the
+ * sim's own, stays). */
+void
+sim_lose_ggtt(void)
+{
+
+	memset(ptes, 0, sizeof(ptes));
+}
+
 void
 sim_reset_scaled(void)
 {

@@ -18,6 +18,11 @@
 #include "xi_gpu_sim.h"
 #include "xi_sim.h"
 
+extern "C" {  // xi_gem.h, which is not for C++ with libdrm's headers
+void xi_gem_suspend(struct xdrm_device*);
+int xi_gem_resume(struct xdrm_device*);
+}
+
 namespace {
 
 constexpr uint64_t kPinned = EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS;
@@ -204,6 +209,27 @@ TEST_F(Gem, InTheOrderTheyCame) {
     ASSERT_EQ(0, exec({at(x, kB), at(a2, kA)}));
     EXPECT_EQ(ran + 4, gpu_batches());
     xdrm_test_close(other);
+}
+
+// Suspend runs what was asked for first, then lets the power go; after
+// resume (the GPU's registers and GGTT gone meanwhile), batches run again.
+TEST_F(Gem, SuspendRunsWhatWasAskedForFirst) {
+    const Buf batch = make(4096), out = make(4096);
+    xdrm_test_hold_workers(true);
+    for (uint32_t i = 1; i <= 3; i++) {
+        store(batch, kB + 4 * i, 10 + i, 64 * i);
+        ASSERT_EQ(0, exec({at(out, kB), at(batch, kA)}, 0, -1, 0, 64 * i));
+    }
+    const unsigned ran = gpu_batches();
+    xi_gem_suspend(xdrm_test_device());
+    EXPECT_EQ(ran + 3, gpu_batches());
+    for (uint32_t i = 1; i <= 3; i++) EXPECT_EQ(10 + i, out.p[i]);
+    gpu_power_loss(true);
+    ASSERT_EQ(0, xi_gem_resume(xdrm_test_device())) << gpu_log();
+    store(batch, kB, 42);
+    ASSERT_EQ(0, exec({at(out, kB), at(batch, kA)}));
+    EXPECT_TRUE(xdrm_test_work());
+    EXPECT_EQ(42u, out.p[0]);
 }
 
 // It goes when the GPU is done with it, not before; and what comes to its

@@ -500,12 +500,42 @@ xi_detach(device_t dev)
 	return (0);
 }
 
+/*
+ * The machine goes to sleep (S3): the GPU's work first, then the display.
+ * Refused if the display could not be brought back (the log says why). The
+ * PCI bus keeps and restores our config space, MSI included.
+ */
 static int
 xi_suspend(device_t dev)
 {
+	struct xi_softc *sc = device_get_softc(dev);
+	int error;
 
-	(void)dev;
-	return (EOPNOTSUPP);	/* nothing could set the mode again */
+	if (sc->dev == NULL)
+		return (0);
+	if (sc->gt != NULL)
+		xi_gem_suspend(sc->dev);
+	error = xi_display_suspend(sc->dev);
+	if (error != 0 && sc->gt != NULL)
+		(void)xi_gem_resume(sc->dev);
+	return (error);
+}
+
+static int
+xi_resume(device_t dev)
+{
+	struct xi_softc *sc = device_get_softc(dev);
+	int error;
+
+	if (sc->dev == NULL)
+		return (0);
+	error = xi_display_resume(sc->dev);
+	if (error != 0)
+		device_printf(dev, "the screen did not come back (%d)\n",
+		    error);
+	if (sc->gt != NULL && xi_gem_resume(sc->dev) != 0)
+		device_printf(dev, "the GPU did not come back: no 3D\n");
+	return (0);
 }
 
 static int
@@ -544,6 +574,7 @@ static device_method_t xi_methods[] = {
 	DEVMETHOD(device_attach, xi_attach),
 	DEVMETHOD(device_detach, xi_detach),
 	DEVMETHOD(device_suspend, xi_suspend),
+	DEVMETHOD(device_resume, xi_resume),
 	DEVMETHOD(backlight_get_status, xi_light_get),
 	DEVMETHOD(backlight_update_status, xi_light_set),
 	DEVMETHOD(backlight_get_info, xi_light_info),

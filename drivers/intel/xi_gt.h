@@ -29,6 +29,14 @@ void xi_gt_destroy(struct xi_gt *gt);	/* its contexts and VMs first */
  */
 bool xi_gt_irq(const struct xi_hw *hw);
 
+/*
+ * Suspend: its power may go, nothing being run (the caller sees to that,
+ * and runs nothing until resume). Resume: set up again, as it was. EIO:
+ * it is lost.
+ */
+void xi_gt_suspend(struct xi_gt *gt);
+int xi_gt_resume(struct xi_gt *gt);
+
 /* It cannot be stopped: memory it was ever given must not be freed. */
 bool xi_gt_lost(const struct xi_gt *gt);
 

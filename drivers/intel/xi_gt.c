@@ -145,8 +145,15 @@ buf_free(struct xi_gt *gt, struct xi_buf *b)
 {
 	unsigned i, p;
 
+	struct xi_buf **at;
+
 	if (b->mem == NULL || gt->lost)
 		return;		/* lost: the GPU may be using it */
+	for (at = &gt->bufs; *at != NULL; at = &(*at)->next)
+		if (*at == b) {
+			*at = b->next;
+			break;
+		}
 	p = (b->ggtt - gt->ggtt_start) / 4096;
 	for (i = 0; i < b->pages; i++) {
 		gt->ggtt_used[(p + i) / 32] &= ~XI_BIT((p + i) % 32);
@@ -190,7 +197,23 @@ buf_alloc(struct xi_gt *gt, struct xi_buf *b, unsigned pages)
 		    xdrm_mem_paddr(b->mem, i) | XI_PTE_PRESENT);
 	}
 	ggtt_flush(gt);
+	b->next = gt->bufs;
+	gt->bufs = b;
 	return (0);
+}
+
+/* After a power loss the GGTT may be the firmware's again: ours back. */
+static void
+bufs_back(struct xi_gt *gt)
+{
+	const struct xi_buf *b;
+	unsigned i;
+
+	for (b = gt->bufs; b != NULL; b = b->next)
+		for (i = 0; i < b->pages; i++)
+			gt->hw.wr64(gt->hw.arg, XI_GGTT_PTE(b->ggtt + i * 4096),
+			    xdrm_mem_paddr(b->mem, i) | XI_PTE_PRESENT);
+	ggtt_flush(gt);
 }
 
 /* ── Commands ────────────────────────────────────────────────────────── */
@@ -884,6 +907,64 @@ xi_gt_destroy(struct xi_gt *gt)
 		xi_vm_scratch_fini(gt);
 	xdrm_free(gt->image);
 	xdrm_free(gt);
+}
+
+/*
+ * Its power is about to go (suspend). Nothing may be running: the caller
+ * has seen to that. Awake, interrupts and sleep off, its page let go of;
+ * then let go. (Resume resets the engine.) Contexts, VMs and buffers stay.
+ */
+void
+xi_gt_suspend(struct xi_gt *gt)
+{
+
+	if (gt->suspended || gt->lost)
+		return;
+	(void)power_up(gt);		/* no idle timer meanwhile */
+	irq_stop(gt);
+	if (gt->may_sleep) {
+		wr(gt, XI_PG_ENABLE, 0);
+		wr(gt, XI_RC_CONTROL, 0);
+		wr(gt, XI_RC_STATE, 0);
+	}
+	wr(gt, XI_HWS_PGA, 0);
+	let_sleep(gt);
+	gt->suspended = true;
+}
+
+/*
+ * Its power came back with nothing in its registers, maybe the firmware's
+ * GGTT: set it up again as at the start, with what it had. 0, or EIO and
+ * then lost.
+ */
+int
+xi_gt_resume(struct xi_gt *gt)
+{
+	unsigned i;
+
+	if (!gt->suspended)
+		return (gt->lost ? EIO : 0);
+	gt->suspended = false;
+	for (i = 0; i < XDRM_ARRAY_SIZE(fw); i++)
+		wr(gt, fw[i].reg, XI_CLEAR(0xffff));
+	if (!wake(gt)) {
+		say(gt, "resume: the GPU does not wake up");
+		gt->lost = true;	/* nothing runs on it, set up or not */
+		let_sleep(gt);
+		xdrm_lock_lock(gt->idle_lock);
+		gt->awake = false;	/* (to wake first, to be let go of) */
+		gt->users--;		/* xi_gt_suspend's */
+		xdrm_lock_unlock(gt->idle_lock);
+		return (EIO);
+	}
+	bufs_back(gt);
+	if (!engine_reset(gt))
+		return (EIO);		/* (lost, and said) */
+	all_init(gt);
+	irq_start(gt);
+	power_setup(gt);
+	power_done(gt);			/* xi_gt_suspend's */
+	return (0);
 }
 
 bool

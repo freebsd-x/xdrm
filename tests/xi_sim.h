@@ -26,6 +26,7 @@ void sim_reset(void);		/* a panel lit by the firmware */
 /* ...with a half-size picture scaled up to it, few buffers, low watermark. */
 void sim_reset_scaled(void);
 void sim_power_loss(void);	/* suspend to RAM: registers lost */
+void sim_lose_ggtt(void);	/* and the GGTT's entries */
 /* The display core runs: power well 1, DPLL0 locked, the display buffer. */
 bool sim_core_on(void);
 int sim_cdclk_level(void);	/* the voltage pcode was told; -1 none since reset */
