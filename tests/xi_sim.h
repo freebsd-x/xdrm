@@ -47,6 +47,11 @@ void sim_set_hw_cursor(bool on);
 /* The firmware's memory latencies for the watermarks, us; or no answer. */
 void sim_set_latency(const uint8_t us[8]);
 void sim_set_pcode(bool answers);
+/* The panel's PSR (DPCD 0x070, 0x071); what it was told; PSR exits asked. */
+void sim_set_psr(uint8_t version, uint8_t caps);
+uint8_t sim_dpcd(uint32_t addr);
+unsigned sim_pokes(void);
+void sim_ask_psr(bool on);  /* hw.xdrm_intel.psr */
 /* The panel's real speed differs from what the registers say by this. */
 void sim_set_drift_ppm(int ppm);
 uint32_t sim_pixel(uint32_t x, uint32_t y);	/* on the screen now */

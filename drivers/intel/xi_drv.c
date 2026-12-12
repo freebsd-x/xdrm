@@ -78,6 +78,14 @@ struct xi {
 	bool wm_set;		/* the plane's are, for wm_mod */
 	uint64_t wm_mod;
 	unsigned wm_levels;	/* the plane's levels on */
+	unsigned cur_levels;	/* the cursor's */
+	struct {
+		bool can;	/* the panel does PSR1 */
+		unsigned setup_us;	/* it needs before it takes over */
+		unsigned sync;	/* frames it needs to catch up */
+		bool on;	/* both ends have it on */
+		const char *why;	/* why not, if not */
+	} psr;
 	bool cursor_ready;	/* it has display buffer space */
 	bool cursor_on;
 	bool watching;		/* underruns stay in IIR */
@@ -646,6 +654,8 @@ cursor_make_space(struct xi *x)
 		wm_plane(x, 256, DRM_FORMAT_MOD_LINEAR, &cp);
 		if (xi_wm_levels(&cp, x->lat,
 		    XI_BUF_END(c) - XI_BUF_START(c) + 1, lv) > 0) {
+			x->cur_levels = xi_wm_levels(&cp, x->lat,
+			    XI_BUF_END(c) - XI_BUF_START(c) + 1, lv);
 			for (l = 0; l < XI_WM_LEVELS; l++)
 				wr(x, XI_CUR_WM(pipe, l), xi_wm_reg(&lv[l]));
 			wr(x, XI_CUR_WM_TRANS(pipe), 0);
@@ -735,6 +745,128 @@ show_cursor(struct xi *x)
 	x->cursor_on = true;
 }
 
+/* ── Panel self refresh ───────────────────────────────────────────────── */
+
+/*
+ * With nothing new for some frames the panel shows its own copy of the
+ * picture, and the link and the display's memory reads rest. Anything new
+ * ends it: a flip or a cursor move, through CURSURFLIVE (other register
+ * writes are masked, as Linux does on gen9). As Linux's intel_psr.c sets
+ * it up for gen9, with its safest wake-up times: there is no VBT here.
+ */
+static const char *
+psr_blocker(struct xi *x)
+{
+	uint64_t vblank_ps;
+
+	if (!x->hw.psr)
+		return ("not asked for (hw.xdrm_intel.psr=1)");
+	if (!x->psr.can)
+		return ("the panel cannot");
+	if (x->p.trans != XI_TRANS_EDP || x->p.interlaced)
+		return ("not the eDP panel");
+	/* Workaround 1136: not while any watermark level is off. */
+	if (!x->lat_ok || x->wm_levels != XI_WM_NLEVELS ||
+	    (x->cursor != NULL && x->cur_levels != XI_WM_NLEVELS))
+		return ("watermark levels are off");
+	/* It sets up in vblank, and memory must wake in it with room to fill. */
+	vblank_ps = (uint64_t)(x->p.vtotal - x->p.vdisplay) * x->line_ps;
+	if ((uint64_t)x->psr.setup_us * 1000000 > vblank_ps - x->line_ps)
+		return ("vblank too short for the panel");
+	if ((uint64_t)x->lat[XI_WM_NLEVELS - 1] * 1000000 +
+	    16 * x->line_ps > vblank_ps)
+		return ("vblank too short for memory");
+	return (NULL);
+}
+
+/* Something new to show: out of self refresh. */
+static void
+psr_poke(struct xi *x)
+{
+
+	if (x->psr.on)
+		wr(x, XI_CURSURFLIVE(x->pipe), 0);
+}
+
+static void
+psr_on(struct xi *x)
+{
+	struct xi_aux aux;
+	uint8_t v;
+	unsigned idle = x->psr.sync + 1 > 6 ? x->psr.sync + 1 : 6;
+
+	if (x->psr.on || (x->psr.why = psr_blocker(x)) != NULL)
+		return;
+	xi_aux_init(&aux, &x->hw, 0);
+	v = 0x04;		/* CRC checks; the link may go off */
+	if (xi_dpcd_write(&aux, 0x170, &v, 1) != 0)
+		goto fail;
+	v |= 0x01;
+	if (xi_dpcd_write(&aux, 0x170, &v, 1) != 0)
+		goto fail;
+	v = 1;			/* D0 */
+	(void)xi_dpcd_write(&aux, 0x600, &v, 1);
+	wr(x, XI_PSR_DEBUG, XI_PSR_MASK_HPD | XI_PSR_MASK_MEMUP |
+	    XI_PSR_MASK_LPSP | XI_PSR_MASK_MAX_SLEEP | XI_PSR_MASK_REG_WRITE);
+	wr(x, XI_PSR_CTL(XI_TRANS_EDP), (rd(x, XI_PSR_CTL(XI_TRANS_EDP)) & XI_PSR_RESTORE_CTX) |
+	    XI_PSR_ENABLE | XI_PSR_MAX_SLEEP(0x1f) | XI_PSR_TP1_2500US |
+	    XI_PSR_TP2_2500US | XI_PSR_CRC | XI_PSR_IDLE_FRAMES(idle > 15 ?
+	    15 : idle));
+	x->psr.on = true;
+	return;
+fail:
+	x->psr.why = "the panel did not take it";
+	v = 0;
+	(void)xi_dpcd_write(&aux, 0x170, &v, 1);
+}
+
+static void
+psr_off(struct xi *x)
+{
+	struct xi_aux aux;
+	uint8_t v = 0;
+	int i;
+
+	if (!x->psr.on)
+		return;
+	x->psr.on = false;
+	wr(x, XI_PSR_CTL(XI_TRANS_EDP), rd(x, XI_PSR_CTL(XI_TRANS_EDP)) & ~XI_PSR_ENABLE);
+	/* Until the link is back and the source shows frames again. */
+	for (i = 0; i < 200 && XI_PSR_STATE(rd(x, XI_PSR_STATUS)) != 0; i++)
+		x->hw.delay_us(x->hw.arg, 1000);
+	xi_aux_init(&aux, &x->hw, 0);
+	(void)xi_dpcd_write(&aux, 0x170, &v, 1);
+}
+
+void
+xi_psr_status(struct xdrm_device *dev, char *buf, size_t len)
+{
+	struct xi *x = dev->priv;
+
+	xdrm_lock_lock(dev->lock);
+	if (x->psr.on)
+		snprintf(buf, len, "on, state %u, %u in self refresh",
+		    XI_PSR_STATE(rd(x, XI_PSR_STATUS)),
+		    rd(x, XI_PSR_PERF_CNT) & 0xffffff);
+	else
+		snprintf(buf, len, "off: %s", x->psr.why != NULL ? x->psr.why :
+		    (x->psr.why = psr_blocker(x)) != NULL ? x->psr.why :
+		    "nothing shown yet");
+	xdrm_lock_unlock(dev->lock);
+}
+
+static void
+xi_dirty(struct xdrm_device *dev, struct xdrm_framebuffer *fb,
+    const struct drm_clip_rect *clips, unsigned n)
+{
+	struct xi *x = dev->priv;
+
+	(void)fb;
+	(void)clips;
+	(void)n;
+	psr_poke(x);		/* (dev->lock held) */
+}
+
 /* In the dark: stop everything behind the light too. */
 static void
 sleep_panel(struct xi *x)
@@ -769,6 +901,7 @@ show_firmware(struct xi *x)
 
 	if (!x->showing)
 		return;
+	psr_off(x);		/* the console writes to its picture */
 	x->showing = false;
 	wake_panel(x);
 	hide_cursor(x);
@@ -896,6 +1029,7 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 	if (dev->master == NULL)
 		return;		/* the screen is the console's */
 	if (cs->enable && !cs->active && x->showing && x->light.ours) {
+		psr_off(x);
 		light_off(x);
 		sleep_panel(x);
 		return;
@@ -905,6 +1039,7 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 		return;
 	}
 	first = !x->showing;
+	psr_poke(x);		/* waking takes a while: start now */
 	count_underruns(x);
 	watch_underruns(x);
 	/* What changed in the dark was not shown. */
@@ -924,6 +1059,12 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 		wait_frame(x);
 		light_on(x);
 	}
+	/* What it shows now, the hardware needs told of; and PSR may change. */
+	psr_poke(x);
+	if (psr_blocker(x) != NULL)
+		psr_off(x);
+	else
+		psr_on(x);
 }
 
 static void
@@ -969,6 +1110,7 @@ static const struct xdrm_driver xi_driver = {
 	.atomic_commit = xi_commit,
 	.master_changed = xi_master,
 	.vblank_elapsed = xi_vblank_elapsed,
+	.dirty = xi_dirty,
 	.release = xi_release,
 };
 
@@ -1011,6 +1153,20 @@ ask_panel(struct xi *x, struct xdrm_device *dev, struct xdrm_connector *conn)
 			x->hw.log(x->hw.arg, "the panel does not answer");
 		return;
 	}
+	{
+		/* PSR: 0x070 version, 0x071 setup time; 0x2009 frames to resync. */
+		static const unsigned setup[8] = { 330, 275, 220, 165, 110, 55,
+		    0, 330 };
+		uint8_t psr[2], sync = 0;
+
+		if (xi_dpcd_read(&aux, 0x070, psr, sizeof(psr)) == 0 &&
+		    psr[0] != 0) {
+			x->psr.can = true;
+			x->psr.setup_us = setup[psr[1] >> 1 & 7];
+			if (xi_dpcd_read(&aux, 0x2009, &sync, 1) == 0)
+				x->psr.sync = sync & 15;
+		}
+	}
 	len = xi_edid_read(&aux, edid, sizeof(edid));
 	if (len > 0) {
 		xdrm_edid_name(edid, name, sizeof(name));
@@ -1018,9 +1174,10 @@ ask_panel(struct xi *x, struct xdrm_device *dev, struct xdrm_connector *conn)
 	}
 	/* A panel may instead pick its rate from a table: shown as 0. */
 	snprintf(line, sizeof(line), "panel %s, %ux%u mm, DP %u.%u, "
-	    "link %u of %u lanes at %u of %u MHz", name, conn->mm_width,
+	    "link %u of %u lanes at %u of %u MHz, %s", name, conn->mm_width,
 	    conn->mm_height, caps[0] >> 4, caps[0] & 15, link[1] & 31,
-	    caps[2] & 31, link[0] * 270u, caps[1] * 270u);
+	    caps[2] & 31, link[0] * 270u, caps[1] * 270u,
+	    x->psr.can ? "self refresh" : "no self refresh");
 	if (x->hw.log != NULL)
 		x->hw.log(x->hw.arg, line);
 }

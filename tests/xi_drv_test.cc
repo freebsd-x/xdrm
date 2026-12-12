@@ -19,6 +19,7 @@ extern "C" {  // xi_drv.h, which is not for C++ with libdrm's headers
 int xi_brightness(struct xdrm_device*);
 int xi_set_brightness(struct xdrm_device*, unsigned percent);
 unsigned xi_underruns(struct xdrm_device*);
+void xi_psr_status(struct xdrm_device*, char*, size_t);
 }
 
 namespace {
@@ -568,7 +569,8 @@ TEST_F(Intel, AsksThePanelWhatItIs) {
         EXPECT_EQ(std::string(reinterpret_cast<char*>(sim_edid()), 256), read()) << mode;
         EXPECT_EQ(std::pair(309, 174), size());
         EXPECT_STREQ("panel AUO B140HAN04.0, 309x174 mm, DP 1.2, "
-                     "link 2 of 2 lanes at 2700 of 2700 MHz", sim_log_line());
+                     "link 2 of 2 lanes at 2700 of 2700 MHz, no self refresh",
+                     sim_log_line());
         again();
     }
     // Nothing to be had: the display works all the same, and soon.
@@ -882,6 +884,94 @@ TEST_F(Intel, NoMemoryLatencies) {
     frames(1);
     EXPECT_NE(0u, sim_reg(0x70240) & 0x80000000);
     for (int l = 1; l < 8; l++) EXPECT_EQ(0u, sim_reg(0x70240 + l * 4) & 0x80000000) << l;
+}
+
+std::string psrStatus() {
+    char buf[96] = "";
+    xi_psr_status(xdrm_test_device(), buf, sizeof(buf));
+    return buf;
+}
+
+// Panel self refresh: both ends on once the screen shows ours; anything new
+// (a flip, the cursor, a dirty framebuffer) wakes it; off for the console.
+TEST_F(Intel, PanelSelfRefresh) {
+    sim_set_psr(1, 4 << 1);  // PSR1, 110 us to set up
+    sim_ask_psr(true);
+    start();
+    EXPECT_NE(std::string::npos, std::string(sim_log_line()).find(", self refresh"))
+        << sim_log_line();
+    EXPECT_EQ(0u, sim_reg(0x6f800) & 0x80000000) << "not before it shows ours";
+    Dumb a = screenful(1), b = screenful(2);
+    ASSERT_EQ(0, on(a));
+    frames(1);
+    EXPECT_EQ(5u, sim_dpcd(0x170)) << "on, with CRC checks, the link may go off";
+    const uint32_t ctl = sim_reg(0x6f800);
+    EXPECT_NE(0u, ctl & 0x80000000);
+    EXPECT_EQ(6u, ctl & 15) << "idle frames";
+    EXPECT_NE(0u, ctl & (1u << 10)) << "CRC";
+    // Only CURSURFLIVE wakes it: HPD, memory up, LPSP, max sleep, register writes masked.
+    EXPECT_EQ(0x1e010000u, sim_reg(0x6f860));
+    EXPECT_EQ(0, psrStatus().find("on")) << psrStatus();
+    unsigned p = sim_pokes();
+    ASSERT_EQ(0, flip(b));
+    ASSERT_TRUE(waitFlip());
+    EXPECT_GT(sim_pokes(), p) << "a flip wakes it";
+    Dumb c = dumb(64, 64, 0xff00ff00, DRM_FORMAT_ARGB8888);
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc, c.handle, 64, 64));
+    p = sim_pokes();
+    ASSERT_EQ(0, drmModeMoveCursor(fd, crtc, 10, 10));
+    EXPECT_GT(sim_pokes(), p) << "so does the cursor";
+    p = sim_pokes();
+    EXPECT_EQ(0, drmModeDirtyFB(fd, b.fb, nullptr, 0));
+    EXPECT_GT(sim_pokes(), p) << "and drawing into what is shown";
+    // The console draws into its picture with nobody to tell: PSR off.
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+    EXPECT_EQ(0u, sim_reg(0x6f800) & 0x80000000);
+    EXPECT_EQ(0u, sim_dpcd(0x170));
+    ASSERT_EQ(0, on(a));
+    EXPECT_NE(0u, sim_reg(0x6f800) & 0x80000000) << "and on again";
+    // Dark: off.
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+    EXPECT_EQ(0u, sim_reg(0x6f800) & 0x80000000);
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
+    frames(2);
+    EXPECT_NE(0u, sim_reg(0x6f800) & 0x80000000);
+}
+
+TEST_F(Intel, NoSelfRefreshUnlessAskedAndAble) {
+    sim_set_psr(1, 0);
+    start();  // not asked
+    ASSERT_EQ(0, on(screenful(1)));
+    EXPECT_EQ(0u, sim_reg(0x6f800));
+    EXPECT_EQ(0u, sim_dpcd(0x170));
+    EXPECT_NE(std::string::npos, psrStatus().find("not asked")) << psrStatus();
+    xdrm_test_close(fd);
+    fd = -1;
+    xdrm_test_destroy_device();
+    created = false;
+    sim_reset();
+    sim_ask_psr(true);  // asked, but the panel cannot
+    start();
+    EXPECT_NE(std::string::npos, std::string(sim_log_line()).find("no self refresh"));
+    ASSERT_EQ(0, on(screenful(1)));
+    EXPECT_EQ(0u, sim_reg(0x6f800));
+    EXPECT_NE(std::string::npos, psrStatus().find("cannot")) << psrStatus();
+}
+
+// Workaround 1136: not with watermark levels off.
+TEST_F(Intel, NoSelfRefreshWithWatermarksOff) {
+    sim_set_psr(1, 0);
+    sim_ask_psr(true);
+    sim_set_reg(0x7027c, 79u << 16);  // too small for deep levels of Y tiles
+    start();
+    Dumb d = screenful(0);
+    ASSERT_EQ(0, on(d));
+    EXPECT_NE(0u, sim_reg(0x6f800) & 0x80000000) << "linear fits: on";
+    uint32_t yfb = 0;
+    ASSERT_EQ(0, addTiled(fd, d, SIM_W, SIM_H, SIM_W * 4, I915_FORMAT_MOD_Y_TILED, &yfb));
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, yfb, 0, 0, &conn, 1, &mode));
+    EXPECT_EQ(0u, sim_reg(0x6f800) & 0x80000000) << psrStatus();
+    EXPECT_NE(std::string::npos, psrStatus().find("watermark")) << psrStatus();
 }
 
 TEST_F(Intel, CountsUnderruns) {

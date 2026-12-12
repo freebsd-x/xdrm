@@ -289,6 +289,16 @@ xi_sysctl_underruns(SYSCTL_HANDLER_ARGS)
 }
 
 static int
+xi_sysctl_psr(SYSCTL_HANDLER_ARGS)
+{
+	struct xi_softc *sc = arg1;
+	char buf[96];
+
+	xi_psr_status(sc->dev, buf, sizeof(buf));
+	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
+}
+
+static int
 xi_attach(device_t dev)
 {
 	struct xi_softc *sc = device_get_softc(dev);
@@ -349,6 +359,7 @@ xi_attach(device_t dev)
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.backlight", &hw.pch_pwm);
 	/* Not yet tried on enough machines to be the default. */
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.panel_off", &hw.panel_off);
+	TUNABLE_BOOL_FETCH("hw.xdrm_intel.psr", &hw.psr);
 	error = xi_create(&hw, &sc->dev, &why);
 	if (error != 0) {
 		device_printf(dev, "cannot take over the screen: %s\n",
@@ -377,6 +388,10 @@ xi_attach(device_t dev)
 	    "underruns", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
 	    0, xi_sysctl_underruns, "IU",
 	    "times the display was seen to run out of data");
+	SYSCTL_ADD_PROC(&sc->sysctls,
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "psr", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    xi_sysctl_psr, "A", "panel self refresh");
 	/* Batches run in the order they are asked for, whoever asks. */
 	if (sc->gt != NULL)
 		SYSCTL_ADD_INT(&sc->sysctls,

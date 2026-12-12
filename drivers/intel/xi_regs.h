@@ -104,6 +104,25 @@
 #define XI_WM_LEVELS		8
 #define XI_PLANE_WM(p, l)	(XI_PIPE(p, 0x70240) + (uint32_t)(l) * 4)
 #define XI_PLANE_WM_TRANS(p)	XI_PIPE(p, 0x70268)
+/* Panel self refresh (PSR1), on the eDP transcoder. */
+#define   XI_PSR_ENABLE		(1u << 31)
+#define   XI_PSR_RESTORE_CTX	(1u << 29)	/* the hardware's own */
+#define   XI_PSR_MAX_SLEEP(n)	((uint32_t)(n) << 20)
+#define   XI_PSR_CRC		(1u << 10)
+#define   XI_PSR_TP2_2500US	(2u << 8)
+#define   XI_PSR_TP1_2500US	(2u << 4)
+#define   XI_PSR_IDLE_FRAMES(n)	((uint32_t)(n))
+#define XI_PSR_STATUS		0x6f840
+#define   XI_PSR_STATE(v)	((v) >> 29)	/* 0: idle */
+#define XI_PSR_PERF_CNT		0x6f844
+#define XI_PSR_DEBUG		0x6f860
+#define   XI_PSR_MASK_MAX_SLEEP	(1u << 28)
+#define   XI_PSR_MASK_LPSP	(1u << 27)
+#define   XI_PSR_MASK_MEMUP	(1u << 26)
+#define   XI_PSR_MASK_HPD	(1u << 25)
+#define   XI_PSR_MASK_REG_WRITE	(1u << 16)
+/* Written: the screen has news, and PSR ends (display workaround 0884). */
+#define XI_CURSURFLIVE(p)	XI_PIPE(p, 0x700ac)
 #define XI_DISP_ARB_CTL2	0x45004
 #define   XI_IPC_ENABLE		(1u << 3)
 /* The firmware's mailbox (pcode): memory latencies for the watermarks. */

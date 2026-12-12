@@ -22,6 +22,8 @@ static uint32_t regs[0x180000 / 4];
 /* The firmware's memory latencies (pcode), us, levels 0-7; and whether it answers. */
 static uint8_t latency[8];
 static bool pcode_answers;
+static unsigned pokes;
+static bool psr_asked;		/* CURSURFLIVE writes: PSR exits */
 static uint64_t ptes[NPTES];
 
 struct plane {
@@ -149,6 +151,8 @@ sim_reset(void)
 		memcpy(latency, kbl, sizeof(latency));
 	}
 	pcode_answers = true;
+	pokes = 0;
+	psr_asked = false;
 	edid_reset();
 }
 
@@ -335,6 +339,14 @@ aux_message(const uint8_t *m, unsigned len, uint8_t *r)
 			    dpcd[addr + i] : 0;
 		return (n + 1);
 	case 8:
+		/* PSR's: whenever; with the source's PSR off to turn it off. */
+		if ((addr == 0x170 || addr == 0x600) && n == 1 && len == 5) {
+			if (addr == 0x170 && !(m[4] & 1) &&
+			    regs[0x6f800 / 4] & 0x80000000)
+				bad++;
+			dpcd[addr] = m[4];
+			return (1);
+		}
 		if (!panel_off || len != 4 + n ||
 		    !((addr >= 0x100 && addr + n <= 0x116) ||
 		    (addr == 0x600 && n == 1)))
@@ -489,6 +501,18 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 	case 0x70268: case 0x70168:
 		regs[reg / 4] = val;
 		return;
+	case 0x6f860:
+		regs[reg / 4] = val;
+		return;
+	case 0x6f800:
+		/* On only once the panel has it on. */
+		if (val & 0x80000000 && !(dpcd[0x170] & 1))
+			bad++;
+		regs[reg / 4] = val;
+		return;
+	case 0x700ac:
+		pokes++;
+		return;
 	case 0x7019c:
 		regs[reg / 4] = val;
 		if (val & 0x3ffff || (regs[0x70180 / 4] & 0x80000000 &&
@@ -641,6 +665,7 @@ sim_create(const char **why)
 	hw.log = sim_log;
 	hw.pch_pwm = true;
 	hw.panel_off = panel_off;
+	hw.psr = psr_asked;
 	error = xi_create(&hw, &dev, why);
 	xdrm_test_set_device(error == 0 ? dev : NULL);
 	return (error);
@@ -765,6 +790,10 @@ void sim_set_ggtt_size(uint64_t bytes) { ggtt_size = bytes; }
 void sim_set_hw_cursor(bool on) { hw_cursor = on; }
 void sim_set_latency(const uint8_t us[8]) { memcpy(latency, us, sizeof(latency)); }
 void sim_set_pcode(bool answers) { pcode_answers = answers; }
+void sim_set_psr(uint8_t version, uint8_t caps) { dpcd[0x070] = version; dpcd[0x071] = caps; }
+uint8_t sim_dpcd(uint32_t addr) { return (addr < sizeof(dpcd) ? dpcd[addr] : 0); }
+unsigned sim_pokes(void) { return (pokes); }
+void sim_ask_psr(bool on) { psr_asked = on; }
 void sim_set_drift_ppm(int ppm) { drift_ppm = ppm; uint64_t s; last_frame = vblanks(&s); }
 unsigned sim_console_restores(void) { return (restores); }
 unsigned sim_writes(void) { return (writes); }

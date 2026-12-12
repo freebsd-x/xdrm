@@ -35,7 +35,11 @@ struct xi_hw {
 	bool keep_clock;		/* the GPU's: as it is */
 	bool pch_pwm;			/* its south display has XI_PWM_* */
 	bool panel_off;			/* dark: the panel's power off too */
+	bool psr;			/* panel self refresh, if it can */
 };
+
+/* Panel self refresh as it is now, in words. */
+void xi_psr_status(struct xdrm_device *dev, char *buf, size_t len);
 
 /*
  * Build the device around the screen the firmware lit; the picture
