@@ -911,7 +911,7 @@ TEST_F(Intel, PanelSelfRefresh) {
     EXPECT_NE(0u, ctl & (1u << 10)) << "CRC";
     // Only CURSURFLIVE wakes it: HPD, memory up, LPSP, max sleep, register writes masked.
     EXPECT_EQ(0x1e010000u, sim_reg(0x6f860));
-    EXPECT_EQ(0, psrStatus().find("on")) << psrStatus();
+    EXPECT_EQ(0u, psrStatus().find("on")) << psrStatus();
     unsigned p = sim_pokes();
     ASSERT_EQ(0, flip(b));
     ASSERT_TRUE(waitFlip());
