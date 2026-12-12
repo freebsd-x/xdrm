@@ -120,6 +120,10 @@ main(int argc, char **argv)
 		static const uint32_t extra[] = {
 			0xc7200, 0xc7204, 0xc7208, 0xc720c, 0xc7210,
 			0xc8250, 0xc8254, 0xc8258, 0xc2014, 0x64000, 0x64010,
+			/* Power well requesters; deep sleep; the DMC's
+			 * program start and its sleep counts. */
+			0x45400, 0x45408, 0x4540c, 0x45504, 0x45520, 0x46430,
+			0x80000, 0x8002c, 0x80030,
 		};
 
 		for (i = 0; i < sizeof(extra) / sizeof(extra[0]); i++)

@@ -9,6 +9,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
+#include <sys/firmware.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/module.h>
@@ -49,6 +50,7 @@ struct xi_softc {
 	volatile u_int irqs;
 	struct sysctl_ctx_list sysctls;
 	unsigned strays;		/* in a row; the handler's */
+	const struct firmware *dmc;	/* the DMC's program, or NULL */
 };
 
 static const char *const native_drivers[] = {
@@ -289,6 +291,50 @@ xi_sysctl_underruns(SYSCTL_HANDLER_ARGS)
 }
 
 static int
+xi_sysctl_dc(SYSCTL_HANDLER_ARGS)
+{
+	struct xi_softc *sc = arg1;
+	char buf[128];
+
+	xi_dc_status(sc->dev, buf, sizeof(buf));
+	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
+}
+
+/*
+ * The DMC's program, from gpu-firmware-intel-kmod; firmware(9) loads the
+ * module if it can. Sky Lake has its own, the rest of gen9 Kaby Lake's.
+ */
+static void
+xi_dmc_get(struct xi_softc *sc, struct xi_hw *hw)
+{
+	const char *name = pci_get_device(sc->self) >> 8 == 0x19 ?
+	    "i915_skl_dmc_ver1_27_bin" : "i915_kbl_dmc_ver1_04_bin";
+	int dc = 0;
+
+	/* Not yet tried on enough machines to be the default. */
+	TUNABLE_INT_FETCH("hw.xdrm_intel.dc", &dc);
+	if (dc <= 0)
+		return;
+	hw->dc = dc >= 6 ? 6 : 5;
+	sc->dmc = firmware_get(name);
+	if (sc->dmc == NULL) {
+		device_printf(sc->self, "no %s: no deep sleep\n", name);
+		return;
+	}
+	hw->dmc = sc->dmc->data;
+	hw->dmc_len = sc->dmc->datasize;
+}
+
+static void
+xi_dmc_put(struct xi_softc *sc)
+{
+
+	if (sc->dmc != NULL)
+		firmware_put(sc->dmc, FIRMWARE_UNLOAD);
+	sc->dmc = NULL;
+}
+
+static int
 xi_sysctl_psr(SYSCTL_HANDLER_ARGS)
 {
 	struct xi_softc *sc = arg1;
@@ -359,7 +405,10 @@ xi_attach(device_t dev)
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.backlight", &hw.pch_pwm);
 	/* Not yet tried on enough machines to be the default. */
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.panel_off", &hw.panel_off);
+	/* Panel self refresh: on unless hw.xdrm_intel.psr=0. */
+	hw.psr = true;
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.psr", &hw.psr);
+	xi_dmc_get(sc, &hw);
 	error = xi_create(&hw, &sc->dev, &why);
 	if (error != 0) {
 		device_printf(dev, "cannot take over the screen: %s\n",
@@ -392,6 +441,10 @@ xi_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "psr", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    xi_sysctl_psr, "A", "panel self refresh");
+	SYSCTL_ADD_PROC(&sc->sysctls,
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dc", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    xi_sysctl_dc, "A", "the display's deep sleeps");
 	/* Batches run in the order they are asked for, whoever asks. */
 	if (sc->gt != NULL)
 		SYSCTL_ADD_INT(&sc->sysctls,
@@ -407,6 +460,7 @@ xi_attach(device_t dev)
 		sc->light = backlight_register("intel_backlight", dev);
 	return (0);
 fail:
+	xi_dmc_put(sc);
 	bus_release_resource(dev, SYS_RES_MEMORY, sc->rid, sc->bar);
 	sc->bar = NULL;
 	return (error);
@@ -430,6 +484,7 @@ xi_detach(device_t dev)
 		sc->gt = NULL;
 		xi_irq_free(sc);
 	}
+	xi_dmc_put(sc);
 	if (sc->bar != NULL)
 		bus_release_resource(dev, SYS_RES_MEMORY, sc->rid, sc->bar);
 	sc->bar = NULL;

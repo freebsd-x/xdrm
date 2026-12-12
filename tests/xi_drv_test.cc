@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "../os/user/xdrm_test.h"
 #include "xi_sim.h"
@@ -20,6 +21,7 @@ int xi_brightness(struct xdrm_device*);
 int xi_set_brightness(struct xdrm_device*, unsigned percent);
 unsigned xi_underruns(struct xdrm_device*);
 void xi_psr_status(struct xdrm_device*, char*, size_t);
+void xi_dc_status(struct xdrm_device*, char*, size_t);
 }
 
 namespace {
@@ -944,7 +946,7 @@ TEST_F(Intel, NoSelfRefreshUnlessAskedAndAble) {
     ASSERT_EQ(0, on(screenful(1)));
     EXPECT_EQ(0u, sim_reg(0x6f800));
     EXPECT_EQ(0u, sim_dpcd(0x170));
-    EXPECT_NE(std::string::npos, psrStatus().find("not asked")) << psrStatus();
+    EXPECT_NE(std::string::npos, psrStatus().find("turned off")) << psrStatus();
     xdrm_test_close(fd);
     fd = -1;
     xdrm_test_destroy_device();
@@ -956,6 +958,170 @@ TEST_F(Intel, NoSelfRefreshUnlessAskedAndAble) {
     ASSERT_EQ(0, on(screenful(1)));
     EXPECT_EQ(0u, sim_reg(0x6f800));
     EXPECT_NE(std::string::npos, psrStatus().find("cannot")) << psrStatus();
+}
+
+std::string dcStatus() {
+    char buf[128] = "";
+    xi_dc_status(xdrm_test_device(), buf, sizeof(buf));
+    return buf;
+}
+
+void put32(std::vector<uint8_t>& f, size_t at, uint32_t v) {
+    for (int i = 0; i < 4; i++) f[at + i] = static_cast<uint8_t>(v >> (8 * i));
+}
+
+// A DMC program file as Intel lays it out (tests/xi_dmc_test.cc tries the
+// faults): 4 words of program, then two writes to the DMC's registers.
+std::vector<uint8_t> dmcFile() {
+    const size_t prog = 128 + 256;
+    std::vector<uint8_t> f(prog + 128 + 16);
+    put32(f, 0, 9);
+    put32(f, 4, 32);
+    put32(f, 24, static_cast<uint32_t>(f.size() / 4));
+    put32(f, 88, 0x10004);
+    f[128] = 256 / 4;
+    f[129] = 1;
+    put32(f, 128 + 12, 1);
+    f[128 + 16 + 2] = '*';
+    f[128 + 16 + 3] = '*';
+    put32(f, prog, 0x40403e3e);
+    f[prog + 4] = 128;
+    f[prog + 5] = 1;
+    put32(f, prog + 12, 4);
+    put32(f, prog + 20, 2);
+    put32(f, prog + 24, 0x8f074);
+    put32(f, prog + 28, 0x8f004);
+    put32(f, prog + 56, 0x2fc0);
+    put32(f, prog + 60, 0xb40068);
+    for (uint32_t i = 0; i < 4; i++) put32(f, prog + 128 + i * 4, 0xc0de0000 + i);
+    return f;
+}
+
+constexpr uint32_t kPw2Req = 1u << 31, kDdiReq = 1u << 3;
+
+// Deep sleep: with PSR on and the program given, the DMC may take the
+// display down to DC6; power well 2, which the firmware left on, goes off.
+// The sim refuses DC5/DC6 with power well 2 on, without a program or PSR,
+// AUX while it may sleep, and DDI A losing its power.
+TEST_F(Intel, DeepSleepInSelfRefresh) {
+    std::vector<uint8_t> file = dmcFile();
+    sim_set_psr(1, 4 << 1);
+    sim_ask_psr(true);
+    sim_set_reg(0x45400, 0xa | kPw2Req);
+    sim_set_dmc(file.data(), file.size(), 6);
+    start();
+    EXPECT_EQ(0u, sim_reg(0x80000)) << "nothing until a client shows something";
+    Dumb a = screenful(1), b = screenful(2);
+    ASSERT_EQ(0, on(a));
+    frames(1);
+    ASSERT_NE(0u, sim_reg(0x6f800) & 0x80000000) << psrStatus();
+    EXPECT_EQ(2u, sim_reg(0x45504) & 3) << dcStatus();
+    EXPECT_EQ("DMC program 1.4: deep sleep up to DC6", std::string(sim_log_line()));
+    for (uint32_t i = 0; i < 4; i++) EXPECT_EQ(0xc0de0000 + i, sim_reg(0x80000 + i * 4)) << i;
+    EXPECT_EQ(0x2fc0u, sim_reg(0x8f074));
+    EXPECT_EQ(0xb40068u, sim_reg(0x8f004));
+    EXPECT_EQ(3u, sim_reg(0x45520) & 3) << "cores and memory-up masked";
+    EXPECT_NE(0u, sim_reg(0x46430) & (1u << 30)) << "workaround 1183";
+    EXPECT_EQ(0u, sim_reg(0x45400) & kPw2Req);
+    EXPECT_EQ(0u, sim_reg(0x45404) & kPw2Req);
+    EXPECT_FALSE(sim_pw2_on());
+    EXPECT_NE(0u, sim_reg(0x45404) & kDdiReq) << "DDI A's request is ours now";
+    sim_set_reg(0x80030, 7);
+    sim_set_reg(0x8002c, 3);
+    EXPECT_EQ("up to DC6; DC5 7 times, DC6 3 times", dcStatus());
+    // Flips leave it be: the DMC wakes the display for them.
+    ASSERT_EQ(0, flip(b));
+    ASSERT_TRUE(waitFlip());
+    EXPECT_EQ(2u, sim_reg(0x45504) & 3);
+    // The console, and the dark, end it (and PSR, and its AUX writes).
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+    EXPECT_EQ(0u, sim_reg(0x45504) & 3);
+    EXPECT_NE(std::string::npos, dcStatus().find("console")) << dcStatus();
+    ASSERT_EQ(0, on(a));
+    EXPECT_EQ(2u, sim_reg(0x45504) & 3) << dcStatus();
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+    EXPECT_EQ(0u, sim_reg(0x45504) & 3);
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
+    frames(2);
+    EXPECT_EQ(2u, sim_reg(0x45504) & 3) << dcStatus();
+    // Gone: everything as the firmware left it.
+    xdrm_test_close(fd);
+    fd = -1;
+    xdrm_test_destroy_device();
+    created = false;
+    EXPECT_EQ(0u, sim_reg(0x45504) & 3);
+    EXPECT_EQ(0xa | kPw2Req, sim_reg(0x45400));
+    EXPECT_EQ(0u, sim_reg(0x45404) & kPw2Req);
+    EXPECT_TRUE(sim_pw2_on()) << "power well 2 on again";
+}
+
+TEST_F(Intel, DeepSleepOnlyToDc5IfSoAsked) {
+    std::vector<uint8_t> file = dmcFile();
+    sim_set_psr(1, 0);
+    sim_ask_psr(true);
+    sim_set_dmc(file.data(), file.size(), 5);
+    start();
+    ASSERT_EQ(0, on(screenful(1)));
+    EXPECT_EQ(1u, sim_reg(0x45504) & 3) << dcStatus();
+    EXPECT_EQ(0u, dcStatus().find("up to DC5")) << dcStatus();
+}
+
+TEST_F(Intel, NoDeepSleepWithoutWhatItNeeds) {
+    std::vector<uint8_t> file = dmcFile();
+    auto again = [&] {
+        xdrm_test_close(fd);
+        fd = -1;
+        xdrm_test_destroy_device();
+        created = false;
+        sim_reset();
+        sim_set_psr(1, 0);
+        sim_ask_psr(true);
+        sim_set_reg(0x45400, 0xa | kPw2Req);
+    };
+    auto expectNone = [&](const char* why) {
+        EXPECT_EQ(0u, sim_reg(0x45504) & 3);
+        EXPECT_NE(std::string::npos, dcStatus().find(why)) << dcStatus();
+        EXPECT_NE(0u, sim_reg(0x45400) & kPw2Req) << "power well 2 left alone";
+    };
+    sim_set_psr(1, 0);
+    sim_ask_psr(true);
+    sim_set_reg(0x45400, 0xa | kPw2Req);
+    start();  // not asked
+    ASSERT_EQ(0, on(screenful(1)));
+    expectNone("turned off");
+    EXPECT_EQ(0u, sim_reg(0x80000));
+
+    again();
+    sim_set_dmc(nullptr, 0, 6);  // asked, but no program installed
+    start();
+    ASSERT_EQ(0, on(screenful(1)));
+    expectNone("no DMC program");
+
+    again();
+    file[128 + 256] ^= 1;  // a spoilt signature
+    sim_set_dmc(file.data(), file.size(), 6);
+    start();
+    ASSERT_EQ(0, on(screenful(1)));
+    expectNone("no program signature");
+    EXPECT_EQ("DMC program: no program signature", std::string(sim_log_line()));
+    EXPECT_EQ(0u, sim_reg(0x80000));
+    file[128 + 256] ^= 1;
+
+    again();
+    sim_ask_psr(false);  // no PSR: the display is never idle
+    sim_set_dmc(file.data(), file.size(), 6);
+    start();
+    ASSERT_EQ(0, on(screenful(1)));
+    expectNone("no panel self refresh");
+    EXPECT_EQ(0u, sim_reg(0x80000)) << "no program given either";
+
+    again();
+    sim_set_reg(0x45408, kPw2Req);  // someone else keeps power well 2 on
+    sim_set_dmc(file.data(), file.size(), 6);
+    start();
+    ASSERT_EQ(0, on(screenful(1)));
+    EXPECT_EQ(0u, sim_reg(0x45504) & 3);
+    EXPECT_NE(std::string::npos, dcStatus().find("power well 2")) << dcStatus();
 }
 
 // Workaround 1136: not with watermark levels off.

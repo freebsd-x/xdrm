@@ -10,6 +10,7 @@
 #define XI_SIM_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -52,6 +53,9 @@ void sim_set_psr(uint8_t version, uint8_t caps);
 uint8_t sim_dpcd(uint32_t addr);
 unsigned sim_pokes(void);
 void sim_ask_psr(bool on);  /* hw.xdrm_intel.psr */
+/* The DMC's program file and hw.xdrm_intel.dc; kept until sim_reset. */
+void sim_set_dmc(const void *img, size_t len, unsigned dc);
+bool sim_pw2_on(void);		/* someone asks for power well 2 */
 /* The panel's real speed differs from what the registers say by this. */
 void sim_set_drift_ppm(int ppm);
 uint32_t sim_pixel(uint32_t x, uint32_t y);	/* on the screen now */

@@ -292,16 +292,19 @@ show_tiled(uint32_t crtc, const drmModeModeInfo *mode, uint64_t mod,
 	return (0);
 }
 
-/* What the driver says of panel self refresh, if it says. */
+/* What the driver says of panel self refresh and deep sleep, if it says. */
 static void
 say_psr(const char *when)
 {
 #ifdef __FreeBSD__
-	char buf[128];
+	char buf[160];
 	size_t len = sizeof(buf);
 
 	if (sysctlbyname("dev.drmn.0.psr", buf, &len, NULL, 0) == 0)
 		printf("psr %s: %.*s\n", when, (int)len, buf);
+	len = sizeof(buf);
+	if (sysctlbyname("dev.drmn.0.dc", buf, &len, NULL, 0) == 0)
+		printf("dc %s: %.*s\n", when, (int)len, buf);
 #else
 	(void)when;
 #endif

@@ -40,6 +40,9 @@ static bool hw_cursor;
 static int drift_ppm;
 static uint64_t unlit;		/* when the light went out */
 static unsigned restores, writes, bad;
+static const void *dmc_img;	/* the DMC's program file given, or NULL */
+static size_t dmc_len;
+static unsigned dc_asked;
 
 static void edid_reset(void);
 
@@ -103,7 +106,11 @@ sim_reset(void)
 
 	memset(regs, 0, sizeof(regs));
 	memset(ptes, 0, sizeof(ptes));
-	regs[0x45404 / 4] = 1u << 28;
+	/* The firmware asks for misc IO and DDI A; power well 1 is the DMC's. */
+	regs[0x45400 / 4] = 0xa;
+	dmc_img = NULL;
+	dmc_len = 0;
+	dc_asked = 0;
 	regs[0x6f400 / 4] = 0x80000000 | (2 << 24) | (2 << 20) | (1 << 1);
 	regs[0x7f008 / 4] = 0xc0000000;
 	regs[0x6f000 / 4] = ((HTOTAL - 1u) << 16) | (SIM_W - 1);
@@ -387,6 +394,9 @@ aux_control(uint32_t val)
 	uint8_t m[20], r[20];
 	unsigned i, len = val >> 20 & 31, n;
 
+	if (val & 0x80000000 && regs[0x45504 / 4] & 3)
+		bad++;		/* AUX A is not there in DC5 and DC6 */
+
 	if (!(val & 0x80000000)) {
 		*ctl &= ~(val & 0x52000000);
 		return;
@@ -416,6 +426,16 @@ sim_log(void *arg, const char *line)
 	snprintf(last_log, sizeof(last_log), "%s", line);
 }
 
+/* A well is on while anyone asks for it; power well 1 always. */
+static uint32_t
+well_states(void)
+{
+	uint32_t req = regs[0x45400 / 4] | regs[0x45404 / 4] |
+	    regs[0x45408 / 4] | regs[0x4540c / 4];
+
+	return ((req & 0xaaaaaaaau) >> 1 | 1u << 28);
+}
+
 static uint32_t
 sim_rd(void *arg, uint32_t reg)
 {
@@ -429,6 +449,8 @@ sim_rd(void *arg, uint32_t reg)
 		return (0x80000000);
 	if (reg == 0xc7200)
 		return (power_status());
+	if (reg >= 0x45400 && reg <= 0x4540c)
+		return ((regs[reg / 4] & 0xaaaaaaaau) | well_states());
 	if (reg == 0x7f008)
 		return ((regs[reg / 4] & ~0x40000000u) |
 		    (regs[reg / 4] & 0x80000000) >> 1);
@@ -513,6 +535,21 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 	case 0x700ac:
 		pokes++;
 		return;
+	case 0x45400: case 0x45404:
+		regs[reg / 4] = val & 0xaaaaaaaau;
+		if (!(well_states() & (1u << 2)))
+			bad++;		/* DDI A's lanes lost their power */
+		return;
+	case 0x45504:
+		/* Deep sleep only with power well 2 off, a program, and PSR. */
+		if (val & 3 && (well_states() & (1u << 30) ||
+		    regs[0x80000 / 4] == 0 || !(regs[0x6f800 / 4] & 0x80000000)))
+			bad++;
+		regs[reg / 4] = val;
+		return;
+	case 0x45520: case 0x46430:
+		regs[reg / 4] = val;
+		return;
 	case 0x7019c:
 		regs[reg / 4] = val;
 		if (val & 0x3ffff || (regs[0x70180 / 4] & 0x80000000 &&
@@ -594,6 +631,12 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 			bad++;
 		return;
 	}
+	if (reg >= 0x80000 && reg < 0x90000) {	/* the DMC's */
+		if (regs[0x45504 / 4] & 3)
+			bad++;		/* not while it may be asleep */
+		regs[reg / 4] = val;
+		return;
+	}
 	if ((reg >= 0x70240 && reg < 0x70260) ||
 	    (reg >= 0x70140 && reg < 0x70160) || reg == 0x44404) {
 		regs[reg / 4] = val;
@@ -666,6 +709,9 @@ sim_create(const char **why)
 	hw.pch_pwm = true;
 	hw.panel_off = panel_off;
 	hw.psr = psr_asked;
+	hw.dc = dc_asked;
+	hw.dmc = dmc_img;
+	hw.dmc_len = dmc_len;
 	error = xi_create(&hw, &dev, why);
 	xdrm_test_set_device(error == 0 ? dev : NULL);
 	return (error);
@@ -794,6 +840,8 @@ void sim_set_psr(uint8_t version, uint8_t caps) { dpcd[0x070] = version; dpcd[0x
 uint8_t sim_dpcd(uint32_t addr) { return (addr < sizeof(dpcd) ? dpcd[addr] : 0); }
 unsigned sim_pokes(void) { return (pokes); }
 void sim_ask_psr(bool on) { psr_asked = on; }
+bool sim_pw2_on(void) { return ((well_states() & (1u << 30)) != 0); }
+void sim_set_dmc(const void *img, size_t len, unsigned dc) { dmc_img = img; dmc_len = len; dc_asked = dc; }
 void sim_set_drift_ppm(int ppm) { drift_ppm = ppm; uint64_t s; last_frame = vblanks(&s); }
 unsigned sim_console_restores(void) { return (restores); }
 unsigned sim_writes(void) { return (writes); }

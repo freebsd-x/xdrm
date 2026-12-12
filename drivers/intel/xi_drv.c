@@ -23,6 +23,7 @@
  * (xi_link.c). Register use follows Linux's i915 (MIT).
  */
 #include "xi_aux.h"
+#include "xi_dmc.h"
 #include "xi_drv.h"
 #include "xi_link.h"
 #include "xi_readout.h"
@@ -86,6 +87,16 @@ struct xi {
 		bool on;	/* both ends have it on */
 		const char *why;	/* why not, if not */
 	} psr;
+	struct {
+		struct xi_dmc prog;
+		bool tried;	/* to give it to the DMC */
+		bool loaded;	/* the DMC runs it */
+		const char *fault;	/* why not */
+		bool on;	/* it may take the display to sleep */
+		bool took;	/* power well requests are ours */
+		uint32_t bios, drv;	/* those requests as found */
+		const char *why;	/* why not, if not */
+	} dc;
 	bool cursor_ready;	/* it has display buffer space */
 	bool cursor_on;
 	bool watching;		/* underruns stay in IIR */
@@ -747,6 +758,191 @@ show_cursor(struct xi *x)
 
 /* ── Panel self refresh ───────────────────────────────────────────────── */
 
+/* ── Deep sleeps ─────────────────────────────────────────────────────── */
+
+/*
+ * With its program the DMC may take an idle display down to DC5 or DC6 and
+ * bring it back with every register as it was; idle here means in panel
+ * self refresh. Power well 2 must be off for that, which nothing here
+ * needs: it feeds pipes B and C and the transcoders but eDP. While the DMC
+ * may sleep, the AUX channel is not to be used. As Linux does on gen9
+ * (intel_display_power_well.c), but with no other screens to think of.
+ */
+
+/* It does not always take at once, nor stay; so says Linux. */
+static void
+dc_write(struct xi *x, uint32_t state)
+{
+	uint32_t want = (rd(x, XI_DC_STATE_EN) & ~XI_DC_MASK) | state, now;
+	unsigned rewrites = 0, rereads = 0;
+
+	wr(x, XI_DC_STATE_EN, want);
+	while (rewrites < 100 && rereads < 5) {
+		now = rd(x, XI_DC_STATE_EN);
+		if (now == want) {
+			rereads++;
+		} else {
+			wr(x, XI_DC_STATE_EN, want);
+			rewrites++;
+			rereads = 0;
+		}
+	}
+}
+
+static void
+dc_off(struct xi *x)
+{
+
+	if (!x->dc.on)
+		return;
+	x->dc.on = false;
+	dc_write(x, 0);
+}
+
+/* Give the DMC its program, if it is to be had. */
+static void
+dmc_load(struct xi *x)
+{
+	struct xi_dmc *d = &x->dc.prog;
+	char line[96];
+	uint32_t i;
+
+	if (x->hw.dmc == NULL) {
+		x->dc.fault = "no DMC program (gpu-firmware-intel-kmod)";
+		return;
+	}
+	x->dc.fault = xi_dmc_parse(x->hw.dmc, x->hw.dmc_len, 0, 0, d);
+	if (x->dc.fault == NULL) {
+		dc_write(x, 0);		/* whatever the firmware asked for */
+		for (i = 0; i < d->words; i++)
+			wr(x, XI_DMC_PROGRAM + i * 4, xi_dmc_word(d, i));
+		for (i = 0; i < d->nmmio; i++)
+			wr(x, d->addr[i], d->val[i]);
+		wr(x, XI_DC_STATE_DEBUG, rd(x, XI_DC_STATE_DEBUG) |
+		    XI_DC_MASK_CORES | XI_DC_MASK_MEMORY_UP);
+		if (rd(x, XI_DMC_PROGRAM) != xi_dmc_word(d, 0) ||
+		    rd(x, XI_DMC_PROGRAM + (d->words - 1) * 4) !=
+		    xi_dmc_word(d, d->words - 1))
+			x->dc.fault = "the DMC did not take its program";
+		for (i = 0; i < d->nmmio && x->dc.fault == NULL; i++)
+			if (rd(x, d->addr[i]) != d->val[i])
+				x->dc.fault = "the DMC did not take its program";
+	}
+	if (x->dc.fault == NULL) {
+		x->dc.loaded = true;
+		snprintf(line, sizeof(line), "DMC program %u.%u: deep sleep "
+		    "up to DC%u", d->major, d->minor, x->hw.dc >= 6 ? 6 : 5);
+	} else {
+		snprintf(line, sizeof(line), "DMC program: %s", x->dc.fault);
+	}
+	if (x->hw.log != NULL)
+		x->hw.log(x->hw.arg, line);
+}
+
+/*
+ * Power well 2 off: the firmware's request moves to ours, but for the
+ * ones the panel needs, kept on. False if another requester keeps it.
+ */
+static bool
+pw2_off(struct xi *x)
+{
+	const uint32_t keep = XI_PW_REQ(XI_PW_MISC_IO) | XI_PW_REQ(XI_PW_DDI_A_E);
+	unsigned i;
+
+	if (!x->dc.took) {
+		x->dc.took = true;
+		x->dc.bios = rd(x, XI_PWR_WELL_BIOS) & XI_PW_REQS;
+		x->dc.drv = rd(x, XI_PWR_WELL_CTL2) & XI_PW_REQS;
+		wr(x, XI_PWR_WELL_CTL2, (x->dc.drv | (x->dc.bios & keep)) &
+		    ~XI_PW_REQ(XI_PW_2));
+		wr(x, XI_PWR_WELL_BIOS, x->dc.bios & ~(keep | XI_PW_REQ(XI_PW_2)));
+		for (i = 0; i < 20 && rd(x, XI_PWR_WELL_CTL2) & XI_PW2_ON; i++)
+			x->hw.delay_us(x->hw.arg, 100);
+	}
+	return ((rd(x, XI_PWR_WELL_CTL2) & XI_PW2_ON) == 0);
+}
+
+/* The requests as the firmware left them, for whoever comes next. */
+static void
+pw2_restore(struct xi *x)
+{
+	unsigned i;
+
+	if (!x->dc.took)
+		return;
+	x->dc.took = false;
+	wr(x, XI_PWR_WELL_BIOS, x->dc.bios);
+	wr(x, XI_PWR_WELL_CTL2, x->dc.drv);
+	for (i = 0; i < 20 && (x->dc.bios | x->dc.drv) & XI_PW_REQ(XI_PW_2) &&
+	    !(rd(x, XI_PWR_WELL_CTL2) & XI_PW2_ON); i++)
+		x->hw.delay_us(x->hw.arg, 100);
+}
+
+static const char *
+dc_blocker(struct xi *x)
+{
+
+	if (x->hw.dc == 0)
+		return ("turned off (hw.xdrm_intel.dc=0)");
+	if (!x->showing)
+		return ("the console's picture");
+	if (x->asleep)
+		return ("in the dark");
+	if (!x->psr.on)
+		return ("no panel self refresh");
+	/* Only now: until a client shows something, nothing changes. */
+	if (!x->dc.tried) {
+		x->dc.tried = true;
+		dmc_load(x);
+	}
+	if (!x->dc.loaded)
+		return (x->dc.fault);
+	if (!pw2_off(x))
+		return ("power well 2 is kept on");
+	return (NULL);
+}
+
+/* After every change: may it sleep now? */
+static void
+dc_update(struct xi *x)
+{
+	const char *why = dc_blocker(x);
+
+	if (why != NULL) {
+		x->dc.why = why;
+		dc_off(x);
+		return;
+	}
+	if (x->dc.on)
+		return;
+	x->dc.why = NULL;
+	wr(x, XI_CHICKEN_DCPR_1, rd(x, XI_CHICKEN_DCPR_1) | XI_ALT_DC_EXIT);
+	dc_write(x, x->hw.dc >= 6 ? XI_DC_UPTO_DC6 : XI_DC_UPTO_DC5);
+	x->dc.on = true;
+}
+
+void
+xi_dc_status(struct xdrm_device *dev, char *buf, size_t len)
+{
+	struct xi *x = dev->priv;
+
+	char now[64];
+
+	xdrm_lock_lock(dev->lock);
+	if (x->dc.on)
+		snprintf(now, sizeof(now), "up to DC%u", x->hw.dc >= 6 ? 6 : 5);
+	else
+		snprintf(now, sizeof(now), "off: %s", x->dc.why != NULL ?
+		    x->dc.why : x->hw.dc == 0 ? "turned off (hw.xdrm_intel.dc=0)" :
+		    "nothing shown yet");
+	if (!x->dc.loaded)
+		snprintf(buf, len, "%s", now);
+	else
+		snprintf(buf, len, "%s; DC5 %u times, DC6 %u times", now,
+		    rd(x, XI_DMC_DC5_COUNT), rd(x, XI_DMC_DC6_COUNT));
+	xdrm_lock_unlock(dev->lock);
+}
+
 /*
  * With nothing new for some frames the panel shows its own copy of the
  * picture, and the link and the display's memory reads rest. Anything new
@@ -760,7 +956,7 @@ psr_blocker(struct xi *x)
 	uint64_t vblank_ps;
 
 	if (!x->hw.psr)
-		return ("not asked for (hw.xdrm_intel.psr=1)");
+		return ("turned off (hw.xdrm_intel.psr=0)");
 	if (!x->psr.can)
 		return ("the panel cannot");
 	if (x->p.trans != XI_TRANS_EDP || x->p.interlaced)
@@ -797,6 +993,7 @@ psr_on(struct xi *x)
 
 	if (x->psr.on || (x->psr.why = psr_blocker(x)) != NULL)
 		return;
+	/* (The DMC sleeps only in PSR: the AUX channel is there now.) */
 	xi_aux_init(&aux, &x->hw, 0);
 	v = 0x04;		/* CRC checks; the link may go off */
 	if (xi_dpcd_write(&aux, 0x170, &v, 1) != 0)
@@ -829,6 +1026,7 @@ psr_off(struct xi *x)
 
 	if (!x->psr.on)
 		return;
+	dc_off(x);
 	x->psr.on = false;
 	wr(x, XI_PSR_CTL(XI_TRANS_EDP), rd(x, XI_PSR_CTL(XI_TRANS_EDP)) & ~XI_PSR_ENABLE);
 	/* Until the link is back and the source shows frames again. */
@@ -926,6 +1124,7 @@ show_firmware(struct xi *x)
 	for (i = 0; i < CUR_SLOTS; i++)
 		slot_clear(&x->cur[i]);
 	light_on(x);
+	dc_update(x);		/* to say why not */
 	if (x->hw.console_restore != NULL)
 		x->hw.console_restore(x->hw.arg);
 }
@@ -1032,6 +1231,7 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 		psr_off(x);
 		light_off(x);
 		sleep_panel(x);
+		dc_update(x);
 		return;
 	}
 	if (!cs->active) {
@@ -1065,6 +1265,7 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 		psr_off(x);
 	else
 		psr_on(x);
+	dc_update(x);
 }
 
 static void
@@ -1092,6 +1293,8 @@ xi_release(struct xdrm_device *dev)
 
 	if (x != NULL) {
 		show_firmware(x);
+		dc_off(x);
+		pw2_restore(x);
 		if (x->watching)
 			wr(x, XI_DE_PIPE_IMR(x->pipe), x->fw_imr);
 		xdrm_free(x);

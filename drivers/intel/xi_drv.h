@@ -36,10 +36,17 @@ struct xi_hw {
 	bool pch_pwm;			/* its south display has XI_PWM_* */
 	bool panel_off;			/* dark: the panel's power off too */
 	bool psr;			/* panel self refresh, if it can */
+	/* Deep sleeps when idle, with the DMC's program (the file, whole):
+	 * 0 none, 5 up to DC5, 6 up to DC6. */
+	unsigned dc;
+	const void *dmc;
+	size_t dmc_len;
 };
 
 /* Panel self refresh as it is now, in words. */
 void xi_psr_status(struct xdrm_device *dev, char *buf, size_t len);
+/* ...and the deep sleeps. */
+void xi_dc_status(struct xdrm_device *dev, char *buf, size_t len);
 
 /*
  * Build the device around the screen the firmware lit; the picture

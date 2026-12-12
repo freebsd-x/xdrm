@@ -156,6 +156,30 @@
 #define XI_PWR_WELL_CTL2	0x45404
 #define   XI_PW1_ON		(1u << 28)
 #define   XI_PW2_ON		(1u << 30)
+/* Four requesters, each with a bit per well: the firmware's is the first. */
+#define XI_PWR_WELL_BIOS	0x45400
+#define   XI_PW_REQ(i)		(2u << ((i) * 2))
+#define   XI_PW_REQS		0xaaaaaaaau
+#define   XI_PW_MISC_IO		0
+#define   XI_PW_DDI_A_E		1
+#define   XI_PW_2		15
+
+/*
+ * Deep sleeps: how deep the DMC may take the display when it is idle. DC5
+ * lets the display's clocks and memory rest, DC6 its power well 1 too.
+ */
+#define XI_DC_STATE_EN		0x45504
+#define   XI_DC_MASK		3u
+#define   XI_DC_UPTO_DC5	1u
+#define   XI_DC_UPTO_DC6	2u
+#define XI_DC_STATE_DEBUG	0x45520
+#define   XI_DC_MASK_CORES	(1u << 0)
+#define   XI_DC_MASK_MEMORY_UP	(1u << 1)
+#define XI_CHICKEN_DCPR_1	0x46430
+#define   XI_ALT_DC_EXIT	(1u << 30)	/* display workaround 1183 */
+/* The DMC's counts of its sleeps. */
+#define XI_DMC_DC5_COUNT	0x80030		/* DC3 to DC5 */
+#define XI_DMC_DC6_COUNT	0x8002c		/* DC5 to DC6 */
 
 /*
  * The panel's light: switched by the panel power sequencer, its brightness a
