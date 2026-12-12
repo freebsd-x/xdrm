@@ -25,6 +25,16 @@ static bool pcode_answers;
 static unsigned pokes;
 static bool psr_asked;		/* CURSURFLIVE writes: PSR exits */
 static uint64_t ptes[NPTES];
+/* The firmware's picture: one page of its colour behind all its entries. */
+#define FW_PAGES ((SIM_W * 4 * SIM_H + 4095) / 4096)
+static uint32_t fw_page[1024] __attribute__((aligned(4096)));
+
+static uint64_t
+fw_pte(void)
+{
+
+	return ((uint64_t)(uintptr_t)fw_page | 1);
+}
 
 struct plane {
 	uint32_t ctl, stride, pos, size, offset, surf;
@@ -110,6 +120,7 @@ latch_plane(struct plane *p)
 void
 sim_reset(void)
 {
+	unsigned i;
 
 	memset(regs, 0, sizeof(regs));
 	memset(ptes, 0, sizeof(ptes));
@@ -141,6 +152,10 @@ sim_reset(void)
 	regs[0x70188 / 4] = SIM_W * 4 / 64;
 	regs[0x70190 / 4] = ((SIM_H - 1u) << 16) | (SIM_W - 1);
 	regs[0x7019c / 4] = FW_SURF;
+	for (i = 0; i < 1024; i++)
+		fw_page[i] = SIM_FIRMWARE;
+	for (i = 0; i < FW_PAGES; i++)
+		ptes[FW_SURF / 4096 + i] = fw_pte();
 	regs[0x44404 / 4] = 0xffffffff;	/* all masked */
 	regs[0x64000 / 4] = 0x80000012;	/* 4 lanes to be had, 2 used */
 	regs[0x64040 / 4] = 0x80040300;
@@ -208,8 +223,8 @@ sim_power_loss(void)
 	unlit = xdrm_test_now();
 }
 
-/* ...and the GGTT is not ours any more either (the firmware's picture, the
- * sim's own, stays). */
+/* ...and the GGTT is not ours any more either: the firmware's picture's
+ * entries gone too. */
 void
 sim_lose_ggtt(void)
 {
@@ -504,6 +519,9 @@ sim_rd(void *arg, uint32_t reg)
 
 	(void)arg;
 	catch_up();
+	if (reg >= 0x800000 && reg < 0x800000 + NPTES * 8)	/* the GGTT */
+		return ((uint32_t)(ptes[(reg - 0x800000) / 8] >>
+		    (reg & 4 ? 32 : 0)));
 	n = vblanks(&start);
 	if (reg == 0x64010 && (aux_mode == SIM_AUX_STUCK ||
 	    xdrm_test_now() < aux_done))
@@ -820,7 +838,10 @@ sim_wr64(void *arg, uint32_t reg, uint64_t val)
 	catch_up();
 	writes++;
 	if (reg < 0x800000 || reg >= 0x1000000 || pfn >= NPTES ||
-	    !(val & 1) || pfn < 0x10000000 / 4096) {
+	    !(val & 1) || (pfn < 0x10000000 / 4096 &&
+	    /* (the firmware's own back: as it wrote them) */
+	    !(pfn >= FW_SURF / 4096 && pfn < FW_SURF / 4096 + FW_PAGES &&
+	    val == fw_pte()))) {
 		bad++;
 		return;
 	}
@@ -934,7 +955,7 @@ sim_pixel(uint32_t x, uint32_t y)
 	    x > (shown.size & 0xffff) || y > shown.size >> 16)
 		return (0);
 	if (shown.surf == FW_SURF)
-		c = SIM_FIRMWARE;
+		c = fetch(FW_SURF + y * SIM_W * 4 + x * 4) & 0xffffff;
 	else
 		c = fetch(shown.surf + surface_offset(&shown,
 		    x + (shown.offset & 0xffff), y + (shown.offset >> 16))) &

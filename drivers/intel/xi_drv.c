@@ -110,6 +110,10 @@ struct xi {
 	bool cursor_on;
 	bool watching;		/* underruns stay in IIR */
 	uint32_t fw_imr;	/* the pipe's IMR as the firmware left it */
+	/* The GGTT's entries behind the firmware's picture, as it wrote
+	 * them: after a power loss they may be gone with the rest. */
+	uint64_t *fw_ptes;
+	size_t fw_npte;
 	unsigned underruns;	/* times they were seen */
 	struct {
 		bool ours;	/* a light we know how to switch */
@@ -230,6 +234,38 @@ slots_back(struct xi *x, struct slot *slots, unsigned nslots, uint32_t base,
 			x->hw.wr64(x->hw.arg, XI_GGTT_PTE(base + n * slot_size +
 			    (uint32_t)i * 4096), xdrm_mem_paddr(
 			    xdrm_gem_mem(slots[n].gem), i) | XI_PTE_PRESENT);
+	wr(x, XI_GFX_FLSH, 1);
+	(void)rd(x, XI_GFX_FLSH);
+}
+
+/* ...and the firmware's own, for the console. */
+static void
+fw_ptes_take(struct xi *x)
+{
+	const uint32_t at = x->fw.surf & ~0xfffu;
+	size_t i, n = ((size_t)x->p.stride * x->p.plane_h + 4095) / 4096;
+	uint32_t pte;
+
+	if (n == 0 || at / 4096 + n > x->hw.ggtt_size / 4096 ||
+	    (x->fw_ptes = xdrm_zalloc(n * sizeof(uint64_t))) == NULL)
+		return;		/* (then the console's picture may not come back) */
+	for (i = 0; i < n; i++) {
+		pte = XI_GGTT_PTE(at + (uint32_t)i * 4096);
+		x->fw_ptes[i] = rd(x, pte) | (uint64_t)rd(x, pte + 4) << 32;
+	}
+	x->fw_npte = n;
+}
+
+static void
+fw_ptes_back(struct xi *x)
+{
+	const uint32_t at = x->fw.surf & ~0xfffu;
+	size_t i;
+
+	for (i = 0; i < x->fw_npte; i++)
+		if (x->fw_ptes[i] & XI_PTE_PRESENT)
+			x->hw.wr64(x->hw.arg, XI_GGTT_PTE(at +
+			    (uint32_t)i * 4096), x->fw_ptes[i]);
 	wr(x, XI_GFX_FLSH, 1);
 	(void)rd(x, XI_GFX_FLSH);
 }
@@ -1636,6 +1672,7 @@ xi_display_resume(struct xdrm_device *dev)
 		replay(x);
 		slots_back(x, x->surf, SURF_SLOTS, SLOTS_BASE, SURF_SLOT_SIZE);
 		slots_back(x, x->cur, CUR_SLOTS, CUR_BASE, CUR_SLOT_SIZE);
+		fw_ptes_back(x);
 		/* (Suspend left PSR, the light and cursor off, the panel
 		 * asleep.) */
 		x->watching = false;	/* (the replay put the firmware's IMR back) */
@@ -1688,6 +1725,7 @@ xi_release(struct xdrm_device *dev)
 		pw2_restore(x);
 		if (x->watching)
 			wr(x, XI_DE_PIPE_IMR(x->pipe), x->fw_imr);
+		xdrm_free(x->fw_ptes);
 		xdrm_free(x);
 	}
 }
@@ -1831,8 +1869,10 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	edp = x->p.trans == XI_TRANS_EDP;
 	light_init(x);
 
+	fw_ptes_take(x);
 	dev = xdrm_device_alloc(&xi_driver, x);
 	if (dev == NULL) {
+		xdrm_free(x->fw_ptes);
 		xdrm_free(x);
 		return (ENOMEM);
 	}

@@ -80,7 +80,7 @@ run.sh desktop.
    the display rewrites its slots' too: after S3 the GGTT may be the
    firmware's again. A GPU that does not wake is lost (no 3D), the
    screen still comes back. The PCI bus restores config space and MSI.
-   Open: the firmware's own picture (the console) is mapped by entries
-   the firmware wrote, not kept; if S3 loses the GGTT, the console needs
-   them back too. Step 5 will tell.
+   The firmware's own picture (the console) is mapped by entries the
+   firmware wrote: the driver copies them at takeover and writes them
+   back on resume too.
 5. Hardware: suspend with the console, then with the desktop.

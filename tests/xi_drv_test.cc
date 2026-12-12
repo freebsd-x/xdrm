@@ -1195,6 +1195,12 @@ TEST_F(Resume, OnTheConsoleItsPictureComesBack) {
     EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
     EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
     EXPECT_EQ(restores + 1, sim_console_restores()) << "the console draws itself again";
+    // The GGTT lost as well: the firmware's entries back too, across all
+    // of its picture.
+    suspendAndResume(true, true);
+    frames(1);
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(SIM_W - 1, SIM_H - 1));
     ASSERT_EQ(0, drmSetMaster(fd));
     ASSERT_EQ(0, on(screenful(0x66)));
     frames(1);
