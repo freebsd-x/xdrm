@@ -4,6 +4,7 @@
 #                   back to the console
 #   run.sh keep     the same, and leave the driver loaded for a desktop
 #   run.sh keep paneloff   ...and let it turn a dark panel's power off
+#   run.sh show psr  (or keep psr, desktop psr) with panel self refresh on
 #   run.sh gpu      set up the render engine too, and try it
 #   run.sh gpuhang  ...and hang it on purpose: does it recover?
 #   run.sh vk       the render engine, and Vulkan on it
@@ -34,7 +35,9 @@ if loaded xdrm_intel; then unload || { say "FAILED: an earlier xdrm_intel is in 
 loaded xdrm || run kldload "$D/xdrm.ko" || { say "FAILED: kldload xdrm"; exit 1; }
 kenv -q -u hw.xdrm_intel.panel_off > /dev/null 2>&1
 kenv -q -u hw.xdrm_intel.gt > /dev/null 2>&1
+kenv -q -u hw.xdrm_intel.psr > /dev/null 2>&1
 [ "${2:-}" = paneloff ] && run kenv hw.xdrm_intel.panel_off=1
+[ "${2:-}" = psr ] && run kenv hw.xdrm_intel.psr=1
 [ "${1:-}" = gpu ] && run kenv hw.xdrm_intel.gt=1
 case "${1:-}" in vk|desktop) VK=1 ;; *) VK= ;; esac
 [ -n "$VK" ] && run kenv hw.xdrm_intel.gt=1
@@ -47,10 +50,11 @@ if [ ! -c /dev/dri/card0 ]; then
 	unload
 	exit 1
 fi
-echo "Colour bars on the laptop's screen now, for 16 seconds..."
+echo "Colour bars on the laptop's screen now, for 16 seconds, then 3 still..."
 (sleep 5; timeout 5 "$D/xi_dump" > "$D/during.txt" 2>&1; sync) &
 run timeout -k 5 40 "$D/xdrm_try" --show 10; OK=$?
 say "underruns: $(sysctl -n dev.drmn.0.underruns 2>/dev/null)"
+say "psr: $(sysctl -n dev.drmn.0.psr 2>/dev/null)"
 sleep 1
 wait
 say "== the display while the bars showed"; cat "$D/during.txt" >> "$R"
@@ -70,5 +74,5 @@ desktop) [ $OK = 0 ] || run unload ;;	# not on that
 esac
 sync
 [ $OK = 0 ] && say "PASSED" || say "FAILED"
-grep -E 'flips in|^underruns|^pipe|takeover|GPU |no 3D|interrupt|GPU clock|^device:|: right|: WRONG|^FAILED:|VULKAN' "$R"
+grep -E 'flips in|^underruns|^psr|after a still|memory latencies|self refresh|^pipe|takeover|GPU |no 3D|interrupt|GPU clock|^device:|: right|: WRONG|^FAILED:|VULKAN' "$R"
 echo "Details: $R"

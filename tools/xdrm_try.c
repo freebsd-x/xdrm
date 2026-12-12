@@ -8,13 +8,18 @@
  *                                         modeset, page flips with events,
  *                                         a moving cursor; then restore
  *                                         (and as many seconds of each
- *                                         tiled layout the screen offers)
+ *                                         tiled layout the screen offers;
+ *                                         then 3 s of a still picture and
+ *                                         one flip: panel self refresh)
  *
  * Works on any DRM driver (xdrm_fb, i915, ...), so results can be compared.
  * Showing needs DRM master: run it from a text console, not under a
  * running compositor.
  */
 #include <sys/mman.h>
+#ifdef __FreeBSD__
+#include <sys/sysctl.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -287,6 +292,53 @@ show_tiled(uint32_t crtc, const drmModeModeInfo *mode, uint64_t mod,
 	return (0);
 }
 
+/* What the driver says of panel self refresh, if it says. */
+static void
+say_psr(const char *when)
+{
+#ifdef __FreeBSD__
+	char buf[128];
+	size_t len = sizeof(buf);
+
+	if (sysctlbyname("dev.drmn.0.psr", buf, &len, NULL, 0) == 0)
+		printf("psr %s: %.*s\n", when, (int)len, buf);
+#else
+	(void)when;
+#endif
+}
+
+/*
+ * A still picture for 3 s (the panel may refresh itself), then a flip:
+ * the screen must wake for it.
+ */
+static void
+still(uint32_t crtc, struct buf *shown, struct buf *next)
+{
+	drmEventContext ev = { .version = 3, .page_flip_handler2 = on_flip };
+	struct pollfd p = { fd, POLLIN, 0 };
+	double t0;
+
+	/* Back to a linear picture (tiles may have been shown last). */
+	if (drmModePageFlip(fd, crtc, shown->fb, DRM_MODE_PAGE_FLIP_EVENT,
+	    NULL) == 0 && poll(&p, 1, 1000) == 1)
+		drmHandleEvent(fd, &ev);
+	drmModeSetCursor(fd, crtc, 0, 0, 0);	/* nothing moves */
+	say_psr("before");
+	usleep(3000000);
+	say_psr("still 3 s");
+	flips_done = 0;
+	t0 = now();
+	if (drmModePageFlip(fd, crtc, next->fb, DRM_MODE_PAGE_FLIP_EVENT,
+	    NULL) != 0 || poll(&p, 1, 1000) != 1) {
+		printf("after a still picture: WRONG, no flip\n");
+		return;
+	}
+	drmHandleEvent(fd, &ev);
+	printf("after a still picture: a flip in %.1f ms: right\n",
+	    (now() - t0) * 1000);
+	say_psr("after");
+}
+
 static int
 show(double seconds)
 {
@@ -406,6 +458,8 @@ show(double seconds)
 	if (offers(primary, I915_FORMAT_MOD_Y_TILED))
 		(void)show_tiled(crtc, &mode, I915_FORMAT_MOD_Y_TILED, "Y",
 		    seconds < 3 ? seconds : 3);
+
+	still(crtc, &b[frame % 2], &b[(frame + 1) % 2]);
 
 	drmModeSetCursor(fd, crtc, 0, 0, 0);
 	if (saved != NULL && saved->mode_valid)
