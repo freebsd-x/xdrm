@@ -265,6 +265,18 @@ xi_record_take(xi_read_fn rd, void *arg, const struct xi_pipe *p,
 	for (i = 0; i < sizeof(timing) / sizeof(timing[0]); i++)
 		take(r, rd, arg, XI_TRANS(p->trans, timing[i]));
 	take(r, rd, arg, XI_PIPESRC(pipe));
+	/* Not written back as they are: the driver works from them. */
+	take(r, rd, arg, 0x45400);	/* the firmware's power well requests */
+	take(r, rd, arg, 0x45404);	/* and a driver's, if any */
+	take(r, rd, arg, XI_PLANE_BUF_CFG(pipe));
+	for (i = 0; i < 8; i++)
+		take(r, rd, arg, XI_PLANE_WM(pipe, i));
+	take(r, rd, arg, XI_PLANE_WM_TRANS(pipe));
+	take(r, rd, arg, XI_CUR_BUF_CFG(pipe));
+	for (i = 0; i < 8; i++)
+		take(r, rd, arg, XI_CUR_WM(pipe, i));
+	take(r, rd, arg, XI_CUR_WM_TRANS(pipe));
+	take(r, rd, arg, XI_DE_PIPE_IMR(pipe));	/* the interrupts it masked */
 }
 
 bool

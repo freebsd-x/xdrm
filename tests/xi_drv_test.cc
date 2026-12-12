@@ -1124,53 +1124,130 @@ TEST_F(Intel, PowerLossLeavesTheScreenDark) {
     sim_reset();  // (no resume yet: the firmware's state back, for the driver to go)
 }
 
-// Resume step 2: the display core back from nothing, as the firmware had
-// it: power well 1, DPLL0 and CDCLK at the recorded rate (pcode told before
-// and after, WA 1183 kept: the sim counts a bad write otherwise), the
-// display buffer. Suspend takes it down again.
-TEST_F(Intel, ResumeBringsTheDisplayCoreBack) {
+// Suspend and resume (docs/suspend.md): the panel taken down as the dark does,
+// the display core with it; then, after the power is lost, everything back as
+// the firmware set it and the client's picture on it. The sim counts a bad write
+// for anything out of order: a clock without pcode or WA 1183, power well 1
+// before its fuses, timings with the transcoder on, the panel's power too soon.
+struct Resume : Intel {
+    void SetUp() override {
+        Intel::SetUp();
+        sim_set_panel_off(true);
+    }
+    void suspendAndResume(bool lose = true) {
+        ASSERT_EQ(0, xi_display_suspend(xdrm_test_device())) << sim_log_line();
+        EXPECT_FALSE(sim_panel_has_power());
+        EXPECT_FALSE(sim_core_on());
+        EXPECT_EQ(0u, sim_bad_writes());
+        if (lose) sim_power_loss();
+        frames(30);
+        ASSERT_EQ(0, xi_display_resume(xdrm_test_device())) << sim_log_line();
+    }
+};
+
+TEST_F(Resume, TheClientsPictureComesBack) {
+    start();
+    Dumb d = screenful(0x55), e = screenful(0x66), cur = dumb(64, 64, 0xff00ff00, DRM_FORMAT_ARGB8888);
+    ASSERT_EQ(0, on(d));
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc, cur.handle, 64, 64));
+    ASSERT_EQ(0, xi_set_brightness(xdrm_test_device(), 50));
+    frames(1);
+    const unsigned light = sim_light();
+    const uint32_t regs[] = {0x46000, 0x6c058, 0x6c05c, 0x6f000, 0x6f008, 0x6f00c, 0x6f014,
+                             0x6f040, 0x6f044, 0x6f400, 0x7f008, 0x6001c, 0xc7208, 0xc720c,
+                             0x7027c, 0x70240, 0x44404};
+    uint32_t before[sizeof(regs) / 4];
+    for (size_t i = 0; i < sizeof(regs) / 4; i++) before[i] = sim_reg(regs[i]);
+    suspendAndResume();
+    EXPECT_TRUE(sim_core_on());
+    EXPECT_TRUE(sim_panel_has_power());
+    EXPECT_EQ(1, sim_cdclk_level()) << "450 MHz needs level 1";
+    frames(1);
+    EXPECT_EQ(0x55u, sim_pixel(300, 300));
+    EXPECT_EQ(0x00ff00u, sim_pixel(0, 0)) << "the cursor";
+    EXPECT_EQ(light, sim_light()) << "at the brightness it had";
+    for (size_t i = 0; i < sizeof(regs) / 4; i++)
+        EXPECT_EQ(before[i] & ~0x40000000u, sim_reg(regs[i]) & ~0x40000000u) << std::hex << regs[i];
+    EXPECT_EQ(0u, sim_reg(0x46000) & (1u << 19)) << "WA 1183's override off again";
+    EXPECT_STREQ("link: trained, swing 1 pre-emphasis 1 (the firmware's level 0)", sim_log_line());
+    ASSERT_EQ(0, flip(e));
+    ASSERT_TRUE(waitFlip());
+    EXPECT_EQ(0x66u, sim_pixel(300, 300));
+    // And again: nothing left over from the first time.
+    suspendAndResume();
+    frames(1);
+    EXPECT_EQ(0x66u, sim_pixel(300, 300));
+    EXPECT_EQ(0u, sim_bad_writes());
+}
+
+// Asleep in the dark (DPMS off) when it suspended: the screen comes back the way
+// the client asks next, and the console's picture when the client goes.
+TEST_F(Resume, OnTheConsoleItsPictureComesBack) {
+    start();
+    ASSERT_EQ(0, on(screenful(0x55)));
+    ASSERT_EQ(0, drmDropMaster(fd));
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+    const unsigned restores = sim_console_restores();
+    suspendAndResume();
+    frames(1);
+    EXPECT_TRUE(sim_panel_has_power());
+    EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+    EXPECT_EQ(restores + 1, sim_console_restores()) << "the console draws itself again";
+    ASSERT_EQ(0, drmSetMaster(fd));
+    ASSERT_EQ(0, on(screenful(0x66)));
+    frames(1);
+    EXPECT_EQ(0x66u, sim_pixel(300, 300));
+    EXPECT_EQ(0u, sim_bad_writes());
+}
+
+// Panel self refresh and deep sleep come back too: the DMC is given its
+// program again (it lost it) and the panel PSR (so did it).
+TEST_F(Resume, SelfRefreshAndDeepSleepComeBack) {
+    std::vector<uint8_t> file = dmcFile();
+    sim_set_psr(1, 0);
+    sim_ask_psr(true);
+    sim_set_dmc(file.data(), file.size(), 6);
+    start();
+    ASSERT_EQ(0, on(screenful(1)));
+    ASSERT_NE(0u, sim_reg(0x45504) & 3) << dcStatus();
+    const uint32_t first = sim_reg(0x80000);
+    suspendAndResume();
+    EXPECT_NE(0u, sim_reg(0x6f800) & 0x80000000) << "PSR";
+    EXPECT_EQ(1u, sim_dpcd(0x170) & 1) << "the panel's PSR";
+    EXPECT_EQ(first, sim_reg(0x80000)) << "the DMC's program";
+    EXPECT_NE(0u, sim_reg(0x45504) & 3) << dcStatus();
+    EXPECT_EQ(0u, sim_bad_writes());
+}
+
+// A link or light the driver may not switch: suspend is refused, as before,
+// and nothing is touched.
+TEST_F(Intel, SuspendRefusedWithoutThePanelsSwitches) {
     start();
     ASSERT_EQ(0, on(screenful(3)));
     frames(1);
-    const uint32_t cdclk = sim_reg(0x46000), dpll1 = sim_reg(0x6c058) & 0x3f;
-    ASSERT_EQ(0, xi_display_suspend(xdrm_test_device()));
-    EXPECT_FALSE(sim_core_on());
-    EXPECT_EQ(0u, sim_bad_writes());
-    sim_power_loss();
-    EXPECT_FALSE(sim_core_on());
-    ASSERT_EQ(0, xi_display_resume(xdrm_test_device())) << sim_log_line();
-    EXPECT_TRUE(sim_core_on());
-    EXPECT_EQ(cdclk & 0x0c0007ffu, sim_reg(0x46000) & 0x0c0007ffu);
-    EXPECT_EQ(0u, sim_reg(0x46000) & (1u << 19)) << "override off again";
-    EXPECT_EQ(dpll1 | 1u, sim_reg(0x6c058) & 0x3f);
-    EXPECT_EQ(1, sim_cdclk_level()) << "450 MHz needs level 1";
-    EXPECT_EQ(0x10u, sim_reg(0x46408) & 0x10u) << "PCH handshake";
-    EXPECT_EQ(0u, sim_bad_writes());
-    sim_reset();
-}
-
-// Already up (a resume with the display kept, or suspend refused late):
-// nothing to change, and pcode is not bothered.
-TEST_F(Intel, ResumeLeavesARunningCoreAlone) {
-    start();
     const unsigned before = sim_writes();
-    ASSERT_EQ(0, xi_display_resume(xdrm_test_device()));
-    EXPECT_TRUE(sim_core_on());
-    EXPECT_EQ(-1, sim_cdclk_level());
-    EXPECT_LE(sim_writes() - before, 5u) << "deep sleep off, the PCH bit, the wells, DBUF";
-    EXPECT_EQ(0u, sim_bad_writes());
+    EXPECT_EQ(EOPNOTSUPP, xi_display_suspend(xdrm_test_device()));
+    EXPECT_NE(nullptr, strstr(sim_log_line(), "suspend: the link")) << sim_log_line();
+    EXPECT_EQ(before, sim_writes());
+    EXPECT_EQ(3u, sim_pixel(300, 300));
 }
 
-// pcode never ready: resume says so, and writes no clock.
-TEST_F(Intel, ResumeWithoutPcodeSaysWhy) {
+// pcode never ready: resume says so, and starts no clock.
+TEST_F(Resume, WithoutPcodeItSaysWhy) {
     start();
+    ASSERT_EQ(0, on(screenful(3)));
+    ASSERT_EQ(0, xi_display_suspend(xdrm_test_device()));
     sim_power_loss();
     sim_set_pcode(false);
     EXPECT_EQ(EIO, xi_display_resume(xdrm_test_device()));
     EXPECT_NE(nullptr, strstr(sim_log_line(), "display clock")) << sim_log_line();
     EXPECT_EQ(0u, sim_reg(0x46010));
+    // Once it answers, resume again brings it all back.
     sim_set_pcode(true);
-    sim_reset();
+    ASSERT_EQ(0, xi_display_resume(xdrm_test_device())) << sim_log_line();
+    frames(1);
+    EXPECT_EQ(3u, sim_pixel(300, 300));
 }
 
 TEST_F(Intel, DeepSleepOnlyToDc5IfSoAsked) {

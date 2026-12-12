@@ -61,10 +61,12 @@ void xi_readout(xi_read_fn rd, void *arg, struct xi_state *st);
  * again after the display lost its power (suspend): the display core's
  * clocks, the panel's power sequencer and backlight, port A's buffers and
  * clock, the transcoder's timings, the pipe's size. In the order they are
- * to be written back. Planes, watermarks, PSR and deep sleep are not in it:
- * the driver sets those itself.
+ * to be written back. Then what the driver starts from but sets itself: the
+ * power wells the firmware asked for, how it split the display buffer, the
+ * plane's and cursor's watermarks. The planes, PSR and deep sleep are not in
+ * it.
  */
-#define XI_RECORD_MAX	64
+#define XI_RECORD_MAX	96
 struct xi_record {
 	unsigned n;
 	uint32_t reg[XI_RECORD_MAX], val[XI_RECORD_MAX];

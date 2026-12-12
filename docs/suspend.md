@@ -56,6 +56,19 @@ run.sh desktop.
    override is held around the change. The sim refuses each of these
    out of order, and power gate 0's fuses arrive late after power-up.
 3. Port, transcoder and pipe from the record; panel on and link training
-   from cold.
+   from cold. (Done.) Suspend takes the panel down as the dark does (PSR,
+   light, planes, link, panel power), then the core. Resume: the core,
+   the power wells as they were (the firmware's requests, or the driver's
+   for them once deep sleep took them), the recorded registers but those
+   the link turns on itself, then the picture as at takeover: the
+   client's through show(), or the console's. The DMC gets its program
+   again, the panel PSR. Refused (EOPNOTSUPP) if the driver may not
+   switch the link or the light (hw.xdrm_intel.panel_off).
+   The record also keeps the firmware's power well requests, display
+   buffer split, plane and cursor watermarks and pipe IMR (96 entries at
+   most). The sim, after a power loss, also forgets the panel's link
+   settings and PSR, and now refuses port A on without its power well,
+   the backlight PWM on before the panel's power, and timings, levels or
+   power timing written while what they belong to runs.
 4. Suspend/resume methods wired up; GT resume.
 5. Hardware: suspend with the console, then with the desktop.

@@ -233,6 +233,11 @@ TEST(XiRecord, KeepsWhatTheFirmwareSetInOrder) {
     EXPECT_LT(at(0x6f044), at(0x6f400));
     EXPECT_LT(at(0x6f400), at(0x7f008));
     EXPECT_LT(at(0x7f008), at(0x6001c));
+    // What the driver starts from: the power wells, the display buffer's
+    // split, the watermarks, the interrupt mask.
+    for (uint32_t reg : {0x45400u, 0x45404u, 0x7027cu, 0x70240u, 0x7025cu, 0x70268u, 0x7017cu,
+                         0x70140u, 0x7015cu, 0x70168u, 0x44404u})
+        EXPECT_GE(at(reg), 0) << std::hex << reg;
     uint32_t v = 0;
     EXPECT_TRUE(xi_record_get(&rec, 0xc8254, &v));
     EXPECT_EQ(0x1d4c0fa0u, v);

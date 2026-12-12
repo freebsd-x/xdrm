@@ -39,6 +39,8 @@ static uint64_t ggtt_size;
 static bool hw_cursor;
 static int drift_ppm;
 static uint64_t unlit;		/* when the light went out */
+static uint8_t dpcd[0x700];	/* (the panel's, below) */
+static uint64_t power_at;
 static unsigned restores, writes, bad;
 static const void *dmc_img;	/* the DMC's program file given, or NULL */
 static size_t dmc_len;
@@ -199,7 +201,11 @@ sim_power_loss(void)
 	ps_shown = ps_armed;
 	src_shown = 0;
 	buf_shown = 0;
-	psr_asked = false;
+	/* The panel had no power either: its link settings, PSR and power
+	 * state are gone, and it has been off for long enough. */
+	memset(dpcd + 0x100, 0, sizeof(dpcd) - 0x100);
+	power_at = xdrm_test_now();
+	unlit = xdrm_test_now();
 }
 
 void
@@ -223,14 +229,14 @@ sim_reset_scaled(void)
 
 /* ── The panel, at the other end of the AUX channel ── */
 
-static uint8_t edid[256], offset, dpcd[0x700];
+static uint8_t edid[256], offset;
 static bool panel_off;
 static int aux_mode;
 static unsigned aux_count, log_lines;
 static uint64_t aux_done;
 static char last_log[128];
 
-static uint64_t power_at;	/* when its last change is through */
+/* power_at: when the panel's last power change is through */
 static int link_mode;
 static uint32_t power_status(void);
 static uint8_t link_status(uint32_t reg);
@@ -692,6 +698,10 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 	case 0xc8250:
 		if ((val ^ regs[reg / 4]) & 0x7fffffff)
 			bad++;
+		/* On only once the panel has power (eDP's order). */
+		if (val & 0x80000000 && !(regs[0xc8250 / 4] & 0x80000000) &&
+		    power_status() != 0x80000008)
+			bad++;
 		/* Off only when the light has been, for as long as it needs. */
 		if (!(val & 0x80000000) && ((regs[0xc7204 / 4] & 4) ||
 		    xdrm_test_now() - unlit < 2000000))
@@ -723,10 +733,32 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		if (!panel_off || regs[0x7f008 / 4] & 0x80000000 ||
 		    (val & 0x00ffff7f) != 0x00000012)
 			bad++;
+		if (val & 0x80000000 && !(well_states() & (1u << 2)))
+			bad++;		/* DDI A's lanes have no power */
 		regs[reg / 4] = val & ~0x80u;
 		return;
 	case 0x64040:
 		if (!panel_off || regs[0x7f008 / 4] & 0x80000000)
+			bad++;
+		regs[reg / 4] = val;
+		return;
+	/* As the firmware set them, after a power loss: the panel's power
+	 * timing only while it is off, the port's levels and clock only while
+	 * the port is, the transcoder's timings only while it is. */
+	case 0xc7208: case 0xc720c: case 0xc7210:
+		if (regs[0xc7204 / 4] & 1)
+			bad++;
+		regs[reg / 4] = val;
+		return;
+	case 0x6c05c:
+		if (regs[0x64000 / 4] & 0x80000000)
+			bad++;
+		regs[reg / 4] = val;
+		return;
+	case 0x6f000: case 0x6f004: case 0x6f008: case 0x6f00c: case 0x6f010:
+	case 0x6f014: case 0x6f028: case 0x6f030: case 0x6f034: case 0x6f040:
+	case 0x6f044: case 0x6f410:
+		if (regs[0x7f008 / 4] & 0x80000000)
 			bad++;
 		regs[reg / 4] = val;
 		return;
@@ -735,6 +767,12 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		/* Not while the plane still reads into those blocks. */
 		if ((val & 0x1fff) <= ((buf_shown >> 16) & 0x1fff))
 			bad++;
+		return;
+	}
+	if (reg >= 0x64e00 && reg < 0x64e50) {	/* port A's levels */
+		if (regs[0x64000 / 4] & 0x80000000)
+			bad++;
+		regs[reg / 4] = val;
 		return;
 	}
 	if (reg >= 0x80000 && reg < 0x90000) {	/* the DMC's */
@@ -941,7 +979,14 @@ void sim_set_reg(uint32_t reg, uint32_t val) { regs[reg / 4] = val; }
 void sim_set_ggtt_size(uint64_t bytes) { ggtt_size = bytes; }
 void sim_set_hw_cursor(bool on) { hw_cursor = on; }
 void sim_set_latency(const uint8_t us[8]) { memcpy(latency, us, sizeof(latency)); }
-void sim_set_pcode(bool answers) { pcode_answers = answers; }
+void
+sim_set_pcode(bool answers)
+{
+
+	pcode_answers = answers;
+	if (answers && regs[0x138124 / 4] & 0x80000000)
+		regs[0x138124 / 4] = 0x1;	/* the one it sat on: failed */
+}
 void sim_set_psr(uint8_t version, uint8_t caps) { dpcd[0x070] = version; dpcd[0x071] = caps; }
 uint8_t sim_dpcd(uint32_t addr) { return (addr < sizeof(dpcd) ? dpcd[addr] : 0); }
 unsigned sim_pokes(void) { return (pokes); }

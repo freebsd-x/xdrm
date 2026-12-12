@@ -963,35 +963,6 @@ core_off(struct xi *x)
 	x->hw.delay_us(x->hw.arg, 10);
 }
 
-int
-xi_display_suspend(struct xdrm_device *dev)
-{
-	struct xi *x = dev->priv;
-
-	xdrm_lock_lock(dev->lock);
-	core_off(x);
-	xdrm_lock_unlock(dev->lock);
-	return (0);
-}
-
-int
-xi_display_resume(struct xdrm_device *dev)
-{
-	struct xi *x = dev->priv;
-	const char *why;
-	char line[96];
-
-	xdrm_lock_lock(dev->lock);
-	why = core_on(x);
-	xdrm_lock_unlock(dev->lock);
-	if (why == NULL)
-		return (0);
-	snprintf(line, sizeof(line), "resume: %s", why);
-	if (x->hw.log != NULL)
-		x->hw.log(x->hw.arg, line);
-	return (EIO);
-}
-
 /* Give the DMC its program, if it is to be had. */
 static void
 dmc_load(struct xi *x)
@@ -1530,6 +1501,142 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 	else
 		psr_on(x);
 	dc_update(x);
+}
+
+/* ── Suspend and resume ──────────────────────────────────────────────── */
+
+/* What resume cannot bring back, or NULL. */
+static const char *
+resume_blocker(const struct xi *x)
+{
+
+	if (!x->link_ours)
+		return ("the link is not ours to start (hw.xdrm_intel.panel_off)");
+	if (!x->light.ours)
+		return ("the backlight is not ours to light");
+	return (NULL);
+}
+
+/* The power wells as they were: the firmware's requests, or ours for them. */
+static bool
+wells_back(struct xi *x)
+{
+	const uint32_t keep = XI_PW_REQ(XI_PW_MISC_IO) | XI_PW_REQ(XI_PW_DDI_A_E);
+	uint32_t bios, drv, want;
+
+	if (x->dc.took) {
+		bios = x->dc.bios & ~(keep | XI_PW_REQ(XI_PW_2));
+		drv = (x->dc.drv | (x->dc.bios & keep)) & ~XI_PW_REQ(XI_PW_2);
+	} else {
+		bios = recorded(x, XI_PWR_WELL_BIOS) & XI_PW_REQS;
+		drv = recorded(x, XI_PWR_WELL_CTL2) & XI_PW_REQS;
+	}
+	wr(x, XI_PWR_WELL_BIOS, bios);
+	wr(x, XI_PWR_WELL_CTL2, (rd(x, XI_PWR_WELL_CTL2) & XI_PW_REQS) | drv);
+	want = ((bios | drv) & XI_PW_REQS) >> 1;
+	return (wait_bits(x, XI_PWR_WELL_CTL2, want, want, 1000));
+}
+
+/*
+ * The panel's and pipe's registers as the firmware set them, but those the
+ * core brought back, the power wells, and what the link turns on itself
+ * (port buffer, transcoder function, TRANSCONF): xi_link_on does that.
+ */
+static void
+replay(struct xi *x)
+{
+	const uint32_t skip[] = {
+		XI_NDE_RSTWRN_OPT, XI_LCPLL1_CTL, XI_DPLL_CTRL1, XI_CDCLK_CTL,
+		XI_DBUF_CTL, XI_PWR_WELL_BIOS, XI_PWR_WELL_CTL2,
+		XI_DDI_BUF_CTL(x->p.port), XI_DDI_FUNC_CTL(x->p.trans),
+		XI_TRANSCONF(x->p.trans),
+	};
+	unsigned i, j;
+	uint32_t reg, val;
+
+	for (i = 0; i < x->rec.n; i++) {
+		reg = x->rec.reg[i];
+		val = x->rec.val[i];
+		for (j = 0; j < sizeof(skip) / sizeof(skip[0]); j++)
+			if (skip[j] == reg)
+				break;
+		if (j < sizeof(skip) / sizeof(skip[0]) || val == 0)
+			continue;	/* (zero: as power loss left it) */
+		if (reg == XI_PWM_CTL1)
+			val &= ~XI_PWM_ENABLE;	/* light_on, in its turn */
+		wr(x, reg, val);
+	}
+}
+
+/*
+ * The display about to lose its power: planes, light and link off, the
+ * panel's power too, as the dark does; then the display core.
+ */
+int
+xi_display_suspend(struct xdrm_device *dev)
+{
+	struct xi *x = dev->priv;
+	const char *why;
+	char line[96];
+
+	xdrm_lock_lock(dev->lock);
+	why = resume_blocker(x);
+	if (why == NULL) {
+		psr_off(x);
+		light_off(x);
+		sleep_panel(x);
+		core_off(x);
+	}
+	xdrm_lock_unlock(dev->lock);
+	if (why == NULL)
+		return (0);
+	snprintf(line, sizeof(line), "suspend: %s", why);
+	if (x->hw.log != NULL)
+		x->hw.log(x->hw.arg, line);
+	return (EOPNOTSUPP);
+}
+
+/*
+ * The display had no power: the core, the firmware's registers, then the
+ * picture, as on taking over. What the driver knew of the hardware's state
+ * is gone with it.
+ */
+int
+xi_display_resume(struct xdrm_device *dev)
+{
+	struct xi *x = dev->priv;
+	const char *why;
+	char line[96];
+	bool ours;
+
+	xdrm_lock_lock(dev->lock);
+	why = resume_blocker(x);
+	if (why == NULL)
+		why = core_on(x);
+	if (why == NULL && !wells_back(x))
+		why = "the panel's power wells do not come on";
+	if (why == NULL) {
+		replay(x);
+		/* (Suspend left PSR, the light and cursor off, the panel
+		 * asleep.) */
+		x->watching = false;	/* (the replay put the firmware's IMR back) */
+		x->cursor_ready = false;
+		x->wm_set = false;
+		x->wm_ready = false;
+		ours = x->showing;
+		x->showing = !ours;	/* (show_firmware does only from ours) */
+		if (ours)
+			show(dev, NULL);
+		else
+			show_firmware(x);
+	}
+	xdrm_lock_unlock(dev->lock);
+	if (why == NULL)
+		return (0);
+	snprintf(line, sizeof(line), "resume: %s", why);
+	if (x->hw.log != NULL)
+		x->hw.log(x->hw.arg, line);
+	return (EIO);
 }
 
 static void
