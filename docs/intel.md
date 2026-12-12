@@ -40,8 +40,9 @@ Native Intel display driver, no LinuxKPI. First target: Kaby Lake-R UHD 620
    or DC6 while the panel refreshes itself. Off for the console, in the dark
    and around AUX use; the power well requests go back as the firmware left
    them when the driver goes. `dev.drmn.0.dc` says how it is, with the
-   DMC's counts. Not yet: holding it off while the GPU is busy, as Linux
-   does to save interrupt latency.
+   DMC's counts. Off, too, while the GPU is awake and for 100 ms after,
+   as Linux (its interrupts are otherwise slow, and every batch woke the
+   display); the GPU tells the display, which looks again on a worker.
 
 Testing on hardware needs a boot without i915kms; only one driver can own
 the GPU. `hwtest/`: `prepare.sh` builds (no root), `arm.sh` makes the next

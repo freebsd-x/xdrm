@@ -107,6 +107,14 @@ xi_delay(void *arg, unsigned us)
 	pause_sbt("xiwait", us * SBT_1US, 0, 0);
 }
 
+static void
+xi_gpu_awake(void *arg, bool awake)
+{
+	struct xi_softc *sc = arg;
+
+	xi_dc_gpu(sc->dev, awake);
+}
+
 static unsigned
 xi_irqs(void *arg)
 {
@@ -237,6 +245,7 @@ xi_gt_start(struct xi_softc *sc, const struct xi_hw *machine)
 		return;
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.stay_awake", &hw.stay_awake);
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.keep_clock", &hw.keep_clock);
+	hw.gpu_awake = xi_gpu_awake;
 	if (xi_irq_alloc(sc)) {
 		hw.irqs = xi_irqs;
 		hw.irq_wait = xi_irq_wait;

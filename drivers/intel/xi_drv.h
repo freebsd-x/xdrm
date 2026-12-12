@@ -33,6 +33,9 @@ struct xi_hw {
 	void (*log)(void *arg, const char *line);	/* optional */
 	bool stay_awake;		/* the GPU: no power saving */
 	bool keep_clock;		/* the GPU's: as it is */
+	/* The GPU wakes up (true) or goes to sleep. Optional; any context,
+	 * its power locks held: must not sleep. */
+	void (*gpu_awake)(void *arg, bool awake);
 	bool pch_pwm;			/* its south display has XI_PWM_* */
 	bool panel_off;			/* dark: the panel's power off too */
 	bool psr;			/* panel self refresh, if it can */
@@ -47,6 +50,9 @@ struct xi_hw {
 void xi_psr_status(struct xdrm_device *dev, char *buf, size_t len);
 /* ...and the deep sleeps. */
 void xi_dc_status(struct xdrm_device *dev, char *buf, size_t len);
+/* No deep sleep while the GPU is awake, nor for a little after. Does
+ * not sleep: for xi_hw.gpu_awake. */
+void xi_dc_gpu(struct xdrm_device *dev, bool awake);
 
 /*
  * Build the device around the screen the firmware lit; the picture

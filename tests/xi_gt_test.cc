@@ -306,6 +306,36 @@ TEST_F(Gt, SleepsWhenIdle) {
     EXPECT_EQ(0u, gpu_reg(0xa090) | gpu_reg(0xa210));
 }
 
+std::string g_awake;  // what the GPU told the display: 1 awake, 0 asleep
+
+// The display hears of each wake and each sleep, once (and its deep sleep
+// waits for them).
+TEST_F(Gt, SaysWhenItWakesAndSleeps) {
+    gpu_reset(GPU_OK);
+    xi_hw hw;
+    gpu_hw(&hw);
+    g_awake.clear();
+    hw.gpu_awake = [](void*, bool awake) { g_awake += awake ? '1' : '0'; };
+    ASSERT_EQ(0, xi_gt_create(&hw, kGgtt, kGgttEnd, &gt, &why));
+    xdrm_test_advance(60'000'000);
+    g_awake.clear();  // whatever starting took
+    {
+        User u(gt);
+        u.store(kVa + 4096, 1);
+        ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+        ASSERT_EQ(0, xi_ctx_run(u.ctx, kVa, 100));
+        EXPECT_EQ("1", g_awake);
+        xdrm_test_advance(10'000'000);
+        EXPECT_EQ("10", g_awake);
+        xdrm_test_advance(100'000'000);  // the clock turned down: not a wake
+        EXPECT_EQ("10", g_awake);
+        xi_gt_timestamp(gt);
+        xdrm_test_advance(10'000'000);
+        EXPECT_EQ("1010", g_awake);
+    }
+    stop();
+}
+
 TEST_F(Gt, SaysWhatItIsUpTo) {
     ASSERT_EQ(0, start());
     char line[320], little[8];

@@ -22,6 +22,7 @@ int xi_set_brightness(struct xdrm_device*, unsigned percent);
 unsigned xi_underruns(struct xdrm_device*);
 void xi_psr_status(struct xdrm_device*, char*, size_t);
 void xi_dc_status(struct xdrm_device*, char*, size_t);
+void xi_dc_gpu(struct xdrm_device*, bool);
 }
 
 namespace {
@@ -1053,6 +1054,55 @@ TEST_F(Intel, DeepSleepInSelfRefresh) {
     EXPECT_EQ(0xa | kPw2Req, sim_reg(0x45400));
     EXPECT_EQ(0u, sim_reg(0x45404) & kPw2Req);
     EXPECT_TRUE(sim_pw2_on()) << "power well 2 on again";
+}
+
+// The GPU awake keeps the display from deep sleep, and for 100 ms after
+// (as Linux, for the GPU's interrupts' sake); the GPU calls from its own
+// locks, so the display looks again on a worker of its own.
+TEST_F(Intel, NoDeepSleepWhileTheGpuIsAwake) {
+    std::vector<uint8_t> file = dmcFile();
+    sim_set_psr(1, 0);
+    sim_ask_psr(true);
+    sim_set_dmc(file.data(), file.size(), 6);
+    start();
+    ASSERT_EQ(0, on(screenful(1)));
+    ASSERT_EQ(2u, sim_reg(0x45504) & 3) << dcStatus();
+    xi_dc_gpu(xdrm_test_device(), true);
+    EXPECT_EQ(2u, sim_reg(0x45504) & 3) << "not from the GPU's call itself";
+    EXPECT_TRUE(xdrm_test_work());
+    EXPECT_EQ(0u, sim_reg(0x45504) & 3) << dcStatus();
+    EXPECT_EQ("off: the GPU is busy", dcStatus().substr(0, 20)) << dcStatus();
+    xi_dc_gpu(xdrm_test_device(), true);  // still: nothing new to do
+    EXPECT_FALSE(xdrm_test_work());
+    // Asleep: a little later, not at once.
+    xi_dc_gpu(xdrm_test_device(), false);
+    xdrm_test_advance(90000000);
+    xdrm_test_work();
+    EXPECT_EQ(0u, sim_reg(0x45504) & 3) << dcStatus();
+    // Awake again meanwhile: the hold starts over when it sleeps.
+    xi_dc_gpu(xdrm_test_device(), true);
+    xi_dc_gpu(xdrm_test_device(), false);
+    xdrm_test_advance(90000000);
+    xdrm_test_work();
+    EXPECT_EQ(0u, sim_reg(0x45504) & 3) << dcStatus();
+    xdrm_test_advance(20000000);
+    EXPECT_TRUE(xdrm_test_work());
+    EXPECT_EQ(2u, sim_reg(0x45504) & 3) << dcStatus();
+    // Awake within the hold, and staying so: the hold's end does nothing.
+    xi_dc_gpu(xdrm_test_device(), true);
+    xdrm_test_work();
+    xi_dc_gpu(xdrm_test_device(), false);
+    xdrm_test_advance(50000000);
+    xi_dc_gpu(xdrm_test_device(), true);
+    xdrm_test_advance(200000000);
+    xdrm_test_work();
+    EXPECT_EQ(0u, sim_reg(0x45504) & 3) << dcStatus();
+    // A flip meanwhile, with the GPU awake, does not turn it on either.
+    xi_dc_gpu(xdrm_test_device(), true);
+    xdrm_test_work();
+    ASSERT_EQ(0, on(screenful(2)));
+    EXPECT_EQ(0u, sim_reg(0x45504) & 3) << dcStatus();
+    xi_dc_gpu(xdrm_test_device(), false);  // and the end, held
 }
 
 TEST_F(Intel, DeepSleepOnlyToDc5IfSoAsked) {

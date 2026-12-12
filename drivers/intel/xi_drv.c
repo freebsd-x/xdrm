@@ -96,7 +96,15 @@ struct xi {
 		bool took;	/* power well requests are ours */
 		uint32_t bios, drv;	/* those requests as found */
 		const char *why;	/* why not, if not */
+		/* Not while the GPU is awake, nor just after (as Linux:
+		 * otherwise its interrupts come late). Its lock: spin, and
+		 * after the GPU's own. */
+		struct xdrm_lock *gpu_lock;
+		struct xdrm_timer *gpu_timer;	/* the hold, ending */
+		struct xdrm_worker *gpu_worker;	/* to look again */
+		bool gpu_hold;	/* awake, or was just now */
 	} dc;
+	struct xdrm_device *dev;
 	bool cursor_ready;	/* it has display buffer space */
 	bool cursor_on;
 	bool watching;		/* underruns stay in IIR */
@@ -890,6 +898,8 @@ dc_blocker(struct xi *x)
 		return ("in the dark");
 	if (!x->psr.on)
 		return ("no panel self refresh");
+	if (__atomic_load_n(&x->dc.gpu_hold, __ATOMIC_ACQUIRE))
+		return ("the GPU is busy");
 	/* Only now: until a client shows something, nothing changes. */
 	if (!x->dc.tried) {
 		x->dc.tried = true;
@@ -919,6 +929,75 @@ dc_update(struct xi *x)
 	wr(x, XI_CHICKEN_DCPR_1, rd(x, XI_CHICKEN_DCPR_1) | XI_ALT_DC_EXIT);
 	dc_write(x, x->hw.dc >= 6 ? XI_DC_UPTO_DC6 : XI_DC_UPTO_DC5);
 	x->dc.on = true;
+}
+
+#define DC_GPU_HOLD_NS	100000000u	/* Linux's too */
+
+static void
+dc_gpu_done(void *arg)
+{
+	struct xi *x = arg;
+
+	__atomic_store_n(&x->dc.gpu_hold, false, __ATOMIC_RELEASE);
+	xdrm_worker_kick(x->dc.gpu_worker);
+}
+
+static void
+dc_gpu_look(void *arg)
+{
+	struct xi *x = arg;
+
+	xdrm_lock_lock(x->dev->lock);
+	dc_update(x);
+	xdrm_lock_unlock(x->dev->lock);
+}
+
+void
+xi_dc_gpu(struct xdrm_device *dev, bool awake)
+{
+	struct xi *x = dev != NULL ? dev->priv : NULL;
+
+	if (x == NULL || x->dc.gpu_worker == NULL)
+		return;
+	xdrm_lock_lock(x->dc.gpu_lock);
+	if (awake) {
+		xdrm_timer_cancel(x->dc.gpu_timer);
+		if (!x->dc.gpu_hold) {
+			__atomic_store_n(&x->dc.gpu_hold, true,
+			    __ATOMIC_RELEASE);
+			xdrm_worker_kick(x->dc.gpu_worker);
+		}
+	} else if (x->dc.gpu_hold) {
+		xdrm_timer_arm(x->dc.gpu_timer, xdrm_now_ns() + DC_GPU_HOLD_NS);
+	}
+	xdrm_lock_unlock(x->dc.gpu_lock);
+}
+
+static bool
+dc_gpu_init(struct xi *x)
+{
+
+	x->dc.gpu_lock = xdrm_lock_create("xidcgpu", false);
+	if (x->dc.gpu_lock == NULL)
+		return (false);
+	x->dc.gpu_timer = xdrm_timer_create(dc_gpu_done, x, x->dc.gpu_lock);
+	if (x->dc.gpu_timer != NULL)
+		x->dc.gpu_worker = xdrm_worker_create("xidcgpu", dc_gpu_look, x);
+	return (x->dc.gpu_worker != NULL);
+}
+
+/* The GPU's are gone by now: nobody calls xi_dc_gpu(). */
+static void
+dc_gpu_fini(struct xi *x)
+{
+
+	if (x->dc.gpu_timer != NULL)		/* first: it kicks the worker */
+		xdrm_timer_destroy(x->dc.gpu_timer);
+	if (x->dc.gpu_worker != NULL)
+		xdrm_worker_destroy(x->dc.gpu_worker);
+	if (x->dc.gpu_lock != NULL)
+		xdrm_lock_destroy(x->dc.gpu_lock);
+	x->dc.gpu_worker = NULL;
 }
 
 void
@@ -1292,6 +1371,7 @@ xi_release(struct xdrm_device *dev)
 	struct xi *x = dev->priv;
 
 	if (x != NULL) {
+		dc_gpu_fini(x);
 		show_firmware(x);
 		dc_off(x);
 		pw2_restore(x);
@@ -1475,6 +1555,10 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	    xi_link_init(&x->link, &x->hw, x->p.trans);
 	error = xdrm_device_init(dev);
 	if (error != 0)
+		goto fail;
+	x->dev = dev;
+	error = ENOMEM;
+	if (!dc_gpu_init(x))
 		goto fail;
 	*out = dev;
 	return (0);

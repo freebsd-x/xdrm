@@ -614,6 +614,8 @@ idle_tick(void *arg)
 		let_sleep(gt);
 		gt->awake = false;
 		gt->n_sleeps++;
+		if (gt->hw.gpu_awake != NULL)
+			gt->hw.gpu_awake(gt->hw.arg, false);
 		if (gt->clock_fast)
 			xdrm_timer_arm(gt->idle_timer,
 			    gt->idle_since + CLOCK_HOLD_NS);
@@ -745,6 +747,8 @@ power_up(struct xi_gt *gt)
 			xdrm_lock_unlock(gt->wake_lock);
 			return (false);
 		}
+		if (gt->hw.gpu_awake != NULL)
+			gt->hw.gpu_awake(gt->hw.arg, true);
 		if (gt->may_sleep)
 			wr(gt, XI_RC_CONTROL, XI_RC_ON);
 		if (gt->may_sleep && rd(gt, XI_RC6_CTX_INFO) == 0) {
