@@ -1779,8 +1779,8 @@ ask_panel(struct xi *x, struct xdrm_device *dev, struct xdrm_connector *conn)
 	    (rd(x, XI_PP_STATUS) & XI_PP_ON) == 0)
 		return;
 	xi_aux_init(&aux, &x->hw, 0);
-	if (xi_dpcd_read(&aux, XI_DPCD_REV, caps, sizeof(caps)) != 0 ||
-	    xi_dpcd_read(&aux, XI_DPCD_LINK_BW, link, sizeof(link)) != 0) {
+	if (xi_dpcd_read(&aux, XDRM_DPCD_REV, caps, sizeof(caps)) != 0 ||
+	    xi_dpcd_read(&aux, XDRM_DPCD_LINK_BW, link, sizeof(link)) != 0) {
 		if (x->hw.log != NULL)
 			x->hw.log(x->hw.arg, "the panel does not answer");
 		return;
@@ -1799,7 +1799,7 @@ ask_panel(struct xi *x, struct xdrm_device *dev, struct xdrm_connector *conn)
 				x->psr.sync = sync & 15;
 		}
 	}
-	len = xi_edid_read(&aux, edid, sizeof(edid));
+	len = xdrm_dp_edid_read(&aux.dp, edid, sizeof(edid));
 	if (len > 0) {
 		xdrm_edid_name(edid, name, sizeof(name));
 		(void)xdrm_connector_set_edid(dev, conn, edid, len);

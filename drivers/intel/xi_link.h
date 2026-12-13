@@ -7,15 +7,13 @@
 #define XI_LINK_H
 
 #include "xi_drv.h"
+#include "xdrm/xdrm_dp.h"
 
 struct xi_link {
 	const struct xi_hw *hw;
 	/* As the firmware set it up. */
 	uint32_t conf, func, buf, tp;
-	unsigned lanes;
-	uint8_t rev, rd_interval;
-	bool tps3;
-	uint8_t bw, lane_set, spread[2], edp_conf, rate;
+	struct xdrm_dp_link dp;	/* the panel's side, and training */
 	char said[96];		/* what training came to */
 };
 

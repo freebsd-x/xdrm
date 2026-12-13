@@ -259,16 +259,7 @@
 #define   XI_TP_NORMAL		(3u << 8)
 #define   XI_TP_PAT3		(4u << 8)
 
-/* The panel's registers (DPCD). */
-#define XI_DPCD_REV		0x000	/* then: max rate, max lanes */
-#define XI_DPCD_LINK_BW		0x100	/* then: lanes in use */
-#define XI_DPCD_PATTERN		0x102
-#define XI_DPCD_LANE_SET	0x103	/* to 0x106 */
-#define XI_DPCD_DOWNSPREAD	0x107	/* then: channel coding */
-#define XI_DPCD_EDP_CONF	0x10a
-#define XI_DPCD_RATE_SET	0x115
-#define XI_DPCD_STATUS		0x202	/* to 0x207 */
-#define XI_DPCD_POWER		0x600	/* 1: on, 2: asleep */
+/* The panel's registers (DPCD): xdrm/xdrm_dp.h. */
 
 /* The GGTT: 8-byte entries in the upper half of BAR 0. */
 #define XI_MMIO_SIZE		0x800000u

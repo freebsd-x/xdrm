@@ -6,9 +6,8 @@
  * The firmware's link, stopped and started: its rate, its lanes and the
  * clocks behind it stay what they were (the clocks keep running), so do the
  * voltages its levels stand for. What a panel forgets without power is how
- * to receive; that is link training. The source sends a pattern, the panel
- * says which lanes it reads and what voltage it would like, until it reads
- * them all: first a clock (pattern 1), then symbols (2 or 3).
+ * to receive; that is link training (xdrm_dp's: this is the port's part of
+ * it, its patterns and levels, and the panel's power).
  *
  * The sequences follow Linux's i915 (MIT): intel_ddi.c, intel_pps.c,
  * intel_dp_link_training.c.
@@ -19,9 +18,6 @@
 
 #define PORT	0		/* a panel is always on port A... */
 #define TRANS	XI_TRANS_EDP	/* ...of this transcoder */
-
-#define PAT_NORMAL	0
-#define PAT_NO_SCRAMBLE	0x20
 
 static inline uint32_t
 rd(struct xi_link *l, uint32_t reg)
@@ -66,20 +62,18 @@ say(struct xi_link *l, const char *what)
 		l->hw->log(l->hw->arg, what);
 }
 
-static struct xi_aux
-aux_on(struct xi_link *l)
+static void
+aux_on(struct xi_link *l, struct xi_aux *a)
 {
-	struct xi_aux a;
 
-	xi_aux_init(&a, l->hw, PORT);
-	return (a);
+	xi_aux_init(a, l->hw, PORT);
 }
 
 bool
 xi_link_init(struct xi_link *l, const struct xi_hw *hw, unsigned trans)
 {
 	struct xi_aux a;
-	uint8_t caps[15], set[2];
+	const struct xdrm_dp_link *d = &l->dp;
 
 	memset(l, 0, sizeof(*l));
 	l->hw = hw;
@@ -89,92 +83,69 @@ xi_link_init(struct xi_link *l, const struct xi_hw *hw, unsigned trans)
 	l->func = rd(l, XI_DDI_FUNC_CTL(TRANS));
 	l->buf = rd(l, XI_DDI_BUF_CTL(PORT));
 	l->tp = rd(l, XI_DP_TP_CTL(PORT));
-	a = aux_on(l);
-	if (xi_dpcd_read(&a, XI_DPCD_REV, caps, sizeof(caps)) != 0 ||
-	    xi_dpcd_read(&a, XI_DPCD_LINK_BW, set, 2) != 0 ||
-	    xi_dpcd_read(&a, XI_DPCD_DOWNSPREAD, l->spread, 2) != 0 ||
-	    xi_dpcd_read(&a, XI_DPCD_EDP_CONF, &l->edp_conf, 1) != 0 ||
-	    xi_dpcd_read(&a, XI_DPCD_RATE_SET, &l->rate, 1) != 0)
+	aux_on(l, &a);
+	if (xdrm_dp_link_read(&a.dp, &l->dp) != 0)
 		return (false);
-	l->rev = caps[0];
-	l->tps3 = (caps[2] & 0x40) != 0;
-	l->rd_interval = caps[14] & 0x7f;
-	if (l->rd_interval > 4)
-		l->rd_interval = 4;
-	l->bw = set[0];
-	l->lane_set = set[1];
-	l->lanes = set[1] & 0x1f;
 	return ((l->conf & XI_CONF_ENABLE) != 0 &&
 	    (l->func & XI_DDI_ENABLE) != 0 &&
 	    XI_DDI_MODE(l->func) == XI_DDI_MODE_DP_SST &&
-	    XI_DDI_LANES(l->func) == l->lanes &&
-	    XI_DDI_LANES(l->buf) == l->lanes &&
-	    (l->lanes == 1 || l->lanes == 2 || l->lanes == 4) &&
+	    XI_DDI_LANES(l->func) == d->lanes &&
+	    XI_DDI_LANES(l->buf) == d->lanes &&
+	    (d->lanes == 1 || d->lanes == 2 || d->lanes == 4) &&
 	    (l->buf & XI_BUF_ENABLE) != 0 && (l->tp & XI_TP_ENABLE) != 0 &&
 	    (l->tp & XI_TP_PATTERN_MASK) == XI_TP_NORMAL &&
 	    /* Its rate, in one way of saying it or the other. */
-	    (l->bw == 6 || l->bw == 10 || l->bw == 20 ||
-	    (l->bw == 0 && caps[0] >= 0x13)));
+	    (d->bw == 6 || d->bw == 10 || d->bw == 20 ||
+	    (d->bw == 0 && d->rev >= 0x13)));
 }
 
 /* ── Training ────────────────────────────────────────────────────────── */
 
-/* Source and panel: this pattern now. */
-static bool
-send_pattern(struct xi_link *l, struct xi_aux *a, unsigned pat)
+/* The port: this pattern now (xdrm_dp tells the panel). */
+static void
+port_pattern(void *arg, unsigned pat)
 {
 	static const uint32_t src[] = {
-		XI_TP_NORMAL, XI_TP_PAT1, XI_TP_PAT2, XI_TP_PAT3,
+		XI_TP_NORMAL, XI_TP_PAT1, XI_TP_PAT2, XI_TP_PAT3, XI_TP_IDLE,
 	};
-	uint8_t b = (uint8_t)pat;
+	struct xi_link *l = arg;
 
-	if (pat != PAT_NORMAL)
-		b |= PAT_NO_SCRAMBLE;
 	wr(l, XI_DP_TP_CTL(PORT), (rd(l, XI_DP_TP_CTL(PORT)) &
 	    ~XI_TP_PATTERN_MASK) | src[pat]);
-	return (xi_dpcd_write(a, XI_DPCD_PATTERN, &b, 1) == 0);
 }
 
-/* Voltage swing v, pre-emphasis p: from now on, on every lane. */
-static bool
-send_level(struct xi_link *l, struct xi_aux *a, unsigned v, unsigned p,
-    unsigned vmax)
+/* Voltage swing v, pre-emphasis p, on every lane: the firmware's table's
+ * entry for it. */
+static void
+port_level(void *arg, unsigned v, unsigned p)
 {
 	static const uint8_t first[] = { 0, 4, 7, 9 };	/* entry of v, p = 0 */
-	uint8_t b[4];
-	unsigned i;
+	struct xi_link *l = arg;
 
 	wr(l, XI_DDI_BUF_CTL(PORT), (rd(l, XI_DDI_BUF_CTL(PORT)) &
 	    ~XI_BUF_LEVEL_MASK) | XI_BUF_LEVEL((uint32_t)first[v] + p));
 	(void)rd(l, XI_DDI_BUF_CTL(PORT));
-	for (i = 0; i < l->lanes; i++)
-		b[i] = (uint8_t)(v | (v == vmax ? 4 : 0) | p << 3 |
-		    (p == 3 ? 0x20 : 0));
-	return (xi_dpcd_write(a, XI_DPCD_LANE_SET, b, l->lanes) == 0);
 }
 
-/* The panel's link status: lanes 0-1, 2-3, aligned, -, wishes 0-1, 2-3. */
-static bool
-lanes_have(struct xi_link *l, const uint8_t *st, unsigned bits)
+static void
+link_say(void *arg, const char *what)
 {
-	unsigned i;
 
-	for (i = 0; i < l->lanes; i++)
-		if (((st[i / 2] >> (i % 2 * 4)) & bits) != bits)
-			return (false);
-	return (true);
+	say(arg, what);
 }
 
 static bool
 train_once(struct xi_link *l)
 {
-	struct xi_aux a = aux_on(l);
-	/* The last level is there only if the firmware's table has it. */
-	unsigned vmax = XI_BUF_LEVEL_OF(l->buf) == 9 ? 3 : 2;
-	unsigned v = 0, p = 0, phase, try, same = 0, i;
-	uint8_t b[2], st[6];
-	bool at_max = false;
+	struct xi_aux a;
 
+	aux_on(l, &a);
+	/* The last level is there only if the firmware's table has it. */
+	l->dp.vmax = XI_BUF_LEVEL_OF(l->buf) == 9 ? 3 : 2;
+	l->dp.pattern = port_pattern;
+	l->dp.level = port_level;
+	l->dp.log = link_say;
+	l->dp.arg = l;
 	/* The port sends pattern 1 from the start. */
 	wr(l, XI_DP_TP_CTL(PORT), XI_TP_ENABLE | (l->tp & XI_TP_ENHANCED) |
 	    XI_TP_PAT1);
@@ -183,80 +154,11 @@ train_once(struct xi_link *l)
 	    XI_BUF_ENABLE);
 	(void)rd(l, XI_DDI_BUF_CTL(PORT));
 	wait_us(l, 600);
-
-	if (xi_dpcd_write(&a, XI_DPCD_DOWNSPREAD, l->spread, 2) != 0)
-		return (false);
-	if (l->edp_conf != 0 &&
-	    xi_dpcd_write(&a, XI_DPCD_EDP_CONF, &l->edp_conf, 1) != 0)
-		return (false);
-	b[0] = l->bw;
-	b[1] = l->lane_set;
-	if (l->bw != 0) {
-		if (xi_dpcd_write(&a, XI_DPCD_LINK_BW, b, 2) != 0)
-			return (false);
-	} else if (xi_dpcd_write(&a, XI_DPCD_LINK_BW + 1, &b[1], 1) != 0 ||
-	    xi_dpcd_write(&a, XI_DPCD_RATE_SET, &l->rate, 1) != 0)
-		return (false);
-
-	for (phase = 1; phase <= 2; phase++) {
-		if (phase == 1 && !send_level(l, &a, v, p, vmax))
-			return (false);
-		if (!send_pattern(l, &a, phase == 1 ? 1 : l->tps3 ? 3 : 2))
-			return (false);
-		for (try = 0;; try++) {
-			unsigned nv = 0, np = 0;
-
-			if (try == (phase == 1 ? 20 : 6)) {
-				say(l, phase == 1 ? "link: no clock" :
-				    "link: no symbols");
-				return (false);
-			}
-			wait_us(l, l->rd_interval != 0 &&
-			    (phase == 2 || l->rev < 0x14) ?
-			    l->rd_interval * 4000u : phase == 1 ? 100 : 400);
-			if (xi_dpcd_read(&a, XI_DPCD_STATUS, st, 6) != 0)
-				return (false);
-			if (phase == 1 && lanes_have(l, st, 1))
-				break;
-			if (phase == 2 && !lanes_have(l, st, 1)) {
-				say(l, "link: the clock was lost");
-				return (false);
-			}
-			if (phase == 2 && lanes_have(l, st, 7) && (st[2] & 1))
-				break;
-			if (phase == 1 && (at_max || same == 5)) {
-				say(l, "link: no clock");
-				return (false);
-			}
-			/* What it would like: the most of any lane. */
-			for (i = 0; i < l->lanes; i++) {
-				unsigned w = st[4 + i / 2] >> (i % 2 * 4);
-
-				if ((w & 3) > nv)
-					nv = w & 3;
-				if ((w >> 2 & 3) > np)
-					np = w >> 2 & 3;
-			}
-			if (nv > 3 - np)	/* together, only so much */
-				nv = 3 - np;
-			if (nv > vmax)
-				nv = vmax;
-			same = nv == v && np == p ? same + 1 : 0;
-			at_max = nv == vmax;
-			v = nv;
-			p = np;
-			if (!send_level(l, &a, v, p, vmax))
-				return (false);
-		}
-	}
-	/* Idle, then whatever the pipe sends. */
-	wr(l, XI_DP_TP_CTL(PORT), (rd(l, XI_DP_TP_CTL(PORT)) &
-	    ~XI_TP_PATTERN_MASK) | XI_TP_IDLE);
-	if (!send_pattern(l, &a, PAT_NORMAL))
+	if (!xdrm_dp_train(&a.dp, &l->dp))
 		return (false);
 	snprintf(l->said, sizeof(l->said), "link: trained, swing %u "
-	    "pre-emphasis %u (the firmware's level %u)", v, p,
-	    XI_BUF_LEVEL_OF(l->buf));
+	    "pre-emphasis %u (the firmware's level %u)", l->dp.swing,
+	    l->dp.preemph, XI_BUF_LEVEL_OF(l->buf));
 	say(l, l->said);
 	return (true);
 }
@@ -276,10 +178,11 @@ port_off(struct xi_link *l)
 void
 xi_link_off(struct xi_link *l)
 {
-	struct xi_aux a = aux_on(l);
+	struct xi_aux a;
 	uint8_t sleep = 2;
 	uint32_t pp;
 
+	aux_on(l, &a);
 	/* The pipe. */
 	wr(l, XI_TRANSCONF(TRANS), rd(l, XI_TRANSCONF(TRANS)) &
 	    ~XI_CONF_ENABLE);
@@ -288,7 +191,7 @@ xi_link_off(struct xi_link *l)
 	wr(l, XI_DDI_FUNC_CTL(TRANS), l->func & ~(XI_DDI_ENABLE |
 	    XI_DDI_PORT_MASK | XI_DDI_MODE_MASK));
 	/* The panel is told before its link goes. */
-	(void)xi_dpcd_write(&a, XI_DPCD_POWER, &sleep, 1);
+	(void)xi_dpcd_write(&a, XDRM_DPCD_POWER, &sleep, 1);
 	port_off(l);
 	/*
 	 * Its power. Forced on first, and the two let go of together: panels
@@ -328,8 +231,8 @@ xi_link_on(struct xi_link *l)
 			port_off(l);
 			wait_us(l, 10000);
 		}
-		a = aux_on(l);
-		(void)xi_dpcd_write(&a, XI_DPCD_POWER, &wake, 1);
+		aux_on(l, &a);
+		(void)xi_dpcd_write(&a, XDRM_DPCD_POWER, &wake, 1);
 		wait_us(l, 1000);
 		ok = train_once(l);
 	}

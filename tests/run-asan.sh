@@ -18,7 +18,7 @@ for f in "$X"/core/*.c "$X"/drivers/fb/xdrm_fbdrv.c "$X"/drivers/intel/xi_readou
 	objs="$objs $o"
 done
 cc -shared -o "$O/libxdrmtest.so" $objs -lpthread
-for t in xdrm_libdrm_test xi_drv_test xi_gt_test xi_gem_test xi_sync_test xi_dmc_test; do
+for t in xdrm_dp_test xdrm_libdrm_test xi_drv_test xi_gt_test xi_gem_test xi_sync_test xi_dmc_test; do
 	c++ -std=c++17 $S $(pkg-config --cflags libdrm gtest) -I"$X/include" -I"$X/contrib" -I"$X/os/user" -c "$X/tests/$t.cc" -o "$O/$t.o"
 	c++ $S -o "$O/$t" "$O/$t.o" -L"$O" -Wl,-rpath,"$O" -lxdrmtest $(pkg-config --libs libdrm gtest_main) -lpthread
 	"$O/$t" "$@"
