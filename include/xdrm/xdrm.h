@@ -320,6 +320,14 @@ struct xdrm_driver {
 	/* Optional: DIRTYFB on a visible framebuffer (rects clipped by caller). */
 	void (*dirty)(struct xdrm_device *dev, struct xdrm_framebuffer *fb,
 	    const struct drm_clip_rect *clips, unsigned nclips);
+	/*
+	 * Optional, both or neither: the panel's backlight, 0 to 100 (at 0
+	 * it can still be read; off is the display's business). -1 / ENXIO
+	 * if it is not the driver's to change. Not called with dev->lock.
+	 * Use xdrm_brightness()/xdrm_set_brightness().
+	 */
+	int (*brightness)(struct xdrm_device *dev);
+	int (*set_brightness)(struct xdrm_device *dev, unsigned percent);
 	void (*release)(struct xdrm_device *dev);
 };
 
@@ -403,6 +411,11 @@ void xdrm_mode_simple(struct drm_mode_modeinfo *m, uint32_t w, uint32_t h,
  */
 size_t xdrm_edid_fix(uint8_t *edid, size_t len);
 void xdrm_edid_name(const uint8_t *edid, char *buf, size_t size);
+/* The panel's backlight, through the driver: -1 / ENXIO if there is none
+ * to change; above 100 is 100. */
+int xdrm_brightness(struct xdrm_device *dev);
+int xdrm_set_brightness(struct xdrm_device *dev, unsigned percent);
+
 int xdrm_connector_set_edid(struct xdrm_device *dev, struct xdrm_connector *c,
     const uint8_t *edid, size_t len);
 /* Finishes object setup (properties, initial state). 0 or errno. */

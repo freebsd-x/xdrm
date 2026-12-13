@@ -655,3 +655,23 @@ xdrm_device_free(struct xdrm_device *dev)
 		xdrm_lock_destroy(dev->lock);
 	xdrm_free(dev);
 }
+
+/* ── Backlight ───────────────────────────────────────────────────────── */
+
+int
+xdrm_brightness(struct xdrm_device *dev)
+{
+
+	return (dev->driver->brightness != NULL ?
+	    dev->driver->brightness(dev) : -1);
+}
+
+int
+xdrm_set_brightness(struct xdrm_device *dev, unsigned percent)
+{
+
+	if (dev->driver->set_brightness == NULL)
+		return (ENXIO);
+	return (dev->driver->set_brightness(dev, percent > 100 ? 100 :
+	    percent));
+}

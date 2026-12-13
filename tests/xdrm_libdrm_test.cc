@@ -18,6 +18,10 @@
 #include <vector>
 
 #include "../os/user/xdrm_test.h"
+extern "C" {
+int xdrm_brightness(struct xdrm_device*);
+int xdrm_set_brightness(struct xdrm_device*, unsigned percent);
+}
 
 namespace {
 
@@ -556,6 +560,12 @@ TEST_F(Xdrm, EventSpaceIsBounded) {
     }
     EXPECT_EQ(4096 / 32, ok);
     EXPECT_EQ(ENOMEM, err);
+}
+
+// A driver without a backlight: none, and nothing set.
+TEST_F(Xdrm, NoBacklightWithoutTheDriversSay) {
+    EXPECT_EQ(-1, xdrm_brightness(xdrm_test_device()));
+    EXPECT_EQ(ENXIO, xdrm_set_brightness(xdrm_test_device(), 50));
 }
 
 TEST_F(Xdrm, DpmsTurnsTheCrtcOffAndOn) {

@@ -20,13 +20,16 @@ namespace {
 
 // A panel at the other end of the AUX channel.
 struct Panel {
-    uint8_t dpcd[0x1000] = {};
+    uint8_t dpcd[0x3000] = {};
     uint8_t edid[256] = {};
     unsigned edid_at = 0;
     unsigned defers = 0;      // so many asks answered "again" first
     bool nack = false;        // answers "no"
     bool silent = false;      // answers nothing
     unsigned messages = 0;
+    // Writes to this register taken so many times, then refused.
+    unsigned refuse_reg = ~0u, refuse_after = 0;
+    std::vector<std::pair<unsigned, uint8_t>> writes;  // register, first byte
     // What it takes to read every lane: the swing for the clock, the
     // pre-emphasis for the symbols. (A swing above 3 is never enough.)
     unsigned need_v = 0, need_p = 0;
@@ -81,7 +84,12 @@ struct Panel {
             return 1 + n;
         }
         if (cmd == 0x8) {  // DPCD write
+            if (addr == refuse_reg && refuse_after-- == 0) {
+                answer[0] = 0x10;
+                return 1;
+            }
             memcpy(dpcd + addr, msg + 4, n);
+            writes.push_back({addr, msg[4]});
             if (addr == 0x102) pattern_regs.push_back(dpcd[0x102]);
             char s[16];
             snprintf(s, sizeof(s), "D%x", addr);
@@ -312,6 +320,76 @@ TEST_F(Dp, NoLanesNoTraining) {
     readyToTrain();
     EXPECT_FALSE(xdrm_dp_train(&aux, &link));
     EXPECT_TRUE(panel.patterns.empty());
+}
+
+// Panel self refresh: what it says of it.
+TEST_F(Dp, ReadsWhatThePanelHasOfSelfRefresh) {
+    xdrm_dp_psr psr{};
+    ASSERT_EQ(0, xdrm_dp_psr_read(&aux, &psr));
+    EXPECT_FALSE(psr.can);
+    panel.dpcd[0x070] = 1;
+    panel.dpcd[0x071] = 2 << 1;  // 220 us
+    panel.dpcd[0x2009] = 0x23;   // 3 frames (the high half is something else)
+    ASSERT_EQ(0, xdrm_dp_psr_read(&aux, &psr));
+    EXPECT_TRUE(psr.can);
+    EXPECT_EQ(220u, psr.setup_us);
+    EXPECT_EQ(3u, psr.sync_frames);
+    panel.dpcd[0x071] = 6 << 1;
+    ASSERT_EQ(0, xdrm_dp_psr_read(&aux, &psr));
+    EXPECT_EQ(0u, psr.setup_us);
+    panel.silent = true;
+    EXPECT_EQ(EIO, xdrm_dp_psr_read(&aux, &psr));
+    EXPECT_FALSE(psr.can);
+}
+
+// Set up, then on, then awake; off again.
+TEST_F(Dp, SelfRefreshOnAndOff) {
+    ASSERT_EQ(0, xdrm_dp_psr_enable(&aux));
+    EXPECT_EQ((std::vector<std::pair<unsigned, uint8_t>>{{0x170, 0x04}, {0x170, 0x05}, {0x600, 1}}),
+              panel.writes);
+    xdrm_dp_psr_disable(&aux);
+    EXPECT_EQ(0, panel.dpcd[0x170]);
+}
+
+// It refuses the second step: left off, and said so.
+TEST_F(Dp, SelfRefreshRefused) {
+    panel.refuse_reg = 0x170;
+    panel.refuse_after = 1;
+    EXPECT_EQ(EIO, xdrm_dp_psr_enable(&aux));
+    EXPECT_EQ(0, panel.dpcd[0x170]);  // the first step undone
+    // Refused at the first: not woken for it.
+    panel.writes.clear();
+    panel.dpcd[0x170] = 0x55;
+    panel.refuse_reg = 0x170;
+    panel.refuse_after = 0;
+    EXPECT_EQ(EIO, xdrm_dp_psr_enable(&aux));
+    EXPECT_EQ(panel.writes.end(), std::find(panel.writes.begin(), panel.writes.end(),
+                                            std::make_pair(0x600u, uint8_t(1))));
+}
+
+// (Not DisplayPort, but here for want of a core-only suite.) The panel's
+// backlight through the framework: what the driver says, and never more
+// than 100 asked of it.
+unsigned g_asked;
+int brightness(xdrm_device*) { return 42; }
+int setBrightness(xdrm_device*, unsigned p) {
+    g_asked = p;
+    return 0;
+}
+
+TEST(Backlight, ThroughTheDriver) {
+    xdrm_driver drv{};
+    drv.name = "test";
+    drv.brightness = brightness;
+    drv.set_brightness = setBrightness;
+    xdrm_device* dev = xdrm_device_alloc(&drv, nullptr);
+    ASSERT_NE(nullptr, dev);
+    EXPECT_EQ(42, xdrm_brightness(dev));
+    EXPECT_EQ(0, xdrm_set_brightness(dev, 70));
+    EXPECT_EQ(70u, g_asked);
+    EXPECT_EQ(0, xdrm_set_brightness(dev, 250));
+    EXPECT_EQ(100u, g_asked);
+    xdrm_device_free(dev);
 }
 
 }  // namespace

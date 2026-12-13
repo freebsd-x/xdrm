@@ -1276,21 +1276,16 @@ static void
 psr_on(struct xi *x)
 {
 	struct xi_aux aux;
-	uint8_t v;
 	unsigned idle = x->psr.sync + 1 > 6 ? x->psr.sync + 1 : 6;
 
 	if (x->psr.on || (x->psr.why = psr_blocker(x)) != NULL)
 		return;
 	/* (The DMC sleeps only in PSR: the AUX channel is there now.) */
 	xi_aux_init(&aux, &x->hw, 0);
-	v = 0x04;		/* CRC checks; the link may go off */
-	if (xi_dpcd_write(&aux, 0x170, &v, 1) != 0)
-		goto fail;
-	v |= 0x01;
-	if (xi_dpcd_write(&aux, 0x170, &v, 1) != 0)
-		goto fail;
-	v = 1;			/* D0 */
-	(void)xi_dpcd_write(&aux, 0x600, &v, 1);
+	if (xdrm_dp_psr_enable(&aux.dp) != 0) {
+		x->psr.why = "the panel did not take it";
+		return;
+	}
 	wr(x, XI_PSR_DEBUG, XI_PSR_MASK_HPD | XI_PSR_MASK_MEMUP |
 	    XI_PSR_MASK_LPSP | XI_PSR_MASK_MAX_SLEEP | XI_PSR_MASK_REG_WRITE);
 	wr(x, XI_PSR_CTL(XI_TRANS_EDP), (rd(x, XI_PSR_CTL(XI_TRANS_EDP)) & XI_PSR_RESTORE_CTX) |
@@ -1298,18 +1293,12 @@ psr_on(struct xi *x)
 	    XI_PSR_TP2_2500US | XI_PSR_CRC | XI_PSR_IDLE_FRAMES(idle > 15 ?
 	    15 : idle));
 	x->psr.on = true;
-	return;
-fail:
-	x->psr.why = "the panel did not take it";
-	v = 0;
-	(void)xi_dpcd_write(&aux, 0x170, &v, 1);
 }
 
 static void
 psr_off(struct xi *x)
 {
 	struct xi_aux aux;
-	uint8_t v = 0;
 	int i;
 
 	if (!x->psr.on)
@@ -1321,7 +1310,7 @@ psr_off(struct xi *x)
 	for (i = 0; i < 200 && XI_PSR_STATE(rd(x, XI_PSR_STATUS)) != 0; i++)
 		x->hw.delay_us(x->hw.arg, 1000);
 	xi_aux_init(&aux, &x->hw, 0);
-	(void)xi_dpcd_write(&aux, 0x170, &v, 1);
+	xdrm_dp_psr_disable(&aux.dp);
 }
 
 void
@@ -1743,6 +1732,8 @@ static const struct xdrm_driver xi_driver = {
 	.master_changed = xi_master,
 	.vblank_elapsed = xi_vblank_elapsed,
 	.dirty = xi_dirty,
+	.brightness = xi_brightness,
+	.set_brightness = xi_set_brightness,
 	.release = xi_release,
 };
 
@@ -1786,17 +1777,12 @@ ask_panel(struct xi *x, struct xdrm_device *dev, struct xdrm_connector *conn)
 		return;
 	}
 	{
-		/* PSR: 0x070 version, 0x071 setup time; 0x2009 frames to resync. */
-		static const unsigned setup[8] = { 330, 275, 220, 165, 110, 55,
-		    0, 330 };
-		uint8_t psr[2], sync = 0;
+		struct xdrm_dp_psr psr;
 
-		if (xi_dpcd_read(&aux, 0x070, psr, sizeof(psr)) == 0 &&
-		    psr[0] != 0) {
+		if (xdrm_dp_psr_read(&aux.dp, &psr) == 0 && psr.can) {
 			x->psr.can = true;
-			x->psr.setup_us = setup[psr[1] >> 1 & 7];
-			if (xi_dpcd_read(&aux, 0x2009, &sync, 1) == 0)
-				x->psr.sync = sync & 15;
+			x->psr.setup_us = psr.setup_us;
+			x->psr.sync = psr.sync_frames;
 		}
 	}
 	len = xdrm_dp_edid_read(&aux.dp, edid, sizeof(edid));

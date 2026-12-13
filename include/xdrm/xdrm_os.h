@@ -38,6 +38,17 @@
 extern "C" {
 #endif
 
+#ifdef _KERNEL
+/*
+ * FreeBSD (os/freebsd/xdrm_console.c). The screen is the console's again:
+ * vt repaints all of it at its next flush (fits a driver's console_restore
+ * hook; arg unused). And a drm-kmod driver that owns the display instead
+ * (its module's name), or NULL: a driver does not attach then.
+ */
+void xdrm_console_restore(void *arg);
+const char *xdrm_native_driver(void);
+#endif
+
 /* Memory. May sleep; returns zeroed memory or NULL. */
 void *xdrm_zalloc(size_t size);
 void xdrm_free(void *p);

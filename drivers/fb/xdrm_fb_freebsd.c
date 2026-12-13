@@ -33,32 +33,6 @@ static struct xdrm_device *fb_dev;
 static void *fb_map;
 static uint64_t fb_map_size;
 
-static const char *const native_drivers[] = {
-	"drmn", "i915kms", "amdgpu", "radeonkms",
-};
-
-/* vt's device; vt.h does not declare it. */
-extern struct vt_device *main_vd;
-
-/*
- * The screen is the console's again: make vt(4) repaint all of it at its
- * next flush, as it does after a window switch. A window in graphics mode
- * (a session) is left alone by vt; a text console comes back.
- */
-static void
-console_restore(void *arg)
-{
-	struct vt_device *vd = main_vd;
-
-	(void)arg;
-	if (!vty_enabled(VTY_VT) || vd == NULL || vd->vd_curwindow == NULL)
-		return;
-	VT_LOCK(vd);
-	vd->vd_flags |= VDF_INVALID;
-	VT_UNLOCK(vd);
-	vt_resume_flush_timer(vd->vd_curwindow, 0);
-}
-
 static int
 find_scanout(struct xdrm_fb_scanout *so)
 {
@@ -101,20 +75,13 @@ static int
 xdrm_fb_load(void)
 {
 	struct xdrm_fb_scanout so;
-	unsigned i;
+	const char *native;
 	int error;
 
-	for (i = 0; i < nitems(native_drivers); i++) {
-		bool loaded;
-
-		MOD_SLOCK;
-		loaded = module_lookupbyname(native_drivers[i]) != NULL;
-		MOD_SUNLOCK;
-		if (loaded) {
-			printf("xdrm_fb: %s is loaded and owns the display; "
-			    "not attaching\n", native_drivers[i]);
-			return (EBUSY);
-		}
+	if ((native = xdrm_native_driver()) != NULL) {
+		printf("xdrm_fb: %s is loaded and owns the display; "
+		    "not attaching\n", native);
+		return (EBUSY);
 	}
 	error = find_scanout(&so);
 	if (error != 0) {
@@ -127,7 +94,7 @@ xdrm_fb_load(void)
 	if (fb_map == NULL)
 		return (ENOMEM);
 	so.vaddr = fb_map;
-	so.console_restore = console_restore;
+	so.console_restore = xdrm_console_restore;
 	error = xdrm_fbdrv_create(&so, &fb_dev);
 	if (error == 0)
 		error = xdrm_device_register(fb_dev);

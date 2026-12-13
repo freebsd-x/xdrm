@@ -309,3 +309,55 @@ xdrm_dp_train(struct xdrm_dp_aux *a, struct xdrm_dp_link *l)
 	l->preemph = p;
 	return (true);
 }
+
+/* ── Panel self refresh ──────────────────────────────────────────────── */
+
+#define PSR_ENABLE	0x01
+#define PSR_CRC		0x04	/* CRC checks; the main link may go off */
+
+int
+xdrm_dp_psr_read(struct xdrm_dp_aux *a, struct xdrm_dp_psr *p)
+{
+	/* 0x071 bits 3:1: the setup time, in steps of 55 us down from 330. */
+	static const unsigned setup[8] = { 330, 275, 220, 165, 110, 55, 0,
+	    330 };
+	uint8_t b[2], sync;
+
+	memset(p, 0, sizeof(*p));
+	if (xdrm_dpcd_read(a, XDRM_DPCD_PSR_SUPPORT, b, sizeof(b)) != 0)
+		return (EIO);
+	if (b[0] == 0)
+		return (0);
+	p->can = true;
+	p->setup_us = setup[b[1] >> 1 & 7];
+	if (xdrm_dpcd_read(a, XDRM_DPCD_SYNC_LATENCY, &sync, 1) == 0)
+		p->sync_frames = sync & 15;
+	return (0);
+}
+
+int
+xdrm_dp_psr_enable(struct xdrm_dp_aux *a)
+{
+	uint8_t v = PSR_CRC;
+
+	/* Set up first, then on: as the standard has it. */
+	if (xdrm_dpcd_write(a, XDRM_DPCD_PSR_CONF, &v, 1) != 0)
+		goto fail;
+	v |= PSR_ENABLE;
+	if (xdrm_dpcd_write(a, XDRM_DPCD_PSR_CONF, &v, 1) != 0)
+		goto fail;
+	v = 1;			/* D0 */
+	(void)xdrm_dpcd_write(a, XDRM_DPCD_POWER, &v, 1);
+	return (0);
+fail:
+	xdrm_dp_psr_disable(a);
+	return (EIO);
+}
+
+void
+xdrm_dp_psr_disable(struct xdrm_dp_aux *a)
+{
+	uint8_t v = 0;
+
+	(void)xdrm_dpcd_write(a, XDRM_DPCD_PSR_CONF, &v, 1);
+}

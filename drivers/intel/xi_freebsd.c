@@ -53,28 +53,6 @@ struct xi_softc {
 	const struct firmware *dmc;	/* the DMC's program, or NULL */
 };
 
-static const char *const native_drivers[] = {
-	"i915kms", "amdgpu", "radeonkms",
-};
-
-/* vt's device; vt.h does not declare it. */
-extern struct vt_device *main_vd;
-
-/* As in xdrm_fb: the next flush repaints the whole console. */
-static void
-console_restore(void *arg)
-{
-	struct vt_device *vd = main_vd;
-
-	(void)arg;
-	if (!vty_enabled(VTY_VT) || vd == NULL || vd->vd_curwindow == NULL)
-		return;
-	VT_LOCK(vd);
-	vd->vd_flags |= VDF_INVALID;
-	VT_UNLOCK(vd);
-	vt_resume_flush_timer(vd->vd_curwindow, 0);
-}
-
 static uint32_t
 xi_rd(void *arg, uint32_t reg)
 {
@@ -358,21 +336,13 @@ xi_attach(device_t dev)
 {
 	struct xi_softc *sc = device_get_softc(dev);
 	struct xi_hw hw;
-	const char *why = NULL;
-	unsigned i, ggms;
+	const char *why = NULL, *native;
+	unsigned ggms;
 	int dmar = 0, error;
 
-	for (i = 0; i < nitems(native_drivers); i++) {
-		bool loaded;
-
-		MOD_SLOCK;
-		loaded = module_lookupbyname(native_drivers[i]) != NULL;
-		MOD_SUNLOCK;
-		if (loaded) {
-			device_printf(dev, "%s is loaded: not attaching\n",
-			    native_drivers[i]);
-			return (EBUSY);
-		}
+	if ((native = xdrm_native_driver()) != NULL) {
+		device_printf(dev, "%s is loaded: not attaching\n", native);
+		return (EBUSY);
 	}
 	/* The GGTT is given physical addresses. */
 	TUNABLE_INT_FETCH("hw.dmar.enable", &dmar);
@@ -401,7 +371,7 @@ xi_attach(device_t dev)
 	hw.delay_us = xi_delay;
 	/* 2^ggms MB of 8-byte entries, one per 4 KB page. */
 	hw.ggtt_size = ggms == 0 ? 0 : (uint64_t)(1u << ggms) << 29;
-	hw.console_restore = console_restore;
+	hw.console_restore = xdrm_console_restore;
 	hw.log = xi_log;
 	hw.hw_cursor = true;
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.hw_cursor", &hw.hw_cursor);
@@ -465,7 +435,7 @@ xi_attach(device_t dev)
 		    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 		    "gpu_status", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE,
 		    sc, 0, xi_sysctl_status, "A", "what the GPU is up to");
-	if (xi_brightness(sc->dev) >= 0)
+	if (xdrm_brightness(sc->dev) >= 0)
 		sc->light = backlight_register("intel_backlight", dev);
 	return (0);
 fail:
@@ -542,7 +512,7 @@ static int
 xi_light_get(device_t dev, struct backlight_props *props)
 {
 	struct xi_softc *sc = device_get_softc(dev);
-	int percent = xi_brightness(sc->dev);
+	int percent = xdrm_brightness(sc->dev);
 
 	if (percent < 0)
 		return (ENXIO);
@@ -556,7 +526,7 @@ xi_light_set(device_t dev, struct backlight_props *props)
 {
 	struct xi_softc *sc = device_get_softc(dev);
 
-	return (xi_set_brightness(sc->dev, props->brightness));
+	return (xdrm_set_brightness(sc->dev, props->brightness));
 }
 
 static int

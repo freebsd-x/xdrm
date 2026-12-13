@@ -26,6 +26,8 @@ void xi_dc_status(struct xdrm_device*, char*, size_t);
 int xi_display_suspend(struct xdrm_device*);
 int xi_display_resume(struct xdrm_device*);
 void xi_dc_gpu(struct xdrm_device*, bool);
+int xdrm_brightness(struct xdrm_device*);
+int xdrm_set_brightness(struct xdrm_device*, unsigned percent);
 }
 
 namespace {
@@ -399,6 +401,12 @@ TEST_F(Intel, Brightness) {
         ASSERT_EQ(0, xi_set_brightness(dev, p));
         ASSERT_EQ(p, xi_brightness(dev));
     }
+    // The same through the framework, as the backlight device has it.
+    ASSERT_EQ(0, xdrm_set_brightness(dev, 40));
+    EXPECT_EQ(40, xdrm_brightness(dev));
+    EXPECT_EQ(40, xi_brightness(dev));
+    ASSERT_EQ(0, xdrm_set_brightness(dev, 150));
+    EXPECT_EQ(100, xdrm_brightness(dev));
     EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
     xi_set_brightness(dev, 0);
     EXPECT_EQ(SIM_LIGHT_MAX / 50u, sim_light()) << "never quite dark";
@@ -524,6 +532,8 @@ TEST_F(Intel, LeavesAStrangeLightAlone) {
         start();
         EXPECT_EQ(-1, xi_brightness(xdrm_test_device()));
         EXPECT_NE(0, xi_set_brightness(xdrm_test_device(), 50));
+        EXPECT_EQ(-1, xdrm_brightness(xdrm_test_device()));
+        EXPECT_EQ(ENXIO, xdrm_set_brightness(xdrm_test_device(), 50));
         ASSERT_EQ(0, on(screenful(0x55)));
         ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
         EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));

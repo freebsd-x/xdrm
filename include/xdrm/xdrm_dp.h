@@ -13,6 +13,9 @@
 
 /* The panel's registers (DPCD). */
 #define XDRM_DPCD_REV		0x000	/* then: max rate, max lanes, ... */
+#define XDRM_DPCD_PSR_SUPPORT	0x070	/* version; then its setup time */
+#define XDRM_DPCD_PSR_CONF	0x170
+#define XDRM_DPCD_SYNC_LATENCY	0x2009	/* frames to resync, low half */
 #define XDRM_DPCD_LINK_BW	0x100	/* then: lanes in use */
 #define XDRM_DPCD_PATTERN	0x102
 #define XDRM_DPCD_LANE_SET	0x103	/* to 0x106 */
@@ -74,5 +77,23 @@ int xdrm_dp_link_read(struct xdrm_dp_aux *a, struct xdrm_dp_link *l);
  * every lane.
  */
 bool xdrm_dp_train(struct xdrm_dp_aux *a, struct xdrm_dp_link *l);
+
+/*
+ * Panel self refresh (PSR1), the panel's side: it keeps the last frame and
+ * shows it while the source sends nothing. The source's side is the
+ * driver's: told after the panel is, stopped before the panel is told.
+ */
+struct xdrm_dp_psr {
+	bool can;		/* the panel has it */
+	unsigned setup_us;	/* it takes so long to set up for it */
+	unsigned sync_frames;	/* frames to catch up again after */
+};
+
+/* What the panel says of it (can false if it has none). 0 or EIO. */
+int xdrm_dp_psr_read(struct xdrm_dp_aux *a, struct xdrm_dp_psr *p);
+/* The panel on (and awake), with CRC checks; the link may go off. 0, or EIO
+ * and the panel left off. */
+int xdrm_dp_psr_enable(struct xdrm_dp_aux *a);
+void xdrm_dp_psr_disable(struct xdrm_dp_aux *a);
 
 #endif
