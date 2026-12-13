@@ -84,3 +84,15 @@ run.sh desktop.
    firmware wrote: the driver copies them at takeover and writes them
    back on resume too.
 5. Hardware: suspend with the console, then with the desktop.
+   Console: PASSED 2026-12-13 (hwtest/suspend.sh, the build of 9952d50
+   with panel_off=1): 16 s in S3, woken by the power button; the mode,
+   both GGTT checksums and the link came back, flips (linear, X, Y)
+   right, PSR and DC5 work, no underruns, the Vulkan test passes.
+   Different after resume, to look at:
+   - the link trains at level 0 (the firmware's was level 4);
+   - 0x45520 (DC_STATE_DEBUG?) 0x3 -> 0, 0x46430 (CHICKEN_DCPR_1?)
+     0xc0000008 -> 0x8: set by the firmware, not replayed;
+   - the DMC's program RAM (0x80000...) reads otherwise (DC5 still
+     entered after it).
+   Next: the current build (with 6969a81, 4fcd636) again, then the
+   desktop (docs/sleep.md).
