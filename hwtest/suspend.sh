@@ -53,6 +53,10 @@ if [ "$MODE" = now ] && ! ours; then
 	echo "the driver loaded is not the one suspend.sh load loaded: run that first"
 	exit 1
 fi
+if [ "$MODE" = now ] && ! pgrep -q freebsdx; then
+	echo "the desktop isn't running: start it first (now tests the desktop)"
+	exit 1
+fi
 if [ "$MODE" = console ] && pgrep -q freebsdx; then
 	echo "the desktop runs: stop it first (or use load + now)"
 	exit 1
