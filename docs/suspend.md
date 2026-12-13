@@ -103,5 +103,7 @@ run.sh desktop.
      client loaded it (the second "DMC program 1.4") and DC5 was
      entered. Bit 31 of CHICKEN_DCPR_1 was the firmware's; Linux sets
      nothing there on gen9 either.
-   Next: the current build (with 6969a81, 4fcd636) again, then the
-   desktop (docs/sleep.md).
+   Again 2026-12-13 20:18 (the same build): passed, 14 s, flips at
+   60 Hz. The current build (ca16312, with 6969a81 and 4fcd636): passed
+   20:21, 17 s, the same in every check. Next: the desktop (suspend.sh
+   load, the desktop, suspend.sh now; then docs/sleep.md).
