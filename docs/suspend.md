@@ -1,7 +1,9 @@
 # Suspend and resume (xdrm_intel)
 
-Today `xi_suspend` refuses (EOPNOTSUPP), so the machine can't sleep while
-the driver is loaded. The driver only ever took over the picture the
+Suspend works (step 5: passed on hardware), but only with
+hw.xdrm_intel.panel_off=1; without it `xi_suspend` refuses (EOPNOTSUPP)
+and the machine can't sleep while the driver is loaded. It began as
+follows. The driver only ever took over the picture the
 firmware lit; after S3 the display has no power, and on resume the
 firmware does not light it again. Resume therefore has to bring the
 display up from nothing.
@@ -88,11 +90,18 @@ run.sh desktop.
    with panel_off=1): 16 s in S3, woken by the power button; the mode,
    both GGTT checksums and the link came back, flips (linear, X, Y)
    right, PSR and DC5 work, no underruns, the Vulkan test passes.
-   Different after resume, to look at:
-   - the link trains at level 0 (the firmware's was level 4);
-   - 0x45520 (DC_STATE_DEBUG?) 0x3 -> 0, 0x46430 (CHICKEN_DCPR_1?)
-     0xc0000008 -> 0x8: set by the firmware, not replayed;
-   - the DMC's program RAM (0x80000...) reads otherwise (DC5 still
-     entered after it).
+   Different after resume, all as they should be:
+   - the link trains at level 0 (the firmware's was level 4): training
+     starts at swing 0 / pre-emphasis 0 and goes up only when the panel
+     asks, as Linux's does (intel_dp_reset_link_train zeroes train_set);
+     this panel was content at 0.
+   - DC_STATE_DEBUG (0x45520) 0x3 -> 0, CHICKEN_DCPR_1 (0x46430) bit 30
+     (Wa #1183) clear, the DMC's program RAM (0x80000) unreadable: the
+     dump ran before a client showed anything, and the DMC program is
+     loaded (setting DC_STATE_DEBUG's masks) and DC enabled (setting
+     bit 30) only then; core_on forgets the program S3 lost. The next
+     client loaded it (the second "DMC program 1.4") and DC5 was
+     entered. Bit 31 of CHICKEN_DCPR_1 was the firmware's; Linux sets
+     nothing there on gen9 either.
    Next: the current build (with 6969a81, 4fcd636) again, then the
    desktop (docs/sleep.md).
