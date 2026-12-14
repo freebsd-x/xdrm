@@ -349,6 +349,17 @@ xdrm_wakeup(void *chan)
 
 /* ── The rest ────────────────────────────────────────────────────────── */
 
+#ifdef XDRM_FUZZ
+/*
+ * Fuzzing (tests/fuzz): a user address is an offset into the fuzzer's own
+ * buffer, and anything outside it faults, as copyin(9) does. A plain memcpy
+ * of a made-up address would crash the harness where the kernel returns
+ * EFAULT.
+ */
+uint8_t *xdrm_fuzz_arena;
+uint64_t xdrm_fuzz_arena_len;
+#endif
+
 int
 xdrm_copyin(uint64_t uptr, void *kaddr, size_t len)
 {
@@ -356,6 +367,14 @@ xdrm_copyin(uint64_t uptr, void *kaddr, size_t len)
 		return (0);
 	if (uptr == 0)
 		return (EFAULT);
+#ifdef XDRM_FUZZ
+	if (xdrm_fuzz_arena != NULL) {
+		if (uptr > xdrm_fuzz_arena_len || len > xdrm_fuzz_arena_len - uptr)
+			return (EFAULT);
+		memcpy(kaddr, xdrm_fuzz_arena + uptr, len);
+		return (0);
+	}
+#endif
 	memcpy(kaddr, (const void *)(uintptr_t)uptr, len);
 	return (0);
 }
@@ -367,6 +386,14 @@ xdrm_copyout(const void *kaddr, uint64_t uptr, size_t len)
 		return (0);
 	if (uptr == 0)
 		return (EFAULT);
+#ifdef XDRM_FUZZ
+	if (xdrm_fuzz_arena != NULL) {
+		if (uptr > xdrm_fuzz_arena_len || len > xdrm_fuzz_arena_len - uptr)
+			return (EFAULT);
+		memcpy(xdrm_fuzz_arena + uptr, kaddr, len);
+		return (0);
+	}
+#endif
 	memcpy((void *)(uintptr_t)uptr, kaddr, len);
 	return (0);
 }
