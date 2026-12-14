@@ -73,6 +73,12 @@ if [ -z "${XI_SUSPEND_CHILD:-}" ]; then
 fi
 
 say() { echo "$*" >> "$R"; sync; }
+# How often the desktop has come back to its VT, from its log: fbx-startx
+# keeps it in the state folder; scripts/startx kept it in the source tree's
+# logs/.
+LOG=/home/wheel/.local/state/freebsdx/freebsdx.log
+[ -f "$LOG" ] || LOG=/home/wheel/freebsd-x/logs/freebsdx.log
+backs() { grep -c 'back on our VT' "$LOG" 2>/dev/null || echo 0; }
 run() { say "== $*"; "$@" >> "$R" 2>&1; rc=$?; say "-- exit $rc"; return $rc; }
 said() { dmesg | grep -E '^(drmn|xdrm|vgapci)|suspend|resume|wakeup|acpi.*sleep' | tail -60; }
 say "$(date) $(uname -r) mode $MODE"
@@ -104,13 +110,21 @@ while [ $i -lt 120 ]; do
 done
 if [ $slept -gt 0 ]; then say "== back after ${slept} s asleep"; else say "== it did not sleep"; fi
 sleep 5		# what wakes after us, too
-say "== after"
+say "== after ($(date +%T); desktop came back $(backs) times)"
 timeout 10 "$D/xi_dump" >> "$R" 2>&1; sync
 if loaded xdrm_intel; then
 	say "underruns: $(sysctl -n dev.drmn.0.underruns 2>/dev/null)"
 	say "psr: $(sysctl -n dev.drmn.0.psr 2>/dev/null)"
 	say "dc: $(sysctl -n dev.drmn.0.dc 2>/dev/null)"
 	say "gpu: $(sysctl -n dev.drmn.0.gpu_status 2>/dev/null)"
+fi
+if [ "$MODE" = now ]; then
+	# Has the desktop's repaint reached the plane by now? (Its own log
+	# says when it came back to its VT: compare the times.)
+	sleep 10
+	say "== 15 s after ($(date +%T); desktop came back $(backs) times)"
+	timeout 10 "$D/xi_dump" 2>&1 | grep -E 'plane ctl|takeover|^psr|^dc' >> "$R"
+	say "psr: $(sysctl -n dev.drmn.0.psr 2>/dev/null)"
 fi
 if [ "$MODE" = console ]; then
 	run timeout -k 5 20 "$D/xdrm_try" --show 5 && OK=1 || OK=
