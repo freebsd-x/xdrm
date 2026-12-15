@@ -26,7 +26,13 @@ done
 if loaded xdrm_radeon.ko; then echo "already loaded: radeon.sh unload"; exit 1; fi
 say() { echo "$*" | tee -a "$R"; sync; }
 run() { say "== $*"; "$@" >> "$R" 2>&1; rc=$?; say "-- exit $rc"; return $rc; }
-said() { dmesg | tail -60 | grep -E '^(drmn|xdrm|vgapci)'; }
+said() { dmesg | grep -E '^(drmn|xdrm|vgapci)' | tail -20; }
+# How fast the card is connected, at its end and the other.
+link() {
+	for d in vgapci0 "$(sysctl -n dev.vgapci.0.%parent | sed 's/^pci/pcib/')"; do
+		echo "link of $d:"; pciconf -lc "$d" 2>&1 | grep -E 'link|speed|pciconf'
+	done
+}
 [ -s "$R" ] && mv "$R" "$R.prev"
 : > "$R"; chown "$(stat -f %u:%g "$D")" "$R"
 say "$(date) $(uname -r) $1"
@@ -39,7 +45,7 @@ if run kldload "$D/xdrm.ko" && run kldload "$D/xdrm_radeon.ko"; then
 		run timeout 10 "$D/xdrm_try" /dev/dri/card0 || OK=1
 		if [ "$1" = show ] && [ $OK = 0 ]; then
 			echo "Colour bars on the screen now, for about 15 seconds..."
-			(sleep 4; timeout 20 "$D/xr_dump" > "$D/during.txt" 2>&1; sync) &
+			(sleep 4; { link; timeout 20 "$D/xr_dump"; } > "$D/during.txt" 2>&1; sync) &
 			run timeout -k 5 40 "$D/xdrm_try" /dev/dri/card0 --show 10 || OK=1
 			wait
 			say "== the display while the bars showed"; cat "$D/during.txt" >> "$R"

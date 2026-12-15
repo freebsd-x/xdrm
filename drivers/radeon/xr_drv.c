@@ -53,6 +53,10 @@ struct xr {
 	unsigned cursor_now;
 	uint32_t cursor_image[CURSOR_DIM * CURSOR_DIM];	/* what it shows */
 	uint32_t cursor_new[CURSOR_DIM * CURSOR_DIM];
+
+	/* Where the time went since ours came on screen; ns. */
+	uint64_t pictures, copied;	/* how many; bytes */
+	uint64_t wait_ns, copy_ns, flush_ns, longest_ns;
 };
 
 /* An alpha channel would have nothing behind it to show. */
@@ -162,6 +166,9 @@ copy(struct xr *x, unsigned i)
 		memcpy(to + ((size_t)y * x->fw.pitch + (size_t)r->x1) * 4,
 		    from + (size_t)y * fb->pitches[0] + (size_t)r->x1 * 4,
 		    (size_t)(r->x2 - r->x1) * 4);
+	if (r->x2 > r->x1 && r->y2 > r->y1)
+		x->copied += (uint64_t)(r->x2 - r->x1) *
+		    (uint64_t)(r->y2 - r->y1) * 4;
 	memset(r, 0, sizeof(*r));
 }
 
@@ -195,13 +202,48 @@ static void
 show_primary(struct xr *x)
 {
 	unsigned next = (x->now + 1) % PICTURES;
+	uint64_t t0, t1, t2, t3;
 
 	/* Until then the display still reads the one to be written. */
+	t0 = xdrm_now_ns();
 	wait_flip(x);
+	t1 = xdrm_now_ns();
 	copy(x, next);
+	t2 = xdrm_now_ns();
 	vram_flush(x);
+	/* Reads a register back, which waits for all writes before it. */
 	scan_out(x, x->vram_start + picture_at(next));
+	t3 = xdrm_now_ns();
 	x->now = next;
+
+	x->pictures++;
+	x->wait_ns += t1 - t0;
+	x->copy_ns += t2 - t1;
+	x->flush_ns += t3 - t2;
+	if (t3 - t0 > x->longest_ns)
+		x->longest_ns = t3 - t0;
+}
+
+/* What the pictures since the last time took, on average. */
+static void
+say_times(struct xr *x)
+{
+	uint64_t n = x->pictures, busy = x->copy_ns + x->flush_ns;
+	char line[160];
+
+	if (n == 0)
+		return;
+	snprintf(line, sizeof(line), "%ju pictures of %ju KB: wait %ju us, "
+	    "copy %ju us, flush %ju us; longest %ju us; %ju MB/s",
+	    (uintmax_t)n, (uintmax_t)(x->copied / n / 1024),
+	    (uintmax_t)(x->wait_ns / n / 1000),
+	    (uintmax_t)(x->copy_ns / n / 1000),
+	    (uintmax_t)(x->flush_ns / n / 1000),
+	    (uintmax_t)(x->longest_ns / 1000),
+	    (uintmax_t)(busy == 0 ? 0 : x->copied * 1000 / busy));
+	say(x, line);
+	x->pictures = x->copied = 0;
+	x->wait_ns = x->copy_ns = x->flush_ns = x->longest_ns = 0;
 }
 
 /* ── Cursor ──────────────────────────────────────────────────────────── */
@@ -309,6 +351,7 @@ show_firmware(struct xr *x)
 	wait_flip(x);
 	wr(x, XR_GRPH_FLIP_CTL(x->c), x->fw_flip_ctl);
 	wr(x, XR_MASTER_UPDATE(x->c), x->fw_update_mode);
+	say_times(x);
 	if (x->hw.console_restore != NULL)
 		x->hw.console_restore(x->hw.arg);
 }
@@ -336,7 +379,12 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 		wr(x, XR_MASTER_UPDATE(x->c), 0);
 		x->showing = true;
 	}
-	new = all ? p : st->planes[x->primary->index];
+	/* With a cursor the core brings along every plane on the CRTC, changed
+	 * or not: to copy the picture for that would cost a whole frame. */
+	if (all)
+		new = p;
+	else
+		new = st->legacy_cursor ? NULL : st->planes[x->primary->index];
 	if (new != NULL) {
 		old = all ? NULL : st->old_planes[x->primary->index];
 		clips = xdrm_plane_damage(p, &n);

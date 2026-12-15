@@ -283,6 +283,30 @@ TEST_F(Radeon, Cursor) {
     EXPECT_EQ(0x000080u, xsim_pixel(5, 5));
 }
 
+// The core brings the primary plane along; the picture must stay alone.
+TEST_F(Radeon, CursorLeavesThePictureAlone) {
+    start();
+    Dumb a = screenful(0x101010);
+    ASSERT_EQ(0, on(a));
+    frames(2);
+    Dumb c = dumb(64, 64, 0, DRM_FORMAT_ARGB8888);
+    unsigned flips = xsim_flips();
+    a.px[0] = 0xffffff;     // not said to have changed: a copy would show it
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc, c.handle, 64, 64));
+    for (int i = 0; i < 10; i++) {
+        ASSERT_EQ(0, drmModeMoveCursor(fd, crtc, 100 + i, 50));
+        frames(1);
+    }
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc, 0, 0, 0));
+    frames(2);
+    EXPECT_EQ(flips, xsim_flips());
+    EXPECT_EQ(0x101010u, xsim_pixel(0, 0) & 0xffffff);
+    // and what changes after is still seen
+    ASSERT_EQ(0, drmModeDirtyFB(fd, a.fb, nullptr, 0));
+    frames(2);
+    EXPECT_EQ(0xffffffu, xsim_pixel(0, 0) & 0xffffff);
+}
+
 TEST_F(Radeon, CursorImageChanges) {
     start();
     Dumb a = screenful(0);
@@ -334,6 +358,19 @@ TEST_F(Radeon, OnlyTheFirmwaresMode) {
     m.vdisplay = 600;
     EXPECT_NE(0, drmModeSetCrtc(fd, crtc, a.fb, 0, 0, &conn, 1, &m));
     EXPECT_EQ(0u, xsim_writes());
+}
+
+// Off: it says once where the time went, and only if it showed something.
+TEST_F(Radeon, SaysWhatPicturesTook) {
+    start();
+    Dumb a = screenful(1);
+    ASSERT_EQ(0, on(a));
+    frames(3);
+    unsigned before = xsim_log_lines();
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+    EXPECT_EQ(before + 1, xsim_log_lines());
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+    EXPECT_EQ(before + 1, xsim_log_lines());
 }
 
 // A screen that stops must not hang the machine.

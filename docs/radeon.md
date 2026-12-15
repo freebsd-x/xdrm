@@ -8,8 +8,9 @@ software on it whatever the kernel driver does.
 1. **Readout** (done, run on the iMac 2026-12-15: takeover possible):
    decode what the firmware set up (`drivers/radeon/xr_readout.c`) and decide
    whether it can be kept. `tools/xr_dump` shows it on the machine, read only.
-2. **Takeover** (written, tested on a simulated display only; the module
-   compiles but has never been loaded): `drivers/radeon/xr_drv.c`. Keeps the firmware's
+2. **Takeover** (runs on the iMac since 2026-12-16: xdrm_try's full-screen
+   flips at 57.9 Hz of 59.8, 5.3 ms to copy a picture at 1.6 GB/s; the desktop
+   has not run on it yet): `drivers/radeon/xr_drv.c`. Keeps the firmware's
    mode and picture layout. The display reads video memory only, so there are
    two pictures of ours there, 32 and 64 MB in: what changed is copied into the
    one not shown, then GRPH_PRIMARY_SURFACE_ADDRESS flips to it at vblank. The

@@ -355,7 +355,8 @@ show(double seconds)
 	drmEventContext ev = { .version = 3, .page_flip_handler2 = on_flip };
 	drmModeAtomicReq *r;
 	unsigned frame = 0;
-	double t0, t;
+	double t0, t, t1, t2, t3, t4;
+	double paint_s = 0, flip_s = 0, event_s = 0, cursor_s = 0;
 	int ret;
 
 	if (drmSetMaster(fd) != 0) {
@@ -437,23 +438,36 @@ show(double seconds)
 		struct buf *next = &b[(frame + 1) % 2];
 		struct pollfd p = { fd, POLLIN, 0 };
 
+		t1 = now();
 		paint(next, mode.hdisplay, mode.vdisplay, frame / 30);
+		t2 = now();
 		if (drmModePageFlip(fd, crtc, next->fb, DRM_MODE_PAGE_FLIP_EVENT,
 		    NULL) != 0) {
 			fprintf(stderr, "flip: %s\n", strerror(errno));
 			break;
 		}
+		t3 = now();
 		if (poll(&p, 1, 1000) != 1) {
 			fprintf(stderr, "no flip event within 1 s\n");
 			break;
 		}
 		drmHandleEvent(fd, &ev);
+		t4 = now();
 		drmModeMoveCursor(fd, crtc,
 		    (int)((t - t0) * 200) % mode.hdisplay, mode.vdisplay / 2);
+		paint_s += t2 - t1;
+		flip_s += t3 - t2;
+		event_s += t4 - t3;
+		cursor_s += now() - t4;
 		frame++;
 	}
 	printf("%d flips in %.2f s = %.1f Hz (mode %s @%u)\n", flips_done,
 	    now() - t0, flips_done / (now() - t0), mode.name, mode.vrefresh);
+	if (frame > 0)
+		printf("each, in ms: paint %.2f, flip call %.2f, "
+		    "event after %.2f, cursor call %.2f\n",
+		    paint_s * 1000 / frame, flip_s * 1000 / frame,
+		    event_s * 1000 / frame, cursor_s * 1000 / frame);
 	/* Said, not failed on: the desktop does not need them (yet). */
 	if (offers(primary, I915_FORMAT_MOD_X_TILED))
 		(void)show_tiled(crtc, &mode, I915_FORMAT_MOD_X_TILED, "X",
