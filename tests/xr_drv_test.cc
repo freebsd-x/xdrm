@@ -1,0 +1,382 @@
+// xdrm_radeon on a simulated display, driven through real libdrm.
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026 The FreeBSD-X Project
+#include <gtest/gtest.h>
+
+#include <drm_fourcc.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+
+#include <cstdlib>
+#include <string>
+
+#include "../os/user/xdrm_test.h"
+#include "xr_sim.h"
+
+namespace {
+
+constexpr uint64_t kFrame = 16683217;  // 800 * 525 / 25.175 MHz
+
+struct Dumb {
+    uint32_t handle = 0, pitch = 0, fb = 0;
+    uint64_t size = 0;
+    uint32_t* px = nullptr;
+};
+
+struct Event {
+    int n = 0;
+    uint64_t us = 0;
+} g_event;
+
+class Radeon : public ::testing::TestWithParam<unsigned> {
+protected:
+    int fd = -1;
+    uint32_t crtc = 0, conn = 0;
+    drmModeModeInfo mode{};
+    bool created = false;
+
+    void SetUp() override {
+        xdrm_test_set_privileged(false);
+        xsim_reset(0);
+    }
+    void start() {
+        const char* why = nullptr;
+        ASSERT_EQ(0, xsim_create(&why)) << (why ? why : "");
+        created = true;
+        EXPECT_EQ(0u, xsim_writes()) << "nothing changes until a client asks";
+        fd = xdrm_test_open();
+        ASSERT_GE(fd, 0);
+        drmModeRes* r = drmModeGetResources(fd);
+        ASSERT_NE(nullptr, r);
+        crtc = r->crtcs[0];
+        conn = r->connectors[0];
+        drmModeFreeResources(r);
+        drmModeConnector* c = drmModeGetConnector(fd, conn);
+        ASSERT_NE(nullptr, c);
+        EXPECT_EQ(uint32_t(DRM_MODE_CONNECTOR_DisplayPort), c->connector_type);
+        mode = c->modes[0];
+        drmModeFreeConnector(c);
+    }
+    void TearDown() override {
+        if (fd >= 0) xdrm_test_close(fd);
+        if (created) xdrm_test_destroy_device();
+        EXPECT_EQ(0, xdrm_test_allocations());
+        EXPECT_EQ(0u, xsim_bad_writes());
+        EXPECT_EQ(0u, xsim_tears());
+    }
+    std::string refused() {
+        const char* why = nullptr;
+        EXPECT_EQ(ENODEV, xsim_create(&why));
+        EXPECT_EQ(0u, xsim_writes());
+        return why ? why : "";
+    }
+
+    Dumb dumb(uint32_t w, uint32_t h, uint32_t color,
+              uint32_t format = DRM_FORMAT_XRGB8888) {
+        Dumb d;
+        EXPECT_EQ(0, drmModeCreateDumbBuffer(fd, w, h, 32, 0, &d.handle, &d.pitch, &d.size));
+        uint64_t off = 0;
+        EXPECT_EQ(0, drmModeMapDumbBuffer(fd, d.handle, &off));
+        d.px = static_cast<uint32_t*>(xdrm_test_mmap(fd, off, d.size));
+        EXPECT_NE(nullptr, d.px);
+        for (uint64_t i = 0; d.px && i < d.size / 4; i++) d.px[i] = color;
+        uint32_t handles[4] = {d.handle}, pitches[4] = {d.pitch}, offsets[4] = {};
+        EXPECT_EQ(0, drmModeAddFB2(fd, w, h, format, handles, pitches, offsets, &d.fb, 0));
+        return d;
+    }
+    Dumb screenful(uint32_t color) { return dumb(XSIM_W, XSIM_H, color); }
+    int on(const Dumb& d) {
+        return drmModeSetCrtc(fd, crtc, d.fb, 0, 0, &conn, 1, &mode);
+    }
+    int flip(const Dumb& d) {
+        return drmModePageFlip(fd, crtc, d.fb, DRM_MODE_PAGE_FLIP_EVENT, nullptr);
+    }
+    bool waitFlip(uint64_t step = 100000) {
+        g_event = {};
+        for (uint64_t i = 0; i * step < 40000000 && g_event.n == 0; i++) {
+            xdrm_test_advance(step);
+            drmEventContext ctx{};
+            ctx.version = 2;
+            ctx.page_flip_handler = [](int, unsigned, unsigned s, unsigned us, void*) {
+                g_event.n++;
+                g_event.us = uint64_t(s) * 1000000 + us;
+            };
+            drmHandleEvent(fd, &ctx);
+        }
+        return g_event.n == 1;
+    }
+    void frames(int n) { xdrm_test_advance(uint64_t(n) * kFrame); }
+    void expectAll(uint32_t color) {
+        for (uint32_t y = 0; y < XSIM_H; y += 7)
+            for (uint32_t x = 0; x < XSIM_W; x += 5)
+                ASSERT_EQ(color, xsim_pixel(x, y)) << x << "," << y;
+        EXPECT_EQ(color, xsim_pixel(XSIM_W - 1, XSIM_H - 1));
+    }
+};
+
+TEST_F(Radeon, TheFirmwaresMode) {
+    start();
+    EXPECT_EQ(640, mode.hdisplay);
+    EXPECT_EQ(656, mode.hsync_start);
+    EXPECT_EQ(752, mode.hsync_end);
+    EXPECT_EQ(800, mode.htotal);
+    EXPECT_EQ(480, mode.vdisplay);
+    EXPECT_EQ(490, mode.vsync_start);
+    EXPECT_EQ(492, mode.vsync_end);
+    EXPECT_EQ(525, mode.vtotal);
+    EXPECT_EQ(60u, mode.vrefresh);
+    EXPECT_NEAR(25175, int(mode.clock), 5);  // measured
+    expectAll(XSIM_FIRMWARE);
+}
+
+TEST_F(Radeon, MeasuresAClockThatIsOff) {
+    xsim_set_drift_ppm(-2000);               // as on the iMac
+    start();
+    EXPECT_NEAR(25125, int(mode.clock), 5);
+}
+
+// Every CRTC block has its own registers; the rest must stay untouched.
+TEST_P(Radeon, ShowsAPictureAndGivesTheScreenBack) {
+    xsim_reset(GetParam());
+    start();
+    Dumb a = screenful(0x112233);
+    ASSERT_EQ(0, on(a));
+    frames(1);
+    expectAll(0x112233);
+    EXPECT_EQ(0u, xsim_console_restores());
+    xdrm_test_close(fd);
+    fd = -1;
+    frames(1);
+    EXPECT_EQ(0x300010000ull, xsim_surface());
+    expectAll(0);                            // cleared, for the console
+    EXPECT_EQ(1u, xsim_console_restores());
+    const uint32_t off[] = {0, 0xc00, 0x9800, 0xa400, 0xb000, 0xbc00};
+    EXPECT_EQ(1u, xsim_reg(0x6848 + off[GetParam()]));
+    EXPECT_EQ(3u, xsim_reg(0x6ef8 + off[GetParam()]));
+}
+INSTANTIATE_TEST_SUITE_P(Crtcs, Radeon, ::testing::Range(0u, 6u));
+
+TEST_F(Radeon, FlipsWithoutTearing) {
+    start();
+    Dumb a = screenful(0x0000ff), b = screenful(0x00ff00);
+    ASSERT_EQ(0, on(a));
+    unsigned before = xsim_flips();
+    for (int i = 0; i < 20; i++) {
+        const Dumb& d = i % 2 ? a : b;
+        ASSERT_EQ(0, flip(d));
+        ASSERT_TRUE(waitFlip());
+        expectAll(i % 2 ? 0x0000ff : 0x00ff00);
+        // The event says when the vblank was.
+        EXPECT_NEAR(double(xsim_last_vblank()) / 1000, double(g_event.us), 150);
+        xdrm_test_advance(uint64_t(i) * 700000);   // all over the frame
+    }
+    EXPECT_EQ(20u, xsim_flips() - before);
+}
+
+// The new picture must be on screen by the time its event comes.
+TEST_F(Radeon, EventsAreNeverEarly) {
+    for (int ppm : {-3000, 0, 3000}) {
+        if (fd >= 0) {
+            xdrm_test_close(fd);
+            xdrm_test_destroy_device();
+        }
+        xsim_reset(0);
+        start();
+        xsim_set_drift_ppm(ppm);             // after it was measured
+        Dumb a = screenful(1), b = screenful(2);
+        ASSERT_EQ(0, on(a));
+        for (int i = 0; i < 60; i++) {
+            ASSERT_EQ(0, flip(i % 2 ? a : b));
+            ASSERT_TRUE(waitFlip(20000));
+            ASSERT_EQ(i % 2 ? 1u : 2u, xsim_pixel(5, 5)) << ppm << " ppm, flip " << i;
+            xdrm_test_advance(uint64_t(i) * 300000);
+        }
+    }
+}
+
+// Only what changed is copied, and both pictures end up right.
+TEST_F(Radeon, DirtyRectangles) {
+    start();
+    Dumb a = screenful(0x101010);
+    ASSERT_EQ(0, on(a));
+    drmModeClip all{0, 0, XSIM_W, XSIM_H};
+    ASSERT_EQ(0, drmModeDirtyFB(fd, a.fb, &all, 1));   // both pictures now
+    frames(1);
+    uint64_t before = xsim_copied();
+    for (uint32_t i = 0; i < 12; i++) {
+        uint16_t x = uint16_t(40 * i), y = uint16_t(30 * i);
+        for (uint32_t dy = 0; dy < 10; dy++)
+            for (uint32_t dx = 0; dx < 10; dx++)
+                a.px[(y + dy) * a.pitch / 4 + x + dx] = 0xff0000 + i;
+        drmModeClip c{x, y, uint16_t(x + 10), uint16_t(y + 10)};
+        ASSERT_EQ(0, drmModeDirtyFB(fd, a.fb, &c, 1));
+        frames(1);
+        for (uint32_t k = 0; k <= i; k++)
+            ASSERT_EQ(0xff0000 + k, xsim_pixel(40 * k + 5, 30 * k + 5)) << i;
+        EXPECT_EQ(0x101010u, xsim_pixel(639, 0));
+    }
+    // 12 squares of 400 bytes, into two pictures (the last into one).
+    EXPECT_EQ(400u * (12 * 2 - 1), xsim_copied() - before);
+}
+
+TEST_F(Radeon, DirtyFasterThanTheScreen) {
+    start();
+    Dumb a = screenful(0);
+    ASSERT_EQ(0, on(a));
+    for (uint32_t i = 1; i <= 10; i++) {
+        for (uint64_t k = 0; k < a.size / 4; k++) a.px[k] = i;
+        ASSERT_EQ(0, drmModeDirtyFB(fd, a.fb, nullptr, 0));
+    }
+    frames(1);
+    expectAll(10);
+}
+
+TEST_F(Radeon, PartOfABiggerBuffer) {
+    start();
+    Dumb d = dumb(XSIM_W + 100, XSIM_H + 50, 0x333333);
+    d.px[20 * d.pitch / 4 + 30] = 0xabcdef;
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, d.fb, 30, 20, &conn, 1, &mode));
+    frames(1);
+    EXPECT_EQ(0xabcdefu, xsim_pixel(0, 0));
+    EXPECT_EQ(0x333333u, xsim_pixel(1, 0));
+    d.px[25 * d.pitch / 4 + 37] = 0x123456;
+    drmModeClip c{37, 25, 38, 26};
+    ASSERT_EQ(0, drmModeDirtyFB(fd, d.fb, &c, 1));
+    frames(1);
+    EXPECT_EQ(0x123456u, xsim_pixel(7, 5));
+}
+
+TEST_F(Radeon, Cursor) {
+    start();
+    Dumb a = screenful(0x000080);
+    ASSERT_EQ(0, on(a));
+    Dumb c = dumb(64, 64, 0, DRM_FORMAT_ARGB8888);
+    c.px[0] = 0xffff0000;
+    c.px[63 * 64 + 63] = 0xff00ff00;
+    c.px[1] = 0x80800000;                    // half, premultiplied
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc, c.handle, 64, 64));
+    ASSERT_EQ(0, drmModeMoveCursor(fd, crtc, 100, 50));
+    frames(1);
+    EXPECT_EQ(0xff0000u, xsim_pixel(100, 50));
+    EXPECT_EQ(0x80003fu, xsim_pixel(101, 50));
+    EXPECT_EQ(0x00ff00u, xsim_pixel(163, 113));
+    EXPECT_EQ(0x000080u, xsim_pixel(99, 50));
+    // Moving does not copy the picture or the image.
+    uint64_t before = xsim_copied();
+    ASSERT_EQ(0, drmModeMoveCursor(fd, crtc, -63, -63));
+    frames(1);
+    EXPECT_EQ(0x00ff00u, xsim_pixel(0, 0));
+    EXPECT_EQ(0x000080u, xsim_pixel(1, 0));
+    ASSERT_EQ(0, drmModeMoveCursor(fd, crtc, XSIM_W - 1, XSIM_H - 1));
+    frames(1);
+    EXPECT_EQ(0xff0000u, xsim_pixel(XSIM_W - 1, XSIM_H - 1));
+    // Quite gone, and back.
+    ASSERT_EQ(0, drmModeMoveCursor(fd, crtc, -64, 10));
+    frames(1);
+    EXPECT_EQ(0x000080u, xsim_pixel(0, 10));
+    ASSERT_EQ(0, drmModeMoveCursor(fd, crtc, 5, 5));
+    frames(1);
+    EXPECT_EQ(0xff0000u, xsim_pixel(5, 5));
+    EXPECT_EQ(before, xsim_copied());
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc, 0, 0, 0));
+    frames(1);
+    EXPECT_EQ(0x000080u, xsim_pixel(5, 5));
+}
+
+TEST_F(Radeon, CursorImageChanges) {
+    start();
+    Dumb a = screenful(0);
+    ASSERT_EQ(0, on(a));
+    for (uint32_t i = 1; i < 10; i++) {
+        Dumb c = dumb(64, 64, 0xff000000 | i, DRM_FORMAT_ARGB8888);
+        ASSERT_EQ(0, drmModeSetCursor(fd, crtc, c.handle, 64, 64));
+        frames(1);
+        ASSERT_EQ(i, xsim_pixel(0, 0));
+    }
+}
+
+TEST_F(Radeon, ConsoleSwitchAndBack) {
+    start();
+    Dumb a = screenful(0x445566);
+    ASSERT_EQ(0, on(a));
+    Dumb c = dumb(64, 64, 0xffffffff, DRM_FORMAT_ARGB8888);
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc, c.handle, 64, 64));
+    frames(1);
+    ASSERT_EQ(0, drmDropMaster(fd));
+    frames(1);
+    EXPECT_EQ(0x300010000ull, xsim_surface());
+    expectAll(0);                            // no cursor either
+    EXPECT_EQ(1u, xsim_console_restores());
+    ASSERT_EQ(0, drmSetMaster(fd));
+    frames(1);
+    EXPECT_EQ(0xffffffu, xsim_pixel(10, 10));
+    EXPECT_EQ(0x445566u, xsim_pixel(300, 300));
+    EXPECT_EQ(1u, xsim_console_restores());
+}
+
+TEST_F(Radeon, TurnedOff) {
+    start();
+    Dumb a = screenful(0x445566);
+    ASSERT_EQ(0, on(a));
+    frames(1);
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+    EXPECT_EQ(0x300010000ull, xsim_surface());
+    ASSERT_EQ(0, on(a));
+    frames(1);
+    expectAll(0x445566);
+}
+
+TEST_F(Radeon, OnlyTheFirmwaresMode) {
+    start();
+    Dumb a = dumb(800, 600, 0);
+    drmModeModeInfo m = mode;
+    m.hdisplay = 800;
+    m.vdisplay = 600;
+    EXPECT_NE(0, drmModeSetCrtc(fd, crtc, a.fb, 0, 0, &conn, 1, &m));
+    EXPECT_EQ(0u, xsim_writes());
+}
+
+// A screen that stops must not hang the machine.
+TEST_F(Radeon, TheScreenStops) {
+    start();
+    Dumb a = screenful(1);
+    ASSERT_EQ(0, on(a));
+    frames(1);
+    xsim_stop(true);
+    ASSERT_EQ(0, drmModeDirtyFB(fd, a.fb, nullptr, 0));
+    uint64_t t = xdrm_test_now();
+    a.px[0] = 2;
+    ASSERT_EQ(0, drmModeDirtyFB(fd, a.fb, nullptr, 0));
+    EXPECT_LT(xdrm_test_now() - t, 100000000u);
+    EXPECT_GE(xsim_log_lines(), 1u);
+    xsim_stop(false);
+    frames(2);
+}
+
+TEST_F(Radeon, WhatItRefuses) {
+    xsim_set_reg(0x5428, 0);
+    EXPECT_EQ("the card was never set up", refused());
+    xsim_reset(0);
+    xsim_set_reg(0x6e70, 0);
+    EXPECT_EQ("no screen is on", refused());
+    xsim_reset(0);
+    xsim_set_reg(0x7a70, 1);
+    EXPECT_EQ("more than one screen is on", refused());
+    xsim_reset(0);
+    xsim_set_reg(0x6804, 4u << 20 | 2);
+    EXPECT_EQ("tiled framebuffer", refused());
+    xsim_reset(0);
+    xsim_set_aperture(64ull << 20);
+    EXPECT_EQ("too little video memory", refused());
+    xsim_reset(0);
+    xsim_set_reg(0x6810, 0x2000000);
+    EXPECT_EQ("the firmware's framebuffer is in our way", refused());
+    xsim_reset(0);
+    xsim_set_reg(0x6844, 1u << 16);
+    EXPECT_EQ("the firmware left the picture locked", refused());
+    xsim_reset(0);
+    xsim_stop(true);
+    EXPECT_EQ("the screen does not scan", refused());
+}
+
+}  // namespace

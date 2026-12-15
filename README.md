@@ -17,7 +17,7 @@ Drivers:
 |-----------|-------------------------------------------------|--------|
 | `xdrm_fb` | the framebuffer the firmware set up (UEFI GOP, VESA) | built, tested in userspace; kernel untested |
 | Intel display | Gen9 (Kaby Lake) first, from Linux i915 display code | planned |
-| AMD display | one generation at a time | planned |
+| AMD display | Turks (Radeon HD 6730M/6770M) first; `docs/radeon.md` | takes over the firmware's screen, in simulation only |
 
 ## Build
 

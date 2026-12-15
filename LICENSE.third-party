@@ -7,11 +7,15 @@ xdrm is BSD-2-Clause (see LICENSE). It also contains material from Linux
   core (drivers/gpu/drm).
 - drivers/intel/: register definitions and hardware sequences follow
   drivers/gpu/drm/i915/display.
+- drivers/radeon/: register definitions and hardware sequences follow
+  drivers/gpu/drm/radeon and drivers/gpu/drm/amd/include/asic_reg/dce of
+  Linux 6.12.
 
 Copyright (C) 2014 Red Hat
 Copyright (C) 2014 Intel Corp.
 Copyright (c) 2006-2026 Intel Corporation
 Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
+Copyright 2010-2016 Advanced Micro Devices, Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

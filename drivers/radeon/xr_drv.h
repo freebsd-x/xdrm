@@ -1,0 +1,42 @@
+/*
+ * xdrm_radeon — the display driver.
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
+ */
+#ifndef XR_DRV_H
+#define XR_DRV_H
+
+#include "xdrm/xdrm.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The machine. */
+struct xr_hw {
+	void *arg;
+	uint32_t (*rd)(void *arg, uint32_t reg);
+	void (*wr)(void *arg, uint32_t reg, uint32_t val);
+	void (*delay_us)(void *arg, unsigned us);	/* may sleep */
+	/* Video memory from its start, as far as the CPU sees it (BAR 0),
+	 * mapped write-combining. */
+	void *vram;
+	uint64_t vram_size;
+	/* The screen is the console's again: repaint it. Optional. */
+	void (*console_restore)(void *arg);
+	void (*log)(void *arg, const char *line);	/* optional */
+};
+
+/*
+ * Build the device around the screen the firmware lit; nothing is written
+ * until a client turns the display on. On ENODEV, *why says what stood in
+ * the way.
+ */
+int xr_create(const struct xr_hw *hw, struct xdrm_device **out,
+    const char **why);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

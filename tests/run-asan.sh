@@ -12,14 +12,18 @@ O=${XDRM_ASAN_DIR:-/tmp/xdrm-asan.$(id -u)}
 mkdir -p "$O"
 S="-fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer -fno-sanitize-recover=undefined -g"
 objs=""
-for f in "$X"/core/*.c "$X"/drivers/fb/xdrm_fbdrv.c "$X"/drivers/intel/xi_readout.c "$X"/drivers/intel/xi_drv.c "$X"/drivers/intel/xi_aux.c "$X"/drivers/intel/xi_link.c "$X"/drivers/intel/xi_wm.c "$X"/drivers/intel/xi_dmc.c "$X"/drivers/intel/xi_gt.c "$X"/drivers/intel/xi_vm.c "$X"/drivers/intel/xi_golden.c "$X"/drivers/intel/xi_gem.c "$X"/tests/xi_sim.c "$X"/tests/xi_gpu_sim.c "$X"/os/user/xdrm_user.c "$X"/tests/xdrm_harness.c; do
+for f in "$X"/core/*.c "$X"/drivers/fb/xdrm_fbdrv.c "$X"/drivers/intel/xi_readout.c "$X"/drivers/intel/xi_drv.c "$X"/drivers/intel/xi_aux.c "$X"/drivers/intel/xi_link.c "$X"/drivers/intel/xi_wm.c "$X"/drivers/intel/xi_dmc.c "$X"/drivers/intel/xi_gt.c "$X"/drivers/intel/xi_vm.c "$X"/drivers/intel/xi_golden.c "$X"/drivers/intel/xi_gem.c "$X"/tests/xi_sim.c "$X"/tests/xi_gpu_sim.c "$X"/drivers/radeon/xr_readout.c "$X"/drivers/radeon/xr_drv.c "$X"/tests/xr_sim.c "$X"/os/user/xdrm_user.c "$X"/tests/xdrm_harness.c; do
 	o="$O/$(basename "$f" .c).o"
 	cc -std=c11 -D_DEFAULT_SOURCE -fPIC $S -Wall -Werror -I"$X/include" -I"$X/contrib" -I"$X/os/user" -I"$X/core" -c "$f" -o "$o"
 	objs="$objs $o"
 done
 cc -shared -o "$O/libxdrmtest.so" $objs -lpthread
-for t in xdrm_dp_test xdrm_libdrm_test xi_drv_test xi_gt_test xi_gem_test xi_sync_test xi_dmc_test; do
+for t in xdrm_dp_test xdrm_libdrm_test xi_drv_test xi_gt_test xi_gem_test xi_sync_test xi_dmc_test xr_drv_test; do
 	c++ -std=c++17 $S $(pkg-config --cflags libdrm gtest) -I"$X/include" -I"$X/contrib" -I"$X/os/user" -c "$X/tests/$t.cc" -o "$O/$t.o"
 	c++ $S -o "$O/$t" "$O/$t.o" -L"$O" -Wl,-rpath,"$O" -lxdrmtest $(pkg-config --libs libdrm gtest_main) -lpthread
 	"$O/$t" "$@"
 done
+# xdrm_radeon's readout needs nothing of the above.
+cc -std=c11 $S -Wall -Wextra -Werror -I"$X/drivers/radeon" -c "$X/drivers/radeon/xr_readout.c" -o "$O/xr_readout.o"
+c++ -std=c++17 $S $(pkg-config --cflags gtest) -I"$X/drivers/radeon" -o "$O/xr_readout_test" "$X/tests/xr_readout_test.cc" "$O/xr_readout.o" $(pkg-config --libs gtest_main) -lpthread
+"$O/xr_readout_test" "$@"
