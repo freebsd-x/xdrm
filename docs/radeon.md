@@ -10,7 +10,8 @@ software on it whatever the kernel driver does.
    whether it can be kept. `tools/xr_dump` shows it on the machine, read only.
 2. **Takeover** (runs on the iMac since 2026-12-16: xdrm_try's full-screen
    flips at 57.9 Hz of 59.8, 5.3 ms to copy a picture at 1.6 GB/s; the desktop
-   has not run on it yet): `drivers/radeon/xr_drv.c`. Keeps the firmware's
+   too: colours, dragging, pointer and keyboard seen to be right, 0.7 to 3.5 ms
+   a picture): `drivers/radeon/xr_drv.c`. Keeps the firmware's
    mode and picture layout. The display reads video memory only, so there are
    two pictures of ours there, 32 and 64 MB in: what changed is copied into the
    one not shown, then GRPH_PRIMARY_SURFACE_ADDRESS flips to it at vblank. The
@@ -20,8 +21,9 @@ software on it whatever the kernel driver does.
    picture is not the one this card shows, and sleep (S3) unless told otherwise
    (4). First runs: `hwtest/radeon-prepare.sh`, then as root `radeon.sh attach`,
    then `radeon.sh show`.
-3. **Panel** (written against the simulated display; not yet run on the iMac):
-   brightness through `/dev/backlight`, and the light off and on for DPMS. It
+3. **Panel** (done, on the iMac 2026-12-16: every level by hand and from the
+   desktop; idle, the desktop dims, locks and turns it off, fully dark to the
+   eye, and a key brings it back as it was): brightness through `/dev/backlight`, and the light off and on for DPMS. It
    comes back on when the console takes the screen, and the firmware's level when
    the driver goes. The registers (0x6588, 0x659c, 0x65a4, 0x65a8) are in no
    list for this generation. They were found by running the link control table

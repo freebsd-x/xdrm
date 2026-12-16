@@ -419,6 +419,48 @@ TEST_F(Radeon, LightOffWithTheScreen) {
     }
 }
 
+// What the desktop does when nobody is there: dimmer, no brightness, then DPMS
+// off; and at a key DPMS on, a picture, and the brightness back.
+TEST_F(Radeon, LightOffWhenIdle) {
+    start();
+    Dumb a = screenful(0x445566);
+    ASSERT_EQ(0, on(a));
+    drmModeRes* res = drmModeGetResources(fd);
+    ASSERT_TRUE(res);
+    uint32_t conn = res->connectors[0], dpms = 0;
+    drmModeFreeResources(res);
+    drmModeObjectProperties* props = drmModeObjectGetProperties(fd, conn, DRM_MODE_OBJECT_CONNECTOR);
+    ASSERT_TRUE(props);
+    for (uint32_t i = 0; i < props->count_props; ++i) {
+        drmModePropertyRes* pr = drmModeGetProperty(fd, props->props[i]);
+        if (pr && !strcmp(pr->name, "DPMS")) dpms = pr->prop_id;
+        drmModeFreeProperty(pr);
+    }
+    drmModeFreeObjectProperties(props);
+    ASSERT_NE(0u, dpms);
+    ASSERT_EQ(0, xdrm_set_brightness(xdrm_test_device(), 80));
+    frames(2);
+    uint32_t level = xsim_light();
+    for (int i = 0; i < 3; ++i) {
+        for (unsigned percent : {24u, 0u}) {
+            ASSERT_EQ(0, xdrm_set_brightness(xdrm_test_device(), percent));
+            frames(1);
+            EXPECT_LT(xsim_light(), level);
+            EXPECT_NE(0u, xsim_light()) << "0 % is dim, not dark";
+        }
+        ASSERT_EQ(0, drmModeConnectorSetProperty(fd, conn, dpms, DRM_MODE_DPMS_OFF));
+        EXPECT_EQ(0u, xsim_light());
+        frames(5);
+        EXPECT_EQ(0u, xsim_light());
+        ASSERT_EQ(0, drmModeConnectorSetProperty(fd, conn, dpms, DRM_MODE_DPMS_ON));
+        EXPECT_NE(0u, xsim_light());
+        ASSERT_EQ(0, xdrm_set_brightness(xdrm_test_device(), 80));
+        frames(2);
+        EXPECT_EQ(level, xsim_light());
+        expectAll(0x445566);
+    }
+}
+
 TEST_F(Radeon, LightOnForAConsoleSwitch) {
     start();
     Dumb a = screenful(0x445566);
