@@ -62,7 +62,16 @@ software on it whatever the kernel driver does.
      gives up and says so.
    - Left: the real card. Sleep is refused unless `hw.xdrm_radeon.sleep=1`
      is set before loading. Nothing shows yet that its memory and the link come
-     up, or that FreeBSD wakes this iMac at all.
+     up.
+   - FreeBSD 15.2 has not woken this iMac from S3, with no graphics driver
+     loaded (`hwtest/sleep.sh`, 2026-12-16). The rehearsal (suspend_bounce:
+     devices only, the power stays on) came back in 8 s with disk, Wi-Fi, USB
+     and the card's mode intact. Asleep for real it went quiet, and neither the
+     power button (first try) nor the clock's alarm (second; `tools/rtc_wake`,
+     seen to ring while awake) brought anything back to the log; both were
+     armed in PM1_EN the second time. Not known: whether the firmware wakes at
+     all, or it hangs before the disk is back. To find out, the wake code would
+     have to leave marks in the clock's memory. Paused there.
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with
