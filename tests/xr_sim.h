@@ -29,6 +29,8 @@ void xsim_set_reg(uint32_t reg, uint32_t val);
 void xsim_set_aperture(uint64_t bytes);	/* what the CPU sees of VRAM */
 void xsim_set_drift_ppm(int ppm);	/* the screen's clock is off by this */
 void xsim_stop(bool on);		/* the screen stops scanning */
+void xsim_set_light(bool known);	/* xr_hw's light */
+uint32_t xsim_light(void);	/* the level the panel is lit at; 0: dark */
 uint32_t xsim_pixel(uint32_t x, uint32_t y);	/* on the screen now */
 uint64_t xsim_surface(void);		/* address shown now */
 uint64_t xsim_last_vblank(void);	/* when it began (the fake clock) */

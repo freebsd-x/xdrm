@@ -10,6 +10,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
+#include <sys/conf.h>
 #include <sys/kernel.h>
 #include <sys/linker.h>
 #include <sys/module.h>
@@ -22,9 +23,11 @@
 #include <machine/metadata.h>
 #include <machine/resource.h>
 
+#include <dev/backlight/backlight.h>
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
 
+#include "backlight_if.h"
 #include "xr_drv.h"
 #include "xr_readout.h"
 
@@ -37,6 +40,7 @@ struct xr_softc {
 	int regs_rid, vram_rid;
 	void *map;			/* of vram, write-combining */
 	struct xdrm_device *dev;
+	struct cdev *light;		/* /dev/backlight */
 };
 
 static uint32_t
@@ -173,6 +177,10 @@ xr_attach(device_t dev)
 	hw.delay_us = xr_delay;
 	hw.vram = sc->map;
 	hw.vram_size = VRAM_MAPPED;
+	/* Apple's 6740: how it lights the panel is read from its video BIOS. */
+	hw.light = pci_get_subvendor(dev) == 0x106b &&
+	    pci_get_subdevice(dev) == 0x6740;
+	TUNABLE_BOOL_FETCH("hw.xdrm_radeon.backlight", &hw.light);
 	hw.console_restore = xdrm_console_restore;
 	hw.log = xr_log;
 	error = xr_create(&hw, &sc->dev, &why);
@@ -190,6 +198,8 @@ xr_attach(device_t dev)
 		sc->dev = NULL;
 		goto fail;
 	}
+	if (xdrm_brightness(sc->dev) >= 0)
+		sc->light = backlight_register("radeon_backlight", dev);
 	return (0);
 fail:
 	xr_free(sc);
@@ -204,6 +214,9 @@ xr_detach(device_t dev)
 	if (sc->dev != NULL) {
 		if (!xdrm_device_retire(sc->dev))
 			return (EBUSY);
+		if (sc->light != NULL)
+			backlight_destroy(sc->light);
+		sc->light = NULL;
 		xdrm_device_unregister(sc->dev);
 		xdrm_device_free(sc->dev);	/* the console's again */
 		sc->dev = NULL;
@@ -221,11 +234,45 @@ xr_suspend(device_t dev)
 	return (EOPNOTSUPP);
 }
 
+static int
+xr_light_get(device_t dev, struct backlight_props *props)
+{
+	struct xr_softc *sc = device_get_softc(dev);
+	int percent = xdrm_brightness(sc->dev);
+
+	if (percent < 0)
+		return (ENXIO);
+	props->brightness = (uint32_t)percent;
+	props->nlevels = 0;
+	return (0);
+}
+
+static int
+xr_light_set(device_t dev, struct backlight_props *props)
+{
+	struct xr_softc *sc = device_get_softc(dev);
+
+	return (xdrm_set_brightness(sc->dev, props->brightness));
+}
+
+static int
+xr_light_info(device_t dev, struct backlight_info *info)
+{
+
+	(void)dev;
+	info->type = BACKLIGHT_TYPE_PANEL;
+	strlcpy(info->name, "Radeon panel", sizeof(info->name));
+	return (0);
+}
+
 static device_method_t xr_methods[] = {
 	DEVMETHOD(device_probe, xr_probe),
 	DEVMETHOD(device_attach, xr_attach),
 	DEVMETHOD(device_detach, xr_detach),
 	DEVMETHOD(device_suspend, xr_suspend),
+	DEVMETHOD(backlight_get_status, xr_light_get),
+	DEVMETHOD(backlight_update_status, xr_light_set),
+	DEVMETHOD(backlight_get_info, xr_light_info),
 	DEVMETHOD_END
 };
 
@@ -236,4 +283,5 @@ static driver_t xr_pci_driver = {
 
 DRIVER_MODULE(xdrm_radeon, vgapci, xr_pci_driver, NULL, NULL);
 MODULE_DEPEND(xdrm_radeon, xdrm, 1, 1, 1);
+MODULE_DEPEND(xdrm_radeon, backlight, 1, 1, 1);
 MODULE_VERSION(xdrm_radeon, 1);

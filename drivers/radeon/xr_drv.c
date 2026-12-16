@@ -54,6 +54,13 @@ struct xr {
 	uint32_t cursor_image[CURSOR_DIM * CURSOR_DIM];	/* what it shows */
 	uint32_t cursor_new[CURSOR_DIM * CURSOR_DIM];
 
+	struct {
+		bool ours;		/* ours to change */
+		bool off, changed;	/* changed: not the firmware's level */
+		uint32_t full;		/* the level that is all of it */
+		uint32_t level, fw_level, fw_switch;
+	} light;
+
 	/* Where the time went since ours came on screen; ns. */
 	uint64_t pictures, copied;	/* how many; bytes */
 	uint64_t wait_ns, copy_ns, flush_ns, longest_ns;
@@ -330,6 +337,114 @@ show_cursor(struct xr *x)
 	wr(x, XR_CUR_UPDATE(x->c), lock & ~XR_CUR_LOCK);
 }
 
+/* ── The panel's light ───────────────────────────────────────────────── */
+
+/*
+ * As the iMac's video BIOS does it, less what it sets that is set already:
+ * the period stays, and the screen goes on being sent in the dark.
+ */
+static const char *
+light_blocker(struct xr *x)
+{
+	uint32_t period = rd(x, XR_PWM_PERIOD), duty = rd(x, XR_PWM_DUTY);
+	uint32_t sw = rd(x, XR_LIGHT_SWITCH);
+
+	if ((duty & XR_PWM_ON) == 0)
+		return ("backlight left alone: not dimmed by this card");
+	if (XR_PWM_BITS(period) != 12 || XR_PWM_TICKS(period) < 64 ||
+	    XR_PWM_TICKS(period) > 0xfff ||
+	    (duty & XR_PWM_LEVEL) > XR_PWM_TICKS(period) << 4)
+		return ("backlight left alone: its dimming is not as expected");
+	if ((sw & (XR_LIGHT_BY_HAND | XR_LIGHT_ON)) == XR_LIGHT_BY_HAND)
+		return ("backlight left alone: off, and yet the screen is on");
+	x->light.ours = true;
+	x->light.full = XR_PWM_TICKS(period) << 4;
+	x->light.level = x->light.fw_level = duty & XR_PWM_LEVEL;
+	x->light.fw_switch = sw;
+	return (NULL);
+}
+
+static void
+light_level(struct xr *x, uint32_t level)
+{
+	bool lock;
+	int i;
+
+	/* The last one is taken at the end of a period, 5 ms. */
+	for (i = 0; i < 100 &&
+	    (rd(x, XR_PWM_LOCK) & XR_PWM_PENDING) != 0; i++)
+		x->hw.delay_us(x->hw.arg, 100);
+	lock = (rd(x, XR_LIGHT_CLOCK) & XR_LIGHT_NO_LOCK) == 0;
+	if (lock)
+		wr(x, XR_PWM_LOCK, rd(x, XR_PWM_LOCK) | XR_PWM_LOCKED);
+	wr(x, XR_PWM_DUTY, (rd(x, XR_PWM_DUTY) & ~XR_PWM_LEVEL) | level);
+	if (lock)
+		wr(x, XR_PWM_LOCK, rd(x, XR_PWM_LOCK) & ~XR_PWM_LOCKED);
+	x->light.level = level;
+	x->light.changed = true;
+}
+
+static void
+light_off(struct xr *x)
+{
+
+	if (!x->light.ours || x->light.off)
+		return;
+	x->light.off = true;
+	wr(x, XR_LIGHT_SWITCH, (rd(x, XR_LIGHT_SWITCH) & ~XR_LIGHT_ON) |
+	    XR_LIGHT_BY_HAND);
+	x->hw.delay_us(x->hw.arg, 1000);
+}
+
+static void
+light_on(struct xr *x)
+{
+
+	if (!x->light.off)
+		return;
+	x->light.off = false;
+	wr(x, XR_LIGHT_SWITCH, x->light.fw_switch);
+}
+
+/* The least is still enough to see by. */
+static uint32_t
+light_min(const struct xr *x)
+{
+
+	return (x->light.full / 50);
+}
+
+static int
+xr_brightness(struct xdrm_device *dev)
+{
+	struct xr *x = dev->priv;
+	uint32_t min = light_min(x), range = x->light.full - min;
+	int percent = -1;
+
+	xdrm_lock_lock(dev->lock);
+	if (x->light.ours)
+		percent = x->light.level <= min ? 0 :
+		    (int)(((x->light.level - min) * 100 + range / 2) / range);
+	xdrm_lock_unlock(dev->lock);
+	return (percent);
+}
+
+static int
+xr_set_brightness(struct xdrm_device *dev, unsigned percent)
+{
+	struct xr *x = dev->priv;
+	uint32_t min = light_min(x), range = x->light.full - min;
+
+	if (!x->light.ours)
+		return (ENXIO);
+	if (percent > 100)
+		percent = 100;
+	xdrm_lock_lock(dev->lock);
+	light_level(x, min + (range * percent + 50) / 100);
+	xdrm_lock_unlock(dev->lock);
+	return (0);
+}
+
 /* ── Whose screen it is ──────────────────────────────────────────────── */
 
 /* Back to the firmware's picture, for the console. */
@@ -370,6 +485,9 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 	if (dev->master == NULL)
 		return;		/* the screen is the console's */
 	if (!x->crtc->state->active) {
+		/* Only if it was on: not for a client that has yet to start. */
+		if (x->showing)
+			light_off(x);
 		show_firmware(x);
 		return;
 	}
@@ -403,6 +521,10 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 	}
 	if (all || st->planes[x->cursor->index] != NULL)
 		show_cursor(x);
+	if (x->light.off) {
+		wait_flip(x);	/* not with the console's picture */
+		light_on(x);
+	}
 }
 
 /* ── Driver hooks ────────────────────────────────────────────────────── */
@@ -456,8 +578,10 @@ xr_master(struct xdrm_device *dev, bool there)
 
 	if (there)
 		show(dev, NULL);
-	else
+	else {
 		show_firmware(dev->priv);
+		light_on(dev->priv);
+	}
 }
 
 /* Drawn into what is shown: the display has a copy, so a new one. */
@@ -510,6 +634,9 @@ xr_release(struct xdrm_device *dev)
 
 	if (x != NULL) {
 		show_firmware(x);
+		light_on(x);
+		if (x->light.changed)
+			light_level(x, x->light.fw_level);
 		xdrm_free(x);
 	}
 }
@@ -526,6 +653,8 @@ static const struct xdrm_driver xr_driver = {
 	.master_changed = xr_master,
 	.vblank_elapsed = xr_vblank_elapsed,
 	.dirty = xr_dirty,
+	.brightness = xr_brightness,
+	.set_brightness = xr_set_brightness,
 	.release = xr_release,
 };
 
@@ -641,6 +770,7 @@ xr_create(const struct xr_hw *hw, struct xdrm_device **out, const char **why)
 	struct xdrm_connector *conn;
 	struct xr_state st;
 	struct xr *x;
+	const char *line;
 	unsigned c = 0, i, n = 0;
 	int error;
 
@@ -678,6 +808,8 @@ xr_create(const struct xr_hw *hw, struct xdrm_device **out, const char **why)
 		xdrm_free(x);
 		return (ENODEV);
 	}
+	if (hw->light && (line = light_blocker(x)) != NULL)
+		say(x, line);
 
 	dev = xdrm_device_alloc(&xr_driver, x);
 	if (dev == NULL) {

@@ -3,6 +3,8 @@
 #   radeon.sh attach   load the driver, see what it says, unload it. It
 #                      does not write to the card's display.
 #   radeon.sh show     the same, with 10 s of moving colour bars in between
+#   radeon.sh light    brightness up, down and back, then the screen off
+#                      for 5 s
 #   radeon.sh unload   take the driver out, if a run was cut short
 # Everything goes to result.txt, saved to disk before each step.
 D=$(cd "$(dirname "$0")" && pwd)
@@ -16,9 +18,9 @@ unload() {
 	return $rc
 }
 case "${1:-}" in
-attach|show) ;;
+attach|show|light) ;;
 unload) unload; exit ;;
-*) echo "usage: radeon.sh attach | show | unload"; exit 1 ;;
+*) echo "usage: radeon.sh attach | show | light | unload"; exit 1 ;;
 esac
 for m in i915kms amdgpu radeonkms xdrm_fb; do
 	if loaded $m.ko; then echo "$m is loaded: it has the screen"; exit 1; fi
@@ -36,6 +38,13 @@ link() {
 [ -s "$R" ] && mv "$R" "$R.prev"
 : > "$R"; chown "$(stat -f %u:%g "$D")" "$R"
 say "$(date) $(uname -r) $1"
+# Cut short: the driver puts the light back as it goes.
+trap 'trap - INT TERM HUP; echo "stopped"; unload; exit 1' INT TERM HUP
+B=/dev/backlight/backlight0
+level() {
+	run timeout 10 backlight -f "$B" "$1" || OK=1
+	run timeout 10 "$D/xr_dump" || OK=1
+}
 OK=1
 run timeout 20 "$D/xr_dump" || { say "FAILED: no dump"; exit 1; }
 if run kldload "$D/xdrm.ko" && run kldload "$D/xdrm_radeon.ko"; then
@@ -49,6 +58,21 @@ if run kldload "$D/xdrm.ko" && run kldload "$D/xdrm_radeon.ko"; then
 			run timeout -k 5 40 "$D/xdrm_try" /dev/dri/card0 --show 10 || OK=1
 			wait
 			say "== the display while the bars showed"; cat "$D/during.txt" >> "$R"
+		fi
+		if [ "$1" = light ] && [ $OK = 0 ]; then
+			if [ -c "$B" ]; then
+				for l in 100 50 10 0 50; do
+					echo "Brightness $l %"; level $l; sleep 3
+				done
+				echo "Grey, then the screen dark for 5 s, then grey"
+				run timeout -k 5 30 "$D/xdrm_off" /dev/dri/card0 5 &
+				sleep 5
+				timeout 20 "$D/xr_dump" > "$D/during.txt" 2>&1
+				wait $! || OK=1
+				say "== while it was dark"; cat "$D/during.txt" >> "$R"
+			else
+				say "no backlight device"; OK=1
+			fi
 		fi
 	else
 		say "the driver did not take the screen"

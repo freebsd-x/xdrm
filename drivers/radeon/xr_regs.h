@@ -96,6 +96,26 @@
 #define  XR_FRAMES_MASK		0xffffffu
 #define XR_MASTER_UPDATE(c)	(0x6ef8u + XR_CRTC_OFF(c))	/* 0: all vblank */
 
+/*
+ * The panel's light. Named in no list for this generation: these are what the
+ * iMac12,1's video BIOS uses (link control table 1.4, actions 2 to 4), the
+ * names after their likeness to DCE 6's.
+ */
+#define XR_LIGHT_CLOCK		0x063cu
+#define  XR_LIGHT_NO_LOCK	(1u << 16)	/* it leaves the lock alone then */
+#define XR_LIGHT_SWITCH		0x6588u
+#define  XR_LIGHT_ON		(1u << 24)
+#define  XR_LIGHT_BY_HAND	(1u << 25)	/* ON counts, not the sequencer */
+#define XR_PWM_DUTY		0x659cu
+#define  XR_PWM_LEVEL		0xffffu		/* of 16 * the period */
+#define  XR_PWM_ON		(1u << 31)
+#define XR_PWM_PERIOD		0x65a4u
+#define  XR_PWM_TICKS(v)	((v) & 0xffff)
+#define  XR_PWM_BITS(v)		(((v) >> 16) & 0xff)	/* it uses 12 */
+#define XR_PWM_LOCK		0x65a8u
+#define  XR_PWM_LOCKED		(1u << 0)
+#define  XR_PWM_PENDING		(1u << 8)
+
 /* Digital outputs: front end (takes a CRTC), back end (drives a link) */
 #define XR_DIG_FE_CNTL(d)	(0x7000u + XR_CRTC_OFF(d))
 #define  XR_DIG_FE_CRTC(v)	((v) & 7)	/* Linux masks with 3 */

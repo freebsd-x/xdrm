@@ -22,6 +22,9 @@ struct xr_hw {
 	 * mapped write-combining. */
 	void *vram;
 	uint64_t vram_size;
+	/* A card whose video BIOS is known to light the panel through the
+	 * registers we know (xr_regs.h). They are still looked at first. */
+	bool light;
 	/* The screen is the console's again: repaint it. Optional. */
 	void (*console_restore)(void *arg);
 	void (*log)(void *arg, const char *line);	/* optional */

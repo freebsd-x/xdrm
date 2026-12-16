@@ -37,6 +37,9 @@ static unsigned flips, restores, writes, bad, tears, lines;
 static uint64_t copied;
 static struct { uint32_t ctl, hi, lo, size, pos, hot; } cur, cur_armed;
 static uint32_t mm_index;
+static uint32_t level;			/* what the light is dimmed to */
+static uint64_t level_due;		/* when a new one is taken; 0: none */
+static bool light_known;
 
 static uint64_t
 pixels(void)
@@ -82,6 +85,11 @@ static void
 catch_up(void)
 {
 
+	if (level_due != 0 && xdrm_test_now() >= level_due &&
+	    (regs[0x65a8 / 4] & 1) == 0) {
+		level = regs[0x659c / 4] & 0xffff;
+		level_due = 0;
+	}
 	if (stopped)
 		return;
 	if (vblanks() != frame0) {
@@ -127,6 +135,15 @@ xsim_reset(unsigned c)
 	regs[(0x6838 + off) / 4] = XSIM_H;
 	regs[(0x6848 + off) / 4] = 1;		/* for the driver to put back */
 	regs[(0x6ef8 + off) / 4] = 3;
+	/* As read on the iMac12,1: 78 of 255, lit by the sequencer. */
+	regs[0x63c / 4] = 0x00007604;
+	regs[0x6588 / 4] = 0x00000011;
+	regs[0x6590 / 4] = 0x00010f9f;
+	regs[0x659c / 4] = 0x80001405;
+	regs[0x65a4 / 4] = 0x000c040e;
+	level = 0x1405;
+	level_due = 0;
+	light_known = true;
 	regs[0x12000 / 4] = 1u << 24 | c;
 	regs[0x12140 / 4] = 0x20001000;
 	regs[0x12144 / 4] = 0x101;
@@ -190,6 +207,8 @@ sim_rd(void *arg, uint32_t reg)
 		    (stopped ? 0 : line()));
 	if (reg == 0x6e98 + off)
 		return ((uint32_t)frame0 & 0xffffff);
+	if (reg == 0x65a8)
+		return (regs[reg / 4] | (level_due != 0 ? 0x100 : 0));
 	if (reg == 0x6844 + off)
 		return (regs[reg / 4] | (pending ? 4 : 0));
 	return (regs[reg / 4]);
@@ -216,6 +235,28 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		if (val != 1)
 			bad++;
 		flush();
+		return;
+	}
+	switch (reg) {
+	case 0x6588:		/* the switch, and nothing else */
+		if (((val ^ regs[reg / 4]) & ~0x03000000u) != 0)
+			bad++;
+		if (xsim_light() == 0 && pending)
+			bad++;	/* lit on the picture before */
+		regs[reg / 4] = val;
+		return;
+	case 0x659c:		/* only the level, locked, none on its way */
+		if (((val ^ regs[reg / 4]) & ~0xffffu) != 0 || level_due != 0 ||
+		    (val & 0xffff) > 0x40e0 || (val & 0xffff) == 0 ||
+		    (regs[0x65a8 / 4] & 1) != !(regs[0x63c / 4] & 0x10000))
+			bad++;
+		regs[reg / 4] = val;
+		level_due = xdrm_test_now() + 5000000;
+		return;
+	case 0x65a8:
+		if ((regs[0x63c / 4] & 0x10000) != 0)
+			bad++;
+		regs[reg / 4] = val & 1;
 		return;
 	}
 	regs[reg / 4] = val;
@@ -265,6 +306,7 @@ xsim_create(const char **why)
 	hw.delay_us = sim_delay;
 	hw.vram = cpu;
 	hw.vram_size = aperture;
+	hw.light = light_known;
 	hw.console_restore = sim_console;
 	hw.log = sim_log;
 	error = xr_create(&hw, &dev, why);
@@ -316,6 +358,16 @@ xsim_last_vblank(void)
 	uint64_t hz = CLOCK + (uint64_t)((int64_t)CLOCK * drift / 1000000);
 
 	return (now - since * 1000000000 / hz);
+}
+
+void xsim_set_light(bool known) { light_known = known; }
+
+uint32_t
+xsim_light(void)
+{
+
+	catch_up();
+	return ((regs[0x6588 / 4] & 0x03000000) == 0x02000000 ? 0 : level);
 }
 
 uint32_t xsim_reg(uint32_t reg) { return (regs[reg / 4]); }

@@ -13,6 +13,11 @@
 #include "../os/user/xdrm_test.h"
 #include "xr_sim.h"
 
+extern "C" {
+int xdrm_brightness(struct xdrm_device*);
+int xdrm_set_brightness(struct xdrm_device*, unsigned percent);
+}
+
 namespace {
 
 constexpr uint64_t kFrame = 16683217;  // 800 * 525 / 25.175 MHz
@@ -348,6 +353,122 @@ TEST_F(Radeon, TurnedOff) {
     ASSERT_EQ(0, on(a));
     frames(1);
     expectAll(0x445566);
+}
+
+// The video BIOS has (level + 1) / 256 of 0x40e0; ours 2 % to all of that.
+TEST_F(Radeon, Brightness) {
+    start();
+    xdrm_device* dev = xdrm_test_device();
+    EXPECT_EQ(29, xdrm_brightness(dev)) << "0x1405 of 0x40e0";
+    for (unsigned p = 0; p <= 100; ++p) {
+        ASSERT_EQ(0, xdrm_set_brightness(dev, p));
+        ASSERT_EQ(int(p), xdrm_brightness(dev));
+        xdrm_test_advance(5000000);
+        ASSERT_GE(xsim_light(), 0x40e0u / 50);
+    }
+    EXPECT_EQ(0x40e0u, xsim_light());
+    EXPECT_EQ(0x800040e0u, xsim_reg(0x659c)) << "what the video BIOS writes for 255";
+    // Faster than it takes them: each waits for the one before.
+    for (unsigned p : {10, 90, 0}) ASSERT_EQ(0, xdrm_set_brightness(dev, p));
+    xdrm_test_advance(5000000);
+    EXPECT_EQ(0x40e0u / 50, xsim_light()) << "still to be seen by";
+    xdrm_test_close(fd);
+    fd = -1;
+    xdrm_test_destroy_device();
+    created = false;
+    xdrm_test_advance(5000000);
+    EXPECT_EQ(0x1405u, xsim_light()) << "the firmware's again";
+    EXPECT_EQ(0x80001405u, xsim_reg(0x659c));
+}
+
+TEST_F(Radeon, LightOffWithTheScreen) {
+    // By hand, as the video BIOS's own "on" leaves it, or by the sequencer.
+    for (uint32_t sw : {0x03000000u, 0x00000000u, 0x01000011u}) {
+        xsim_reset(0);
+        xsim_set_reg(0x6588, sw);
+        start();
+        Dumb a = screenful(0x445566);
+        EXPECT_NE(0u, xsim_light()) << "a client that has shown nothing yet";
+        ASSERT_EQ(0, on(a));
+        frames(1);
+        EXPECT_EQ(sw, xsim_reg(0x6588));
+        ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+        EXPECT_EQ(0u, xsim_light());
+        EXPECT_EQ(0x02000000u | (sw & 0xffffff), xsim_reg(0x6588));
+        // Dimmed in the dark: still dark, and so when it's back.
+        ASSERT_EQ(0, xdrm_set_brightness(xdrm_test_device(), 100));
+        frames(1);
+        EXPECT_EQ(0u, xsim_light());
+        xdrm_test_advance(kFrame / 2);  // halfway down: not at once
+        ASSERT_EQ(0, on(a));
+        expectAll(0x445566);  // lit only once it shows ours
+        EXPECT_EQ(0x40e0u, xsim_light());
+        EXPECT_EQ(sw, xsim_reg(0x6588));
+        // Gone while dark, as if killed: the console is lit.
+        ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+        EXPECT_EQ(0u, xsim_light());
+        xdrm_test_close(fd);
+        fd = -1;
+        EXPECT_EQ(0x40e0u, xsim_light());
+        EXPECT_EQ(sw, xsim_reg(0x6588));
+        xdrm_test_destroy_device();
+        created = false;
+        EXPECT_EQ(0u, xsim_bad_writes());
+    }
+}
+
+TEST_F(Radeon, LightOnForAConsoleSwitch) {
+    start();
+    Dumb a = screenful(0x445566);
+    ASSERT_EQ(0, on(a));
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+    ASSERT_EQ(0u, xsim_light());
+    ASSERT_EQ(0, drmDropMaster(fd));
+    EXPECT_NE(0u, xsim_light());
+    ASSERT_EQ(0, drmSetMaster(fd));
+    EXPECT_NE(0u, xsim_light());
+}
+
+TEST_F(Radeon, LightWithoutTheLock) {
+    xsim_set_reg(0x63c, 0x10000);
+    start();
+    ASSERT_EQ(0, xdrm_set_brightness(xdrm_test_device(), 100));
+    xdrm_test_advance(5000000);
+    EXPECT_EQ(0x40e0u, xsim_light());
+}
+
+// Anything but what the video BIOS leaves: no brightness, nothing written,
+// and the screen as without it.
+TEST_F(Radeon, LightLeftAlone) {
+    struct { uint32_t reg, val; } odd[] = {
+        {0x659c, 0}, {0x659c, 0x00001405}, {0x659c, 0x8000ffff}, {0x65a4, 0},
+        {0x65a4, 0x0000040e}, {0x65a4, 0x000c0001}, {0x65a4, 0xffffffff},
+        {0x6588, 0x02000000}, {0, 0}};
+    for (auto& o : odd) {
+        SCOPED_TRACE(o.reg + (uint64_t(o.val) << 32));
+        xsim_reset(0);
+        if (o.reg != 0) xsim_set_reg(o.reg, o.val);
+        else xsim_set_light(false);
+        uint32_t was[4] = {xsim_reg(0x6588), xsim_reg(0x659c), xsim_reg(0x65a4), xsim_reg(0x65a8)};
+        start();
+        EXPECT_EQ(o.reg != 0 ? 1u : 0u, xsim_log_lines()) << "says why, once";
+        EXPECT_EQ(-1, xdrm_brightness(xdrm_test_device()));
+        EXPECT_EQ(ENXIO, xdrm_set_brightness(xdrm_test_device(), 50));
+        Dumb a = screenful(0x445566);
+        ASSERT_EQ(0, on(a));
+        frames(1);
+        expectAll(0x445566);
+        ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+        xdrm_test_close(fd);
+        fd = -1;
+        xdrm_test_destroy_device();
+        created = false;
+        EXPECT_EQ(was[0], xsim_reg(0x6588));
+        EXPECT_EQ(was[1], xsim_reg(0x659c));
+        EXPECT_EQ(was[2], xsim_reg(0x65a4));
+        EXPECT_EQ(was[3], xsim_reg(0x65a8));
+        EXPECT_EQ(0u, xsim_bad_writes());
+    }
 }
 
 TEST_F(Radeon, OnlyTheFirmwaresMode) {

@@ -155,7 +155,9 @@ main(int argc, char **argv)
 	/* For later stages. Not decoded; offsets from newer chips' lists. */
 	static const uint32_t extra[] = {
 		0x6464, 0x6468,			/* panel power sequencer */
-		0x6478, 0x647c, 0x6480,		/* backlight */
+		0x6478, 0x647c, 0x6480,		/* backlight on DCE 6 */
+		0x063c, 0x6588, 0x6590, 0x6594, 0x6598, 0x659c, /* and here */
+		0x65a0, 0x65a4, 0x65a8,
 		0x0414, 0x0454,			/* PLL 1, 2 spread spectrum */
 		0x1724, 0x1728, 0x172c, 0x1730,	/* video BIOS scratch 0-3 */
 		0x1734, 0x1738, 0x173c, 0x1740,	/* 4-7 */

@@ -20,7 +20,17 @@ software on it whatever the kernel driver does.
    picture is not the one this card shows, and sleep (S3), which would lose the
    mode. First runs: `hwtest/radeon-prepare.sh`, then as root `radeon.sh attach`,
    then `radeon.sh show`.
-3. **Panel**: brightness, off and on.
+3. **Panel** (written against the simulated display; not yet run on the iMac):
+   brightness through `/dev/backlight`, and the light off and on for DPMS. It
+   comes back on when the console takes the screen, and the firmware's level when
+   the driver goes. The registers (0x6588, 0x659c, 0x65a4, 0x65a8) are in no
+   list for this generation. They were found by running the link control table
+   of the iMac's video BIOS on paper (`tools/xr_rom` saves it: root, once;
+   `drivers/radeon/xr_atom.c` finds its way in it): dimming at 200 Hz, as its
+   panel table asks for, the level in 1/16 of the period's ticks. Only on a card
+   with Apple's 106b:6740 (`hw.xdrm_radeon.backlight` overrides), and only if
+   they hold what the video BIOS leaves there; else the log says why not.
+   `tools/xr_dump` shows them.
 4. **Modesetting**: through the command tables in the card's video BIOS
    (AtomBIOS), as Linux does.
 
