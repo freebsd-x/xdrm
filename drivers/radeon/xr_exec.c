@@ -14,6 +14,7 @@
 #include "xr_regs.h"
 
 #define MAX_STEPS	5000000u	/* of all it calls, too */
+#define MAX_NS		5000000000ull
 #define MAX_DEPTH	16
 #define WORK_WORDS	64
 
@@ -55,6 +56,17 @@ stop(struct run *r, const char *why)
 		r->x->why = why;
 		r->x->where = (uint16_t)r->at;
 	}
+}
+
+/* Another step; also in a wait that has no delay in it. */
+static void
+count(struct run *r)
+{
+	struct xr_exec *x = r->x;
+
+	if (++x->steps > MAX_STEPS || (x->now_ns != NULL &&
+	    x->steps % 256 == 0 && x->now_ns() - x->since > MAX_NS))
+		stop(r, "it does not end");
 }
 
 /* ── The image ───────────────────────────────────────────────────────── */
@@ -157,10 +169,7 @@ run_iio(struct run *r, uint32_t which, uint32_t index, uint32_t data)
 		return (0);
 	}
 	while (x->why == NULL) {
-		if (++x->steps > MAX_STEPS) {
-			stop(r, "it does not end");
-			break;
-		}
+		count(r);
 		op = get(r, at, 1);
 		switch (op) {
 		case 0:
@@ -554,9 +563,8 @@ run_table(struct xr_exec *x, unsigned i, uint32_t *ps, unsigned nps)
 	r.at = r.start + 6;
 	x->depth++;
 	while (x->why == NULL) {
-		if (++x->steps > MAX_STEPS)
-			stop(&r, "it does not end");
-		else if (!step(&r))
+		count(&r);
+		if (x->why == NULL && !step(&r))
 			break;
 	}
 	x->depth--;
@@ -569,6 +577,7 @@ xr_exec(struct xr_exec *x, unsigned i, uint32_t *params, unsigned n)
 	x->why = NULL;
 	x->where = 0;
 	x->steps = 0;
+	x->since = x->now_ns != NULL ? x->now_ns() : 0;
 	x->depth = 0;
 	x->data_block = x->reg_block = x->io_attr = x->port = 0;
 	x->fb_base = 0;

@@ -27,11 +27,13 @@ struct xr_exec {
 	uint32_t (*rd)(void *arg, uint32_t reg);	/* byte offsets */
 	void (*wr)(void *arg, uint32_t reg, uint32_t val);
 	void (*delay_us)(void *arg, unsigned us);
+	uint64_t (*now_ns)(void);	/* optional: to stop after 5 s */
 	uint32_t *scratch;		/* XR_SCRATCH words, kept */
 
 	const char *why;		/* it stopped */
 	uint16_t where;			/* and there in the image */
 	uint32_t steps;
+	uint64_t since;
 
 	uint32_t params[XR_PARAMS];
 	uint32_t divmul[2], fb_base;

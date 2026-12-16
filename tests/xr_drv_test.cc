@@ -16,6 +16,8 @@
 extern "C" {
 int xdrm_brightness(struct xdrm_device*);
 int xdrm_set_brightness(struct xdrm_device*, unsigned percent);
+int xr_display_suspend(struct xdrm_device*);
+int xr_display_resume(struct xdrm_device*);
 }
 
 namespace {
@@ -435,6 +437,239 @@ TEST_F(Radeon, LightWithoutTheLock) {
     ASSERT_EQ(0, xdrm_set_brightness(xdrm_test_device(), 100));
     xdrm_test_advance(5000000);
     EXPECT_EQ(0x40e0u, xsim_light());
+}
+
+class RadeonSleep : public Radeon {
+protected:
+    xdrm_device* dev() { return xdrm_test_device(); }
+    void sleep() {
+        ASSERT_EQ(0, xr_display_suspend(dev())) << xsim_last_log();
+        EXPECT_FALSE(xsim_lit());
+        EXPECT_EQ(0u, xsim_light());
+        EXPECT_EQ(0u, xsim_bad_writes());
+    }
+    void wake() {
+        ASSERT_EQ(0, xr_display_resume(dev())) << xsim_last_log();
+        EXPECT_TRUE(xsim_lit());
+        EXPECT_EQ(0u, xsim_bad_writes());
+    }
+    void close() {
+        xdrm_test_close(fd);
+        fd = -1;
+        xdrm_test_destroy_device();
+        created = false;
+    }
+};
+
+TEST_F(RadeonSleep, ThePictureComesBack) {
+    start();
+    Dumb a = screenful(0x445566), b = screenful(0x112233);
+    ASSERT_EQ(0, on(a));
+    ASSERT_EQ(0, xdrm_set_brightness(dev(), 70));
+    frames(2);
+    uint32_t light = xsim_light();
+    for (int i = 0; i < 3; ++i) {
+        sleep();
+        xsim_power_loss();
+        wake();
+        frames(1);
+        expectAll(0x445566);
+        EXPECT_EQ(light, xsim_light());
+        EXPECT_EQ(2520u, xsim_clock()) << "the panel's, not the one measured";
+        for (unsigned c = 0; c < 256; ++c)
+            ASSERT_EQ((c << 2 | c >> 6) * 0x100401u, xsim_lut(c));
+    }
+    ASSERT_EQ(0, on(b));
+    frames(1);
+    expectAll(0x112233);
+    close();
+    frames(1);
+    EXPECT_EQ(0x300010000ull, xsim_surface());
+    EXPECT_EQ(0u, xsim_changed()) << "all as the firmware had it";
+}
+
+// Something else in the machine would not sleep: woken with its power kept.
+TEST_F(RadeonSleep, CalledOff) {
+    start();
+    Dumb a = screenful(0x445566);
+    ASSERT_EQ(0, on(a));
+    sleep();
+    wake();
+    frames(1);
+    expectAll(0x445566);
+    EXPECT_NE(0u, xsim_light());
+    close();
+    EXPECT_EQ(0u, xsim_changed());
+}
+
+TEST_F(RadeonSleep, OnTheConsole) {
+    start();
+    unsigned restores = xsim_console_restores();
+    sleep();
+    xsim_power_loss();
+    wake();
+    EXPECT_NE(0u, xsim_light());
+    EXPECT_EQ(restores + 1, xsim_console_restores()) << "drawn again: its memory is gone";
+    frames(1);
+    expectAll(0);
+    close();
+    EXPECT_EQ(0u, xsim_changed());
+}
+
+// In the dark when it went: dark again, until asked.
+TEST_F(RadeonSleep, InTheDark) {
+    start();
+    Dumb a = screenful(0x445566);
+    ASSERT_EQ(0, on(a));
+    frames(1);
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+    sleep();
+    xsim_power_loss();
+    wake();
+    EXPECT_EQ(0u, xsim_light());
+    ASSERT_EQ(0, on(a));
+    frames(1);
+    expectAll(0x445566);
+    EXPECT_NE(0u, xsim_light());
+}
+
+TEST_F(RadeonSleep, TheCursorToo) {
+    start();
+    Dumb a = screenful(0x445566);
+    ASSERT_EQ(0, on(a));
+    Dumb c = dumb(64, 64, 0xffabcdef, DRM_FORMAT_ARGB8888);
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc, c.handle, 64, 64));
+    ASSERT_EQ(0, drmModeMoveCursor(fd, crtc, 100, 100));
+    frames(1);
+    ASSERT_EQ(0xabcdefu, xsim_pixel(110, 110));
+    sleep();
+    xsim_power_loss();
+    wake();
+    frames(1);
+    EXPECT_EQ(0xabcdefu, xsim_pixel(110, 110));
+    EXPECT_EQ(0x445566u, xsim_pixel(10, 10));
+}
+
+TEST_F(RadeonSleep, LightOfUnknownRegisters) {
+    xsim_set_light(false);
+    start();
+    Dumb a = screenful(0x445566);
+    ASSERT_EQ(0, on(a));
+    sleep();
+    xsim_power_loss();
+    wake();
+    EXPECT_EQ(0x1405u, xsim_light()) << "by the video BIOS, at its own level";
+}
+
+// Every level a panel could need, and one that takes its time.
+TEST_F(RadeonSleep, PanelsThatAreHardToPlease) {
+    start();
+    Dumb a = screenful(0x445566);
+    ASSERT_EQ(0, on(a));
+    for (unsigned v = 0; v < 4; ++v)
+        for (unsigned p = 0; p + v < 4; ++p) {
+            SCOPED_TRACE(v * 10 + p);
+            sleep();
+            xsim_power_loss();
+            xsim_panel.swing = v;
+            xsim_panel.preemph = p;
+            xsim_panel.deaf_ms = 150;
+            wake();
+            xsim_panel.deaf_ms = 0;
+        }
+}
+
+// Some show a picture all the same; the rest must be as if it had.
+TEST_F(RadeonSleep, PanelThatDoesNotFollow) {
+    for (int how = 0; how < 2; ++how) {
+        xsim_reset(0);
+        start();
+        Dumb a = screenful(0x445566);
+        ASSERT_EQ(0, on(a));
+        sleep();
+        xsim_power_loss();
+        (how == 0 ? xsim_panel.dead : xsim_panel.no_symbols) = true;
+        unsigned lines = xsim_log_lines();
+        EXPECT_EQ(0, xr_display_resume(dev()));
+        EXPECT_GT(xsim_log_lines(), lines);
+        EXPECT_FALSE(xsim_lit());
+        frames(1);
+        expectAll(0x445566);
+        EXPECT_NE(0u, xsim_light());
+        EXPECT_EQ(0u, xsim_bad_writes());
+        close();
+    }
+}
+
+TEST_F(RadeonSleep, PanelWithAnotherScrambler) {
+    xsim_panel.other_mode = true;
+    start();
+    sleep();
+    xsim_power_loss();
+    wake();
+}
+
+TEST_F(RadeonSleep, NoEdid) {
+    xsim_panel.no_edid = true;
+    start();
+    sleep();
+    xsim_power_loss();
+    wake();
+    EXPECT_NEAR(2517.5, xsim_clock(), 2) << "as measured";
+}
+
+// What cannot be woken is not put to sleep, and nothing is switched off.
+TEST_F(RadeonSleep, Refused) {
+    for (int how = 0; how < 8; ++how) {
+        SCOPED_TRACE(how);
+        xsim_reset(0);
+        size_t n;
+        uint8_t* b = xsim_bios(&n);
+        auto table = [&](unsigned i) { return size_t(b[0x304 + 2 * i] | b[0x305 + 2 * i] << 8); };
+        switch (how) {
+        case 0: xsim_set_bios(false); break;
+        case 1: b[0] = 0; break;
+        case 2: b[table(76) + 3] = 5; break;          // another version
+        case 3: b[0x600 + 16 + 4 + 10] = 8; break;    // no built-in panel
+        case 4: b[0x600 + 16 + 4 + 18] = 0x20; break; // on another link
+        case 5: b[0x500 + 86] = 1; break;             // an outside clock
+        case 6: xsim_panel.dead = true; break;
+        case 7: xsim_set_reg(0x12308, 3); break;      // four lanes, it says two
+        }
+        start();
+        Dumb a = screenful(0x445566);
+        ASSERT_EQ(0, on(a));
+        frames(1);
+        uint32_t light = xsim_light();
+        EXPECT_EQ(EOPNOTSUPP, xr_display_suspend(dev()));
+        EXPECT_EQ(0u, std::string(xsim_last_log()).find("sleep refused: ")) << xsim_last_log();
+        EXPECT_TRUE(xsim_lit());
+        EXPECT_EQ(light, xsim_light());
+        expectAll(0x445566);
+        if (how != 7) EXPECT_EQ(0u, xsim_bad_writes());
+        close();
+    }
+}
+
+// The card does not come back: said so, nothing hangs, and it can be unloaded.
+TEST_F(RadeonSleep, TheCardDoesNotWake) {
+    for (int how = 0; how < 3; ++how) {
+        SCOPED_TRACE(how);
+        xsim_reset(0);
+        start();
+        Dumb a = screenful(0x445566);
+        ASSERT_EQ(0, on(a));
+        sleep();
+        xsim_power_loss();
+        if (how == 0) xsim_set_reg(0x5428, 0xffffffff);
+        if (how == 1) xsim_break_program(0);
+        if (how == 2) xsim_bad_memory(true);
+        EXPECT_EQ(EIO, xr_display_resume(dev()));
+        EXPECT_EQ(0u, std::string(xsim_last_log()).find("wake: ")) << xsim_last_log();
+        (void)on(a);
+        close();
+        xsim_reset(0);
+    }
 }
 
 // Anything but what the video BIOS leaves: no brightness, nothing written,

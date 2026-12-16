@@ -11,6 +11,7 @@
 #define XR_SIM_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -41,6 +42,32 @@ unsigned xsim_writes(void);	/* register writes so far */
 unsigned xsim_bad_writes(void);	/* to anything the driver must not touch */
 unsigned xsim_tears(void);	/* memory changed while being shown */
 uint64_t xsim_copied(void);	/* bytes that changed in our pictures */
+
+
+/*
+ * Sleep. The card has a video BIOS, made up: its programs only tell the
+ * simulation what they were given, and that does what the real ones would.
+ * On a card without power, or out of order, they count as bad writes.
+ */
+void xsim_power_loss(void);	/* registers and memory gone, panel off */
+bool xsim_lit(void);		/* everything from CRTC to panel is on */
+unsigned xsim_changed(void);	/* registers not as the firmware had them */
+uint32_t xsim_clock(void);	/* pixel clock last asked for, 10 kHz */
+struct xsim_panel {
+	unsigned swing, preemph;	/* the least it reads its link at */
+	unsigned deaf_ms;		/* after it is switched on */
+	bool other_mode;		/* it wants the eDP scrambler */
+	bool dead;			/* nor any other */
+	bool no_symbols;		/* it only ever reads the clock */
+	bool no_edid;
+};
+extern struct xsim_panel xsim_panel;
+void xsim_set_bios(bool there);
+uint8_t *xsim_bios(size_t *size);	/* to damage it before xsim_create */
+void xsim_break_program(unsigned table);	/* it stops at once */
+void xsim_bad_memory(bool on);	/* does not keep what it is given */
+const char *xsim_last_log(void);
+uint32_t xsim_lut(unsigned i);	/* the colour table, as written awake */
 
 #ifdef __cplusplus
 }

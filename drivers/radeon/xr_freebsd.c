@@ -13,6 +13,7 @@
 #include <sys/conf.h>
 #include <sys/kernel.h>
 #include <sys/linker.h>
+#include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/rman.h>
 
@@ -29,6 +30,7 @@
 
 #include "backlight_if.h"
 #include "xr_drv.h"
+#include "xr_atom.h"
 #include "xr_readout.h"
 
 /* As much of video memory as the driver uses, and some. */
@@ -40,6 +42,8 @@ struct xr_softc {
 	int regs_rid, vram_rid;
 	void *map;			/* of vram, write-combining */
 	struct xdrm_device *dev;
+	void *bios;			/* a copy of the video BIOS */
+	bool sleeps;
 	struct cdev *light;		/* /dev/backlight */
 };
 
@@ -113,10 +117,58 @@ console_blocker(struct xr_softc *sc)
 	return ("the console's picture is not the one this card shows");
 }
 
+/*
+ * The video BIOS, if it is there and this card's: as the system's firmware
+ * copied it to memory, or else from the card, whose ROM is shown for as long
+ * as that takes.
+ */
+static void *
+read_bios(struct xr_softc *sc, size_t *size)
+{
+	const size_t len = 128 << 10;
+	struct resource *res = NULL;
+	struct xr_atom a;
+	const char *why = "it is nowhere to be found";
+	void *copy, *from;
+	uint32_t was = 0;
+	int rid = PCIR_BIOS, try;
+
+	copy = malloc(len, M_DEVBUF, M_WAITOK | M_ZERO);
+	for (try = 0; try < 2; try++) {
+		if (try == 0) {
+			from = pmap_mapbios(0xc0000, len);
+			memcpy(copy, from, len);
+			pmap_unmapbios(from, len);
+		} else {
+			was = pci_read_config(sc->self, rid, 4);
+			res = bus_alloc_resource_any(sc->self, SYS_RES_MEMORY,
+			    &rid, RF_ACTIVE | RF_SHAREABLE);
+			if (res == NULL)
+				break;
+			bus_read_region_4(res, 0, copy,
+			    MIN(len, rman_get_size(res)) / 4);
+			bus_release_resource(sc->self, SYS_RES_MEMORY, rid,
+			    res);
+			pci_write_config(sc->self, rid, was, 4);
+		}
+		if (xr_atom_open(&a, copy, len, &why) &&
+		    a.vendor == pci_get_vendor(sc->self) &&
+		    a.device == pci_get_device(sc->self)) {
+			*size = len;
+			return (copy);
+		}
+	}
+	device_printf(sc->self, "no video BIOS: %s\n", why);
+	free(copy, M_DEVBUF);
+	return (NULL);
+}
+
 static void
 xr_free(struct xr_softc *sc)
 {
 
+	free(sc->bios, M_DEVBUF);
+	sc->bios = NULL;
 	if (sc->map != NULL)
 		pmap_unmapdev(sc->map, VRAM_MAPPED);
 	sc->map = NULL;
@@ -183,6 +235,10 @@ xr_attach(device_t dev)
 	TUNABLE_BOOL_FETCH("hw.xdrm_radeon.backlight", &hw.light);
 	hw.console_restore = xdrm_console_restore;
 	hw.log = xr_log;
+	/* Waking the card has only been tried on a simulated one. */
+	TUNABLE_BOOL_FETCH("hw.xdrm_radeon.sleep", &sc->sleeps);
+	if (sc->sleeps)
+		hw.bios = sc->bios = read_bios(sc, &hw.bios_size);
 	error = xr_create(&hw, &sc->dev, &why);
 	if (error != 0) {
 		device_printf(dev, "cannot take over the screen: %s\n",
@@ -225,13 +281,31 @@ xr_detach(device_t dev)
 	return (0);
 }
 
-/* Asleep the card would forget its mode, and we cannot set one yet. */
+/* The bus keeps the PCI configuration and puts it back. */
 static int
 xr_suspend(device_t dev)
 {
+	struct xr_softc *sc = device_get_softc(dev);
 
-	device_printf(dev, "cannot bring the screen back after sleep yet\n");
-	return (EOPNOTSUPP);
+	if (sc->dev == NULL)
+		return (0);
+	if (!sc->sleeps) {
+		device_printf(dev, "sleep refused: bringing the screen back is "
+		    "untried (hw.xdrm_radeon.sleep)\n");
+		return (EOPNOTSUPP);
+	}
+	return (xr_display_suspend(sc->dev));
+}
+
+static int
+xr_resume(device_t dev)
+{
+	struct xr_softc *sc = device_get_softc(dev);
+
+	/* (The log says why; the rest of the machine goes on.) */
+	if (sc->dev != NULL)
+		(void)xr_display_resume(sc->dev);
+	return (0);
 }
 
 static int
@@ -270,6 +344,7 @@ static device_method_t xr_methods[] = {
 	DEVMETHOD(device_attach, xr_attach),
 	DEVMETHOD(device_detach, xr_detach),
 	DEVMETHOD(device_suspend, xr_suspend),
+	DEVMETHOD(device_resume, xr_resume),
 	DEVMETHOD(backlight_get_status, xr_light_get),
 	DEVMETHOD(backlight_update_status, xr_light_set),
 	DEVMETHOD(backlight_get_info, xr_light_info),

@@ -68,6 +68,14 @@
 #define XR_CUR_HOT_SPOT(c)	(0x69acu + XR_CRTC_OFF(c))
 #define XR_CUR_UPDATE(c)	(0x69b8u + XR_CRTC_OFF(c))
 #define  XR_CUR_LOCK		(1u << 16)
+/* The colour table, for CRTC 0 */
+#define XR_LUT_RW_MODE		0x69e0u
+#define XR_LUT_INDEX		0x69e4u
+#define XR_LUT_30		0x69f0u		/* 10 bits each; moves the index */
+#define XR_LUT_WRITE_MASK	0x69f8u
+#define XR_LUT_CONTROL		0x6a00u
+#define XR_LUT_BLACK		0x6a04u		/* blue, green, red */
+#define XR_LUT_WHITE		0x6a10u
 #define XR_VIEWPORT_START(c)	(0x6d70u + XR_CRTC_OFF(c))	/* x << 16 | y */
 #define XR_VIEWPORT_SIZE(c)	(0x6d74u + XR_CRTC_OFF(c))	/* w << 16 | h */
 

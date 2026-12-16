@@ -22,6 +22,10 @@ struct xr_hw {
 	 * mapped write-combining. */
 	void *vram;
 	uint64_t vram_size;
+	/* The video BIOS, kept for as long as the device is: to wake the card
+	 * after sleep. Optional. */
+	const void *bios;
+	size_t bios_size;
 	/* A card whose video BIOS is known to light the panel through the
 	 * registers we know (xr_regs.h). They are still looked at first. */
 	bool light;
@@ -37,6 +41,13 @@ struct xr_hw {
  */
 int xr_create(const struct xr_hw *hw, struct xdrm_device **out,
     const char **why);
+
+/*
+ * Before the card loses its power, and after. Down refuses (EOPNOTSUPP, and
+ * the log says why) if it could not be woken; up is EIO if it was not.
+ */
+int xr_display_suspend(struct xdrm_device *dev);
+int xr_display_resume(struct xdrm_device *dev);
 
 #ifdef __cplusplus
 }

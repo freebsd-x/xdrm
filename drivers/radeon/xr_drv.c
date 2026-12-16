@@ -19,6 +19,7 @@
  */
 #include "xr_drv.h"
 #include "xr_readout.h"
+#include "xr_wake.h"
 
 /*
  * Where ours are, from the start of VRAM: the firmware's picture is at the
@@ -60,6 +61,10 @@ struct xr {
 		uint32_t full;		/* the level that is all of it */
 		uint32_t level, fw_level, fw_switch;
 	} light;
+
+	bool was_dark;			/* when it went to sleep */
+	struct xr_wake *wake;		/* NULL: sleep is refused */
+	const char *no_wake;		/* and this is why */
 
 	/* Where the time went since ours came on screen; ns. */
 	uint64_t pictures, copied;	/* how many; bytes */
@@ -637,8 +642,82 @@ xr_release(struct xdrm_device *dev)
 		light_on(x);
 		if (x->light.changed)
 			light_level(x, x->light.fw_level);
+		if (x->wake != NULL)
+			xdrm_free(x->wake);
 		xdrm_free(x);
 	}
+}
+
+/* ── Sleep ───────────────────────────────────────────────────────────── */
+
+static void
+say_why(struct xr *x, const char *what, const char *why)
+{
+	char line[128];
+
+	snprintf(line, sizeof(line), "%s: %s", what, why);
+	say(x, line);
+}
+
+int
+xr_display_suspend(struct xdrm_device *dev)
+{
+	struct xr *x = dev->priv;
+	const char *why = x->no_wake;
+
+	xdrm_lock_lock(dev->lock);
+	if (why == NULL)
+		why = xr_wake_ask(x->wake);
+	if (why == NULL) {
+		hide_cursor(x);
+		x->was_dark = x->light.off;
+		if (x->light.ours)
+			light_off(x);
+		else
+			xr_wake_light(x->wake, false);
+		xr_wake_down(x->wake);
+	}
+	xdrm_lock_unlock(dev->lock);
+	if (why == NULL)
+		return (0);
+	say_why(x, "sleep refused", why);
+	return (EOPNOTSUPP);
+}
+
+/* The card forgot everything, its memory's contents too. */
+int
+xr_display_resume(struct xdrm_device *dev)
+{
+	struct xr *x = dev->priv;
+	const char *why;
+	bool ours;
+
+	xdrm_lock_lock(dev->lock);
+	why = x->wake != NULL ? xr_wake_up(x->wake) : x->no_wake;
+	if (why == NULL) {
+		x->cursor_on = x->cursor_loaded = false;
+		cursor_control(x, XR_CUR_ARGB);
+		x->now = 0;
+		if (x->light.ours)
+			light_level(x, x->light.level);
+		/* The console's first, as on giving the screen back: its
+		 * registers are what the driver starts from. */
+		ours = x->showing;
+		x->showing = true;
+		x->pictures = 0;
+		show_firmware(x);
+		if (ours)
+			show(dev, NULL);	/* and lights it */
+		if (!x->light.ours)
+			xr_wake_light(x->wake, true);
+		else if (!x->was_dark)
+			light_on(x);
+	}
+	xdrm_lock_unlock(dev->lock);
+	if (why == NULL)
+		return (0);
+	say_why(x, "wake", why);
+	return (EIO);
 }
 
 static const struct xdrm_driver xr_driver = {
@@ -808,11 +887,21 @@ xr_create(const struct xr_hw *hw, struct xdrm_device **out, const char **why)
 		xdrm_free(x);
 		return (ENODEV);
 	}
+	x->wake = xdrm_zalloc(sizeof(*x->wake));
+	if (x->wake == NULL)
+		x->no_wake = "no memory";
+	else if ((x->no_wake = xr_wake_init(x->wake, &x->hw, &x->fw, c,
+	    x->clock_khz)) != NULL) {
+		xdrm_free(x->wake);
+		x->wake = NULL;
+	}
 	if (hw->light && (line = light_blocker(x)) != NULL)
 		say(x, line);
 
 	dev = xdrm_device_alloc(&xr_driver, x);
 	if (dev == NULL) {
+		if (x->wake != NULL)
+			xdrm_free(x->wake);
 		xdrm_free(x);
 		return (ENOMEM);
 	}
