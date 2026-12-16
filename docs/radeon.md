@@ -31,8 +31,21 @@ software on it whatever the kernel driver does.
    with Apple's 106b:6740 (`hw.xdrm_radeon.backlight` overrides), and only if
    they hold what the video BIOS leaves there; else the log says why not.
    `tools/xr_dump` shows them.
-4. **Modesetting**: through the command tables in the card's video BIOS
-   (AtomBIOS), as Linux does.
+4. **Modesetting**, for sleep (S3) first: through the command tables in the
+   card's video BIOS, as Linux does.
+   - Running them (done): `drivers/radeon/xr_exec.c`, not in the module yet.
+     Checked against a second interpreter, in Python, on every table of the
+     iMac's video BIOS: 2732 runs, the same registers in the same order.
+   - On paper (done): from a blank card, ASIC_Init, then Linux's order (display
+     clock, pixel clock, timing, encoder, panel power, link, CRTC) gives the
+     iMac's timing registers exactly. They were given 1920x1080 with 160 and 31
+     blanking at 138.15 MHz, DIG 4, UNIPHY2 link A, 2 lanes at 2.7 GHz, 10 bpc,
+     DCPLL as reference, HPD 3. Panel power-on writes 0x11 to 0x6588, as found
+     there, and waits for 4 in bits 15:8 of 0x658c, with no end of its own.
+   - Left: where the card finds its memory (0x2024), the picture's registers,
+     talking to the panel (AUX) to train the link, what else sleep loses, and a
+     limit in time rather than steps. Nothing shows yet that the memory and the
+     link come up on the real card, or that FreeBSD wakes this iMac at all.
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with
