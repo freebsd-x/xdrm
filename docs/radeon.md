@@ -33,6 +33,11 @@ software on it whatever the kernel driver does.
    with Apple's 106b:6740 (`hw.xdrm_radeon.backlight` overrides), and only if
    they hold what the video BIOS leaves there; else the log says why not.
    `tools/xr_dump` shows them.
+   At every boot: `radeon-default.sh` (root; `off` undoes it), next to the
+   modules `radeon-prepare.sh` built. It installs them in /boot/modules and a
+   service, `hwtest/rc-xdrm_radeon`, which loads them before xsessiond. If a
+   boot stops while they load, later ones go without; `set xdrm_radeon.skip=1`
+   at the boot loader's prompt goes without once. On the iMac since 2026-12-16.
 4. **Modesetting**, for sleep (S3) first: through the command tables in the
    card's video BIOS, as Linux does.
    - Running them (done): `drivers/radeon/xr_exec.c`. It gives up after

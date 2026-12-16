@@ -15,5 +15,5 @@ cc -O2 -Wall -o "$D/xdrm_try" "$X/tools/xdrm_try.c" $(pkg-config --cflags --libs
 cc -O2 -Wall -o "$D/xdrm_off" "$X/tools/xdrm_off.c" $(pkg-config --cflags --libs libdrm)
 cc -O2 -Wall -I"$X/drivers/radeon" -o "$D/xr_dump" "$X/tools/xr_dump.c" "$X/drivers/radeon/xr_readout.c"
 cc -O2 -Wall -I"$X/drivers/radeon" -o "$D/xr_rom" "$X/tools/xr_rom.c" "$X/drivers/radeon/xr_atom.c" "$X/drivers/radeon/xr_readout.c"
-install -m 755 "$X/hwtest/radeon.sh" "$D/radeon.sh"
+install -m 755 "$X/hwtest/radeon.sh" "$X/hwtest/radeon-default.sh" "$X/hwtest/rc-xdrm_radeon" "$D/"
 ls -l "$D"

@@ -1,0 +1,89 @@
+#!/bin/sh
+# FreeBSD-X's display driver for Radeon cards, at every boot. Installed by
+# kernel/xdrm/hwtest/radeon-default.sh, which also takes it away.
+#
+# If a boot stops while the driver loads, the next one goes without it, and
+# so do those after, until "service xdrm_radeon onestart" (or the script
+# again). To go without it once: at the boot menu, Esc, then
+#	set xdrm_radeon.skip=1
+#	boot
+
+# PROVIDE: xdrm_radeon
+# REQUIRE: FILESYSTEMS kld
+# BEFORE: xsessiond
+# KEYWORD: nojail
+
+. /etc/rc.subr
+
+name=xdrm_radeon
+desc="FreeBSD-X display driver for Radeon cards"
+rcvar=xdrm_radeon_enable
+start_cmd=xdrm_radeon_start
+stop_cmd=xdrm_radeon_stop
+status_cmd=xdrm_radeon_status
+
+load_rc_config $name
+: ${xdrm_radeon_enable:=NO}
+: ${xdrm_radeon_modules:=/boot/modules}
+: ${xdrm_radeon_trying:=/var/db/xdrm_radeon.trying}
+
+xdrm_radeon_start()
+{
+	if kldstat -q -n xdrm_radeon.ko; then
+		echo "xdrm_radeon is loaded already."
+		return 0
+	fi
+	if [ "$(kenv -q xdrm_radeon.skip)" = 1 ] && [ -z "$rc_force$rc_one" ]; then
+		echo "xdrm_radeon: skipped, as asked at the boot menu."
+		return 0
+	fi
+	if [ -e "$xdrm_radeon_trying" ] && [ -z "$rc_force$rc_one" ]; then
+		warn "not loaded: a boot stopped while loading it. To try again: service xdrm_radeon onestart"
+		return 1
+	fi
+	for m in radeonkms i915kms amdgpu xdrm_fb; do
+		if kldstat -q -n $m.ko; then
+			warn "not loaded: $m has the screen"
+			return 1
+		fi
+	done
+	# On the disk before anything can go wrong; without it, no driver.
+	if ! : > "$xdrm_radeon_trying" || ! fsync "$xdrm_radeon_trying"; then
+		warn "not loaded: cannot write $xdrm_radeon_trying"
+		return 1
+	fi
+	rc=0
+	for m in xdrm xdrm_radeon; do
+		kldstat -q -n $m.ko && continue
+		kldload "$xdrm_radeon_modules/$m.ko" || { rc=1; break; }
+	done
+	# It came back, if only to refuse: the next boot may ask again.
+	rm -f "$xdrm_radeon_trying"
+	fsync "$(dirname "$xdrm_radeon_trying")"
+	if [ $rc = 0 ]; then echo "xdrm_radeon loaded."; fi
+	return $rc
+}
+
+xdrm_radeon_stop()
+{
+	for m in xdrm_radeon xdrm; do
+		kldstat -q -n $m.ko || continue
+		kldunload $m || { warn "$m is in use: stop the desktop first"; return 1; }
+	done
+}
+
+xdrm_radeon_status()
+{
+	if kldstat -q -n xdrm_radeon.ko; then
+		echo "xdrm_radeon is loaded."
+	else
+		echo "xdrm_radeon is not loaded."
+		[ ! -e "$xdrm_radeon_trying" ] ||
+		    echo "A boot stopped while loading it: later ones go without."
+		return 1
+	fi
+}
+
+# "onestart" by hand, as against a boot's start.
+case $1 in one*|force*) rc_one=1 ;; *) rc_one= ;; esac
+run_rc_command "$1"
