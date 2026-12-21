@@ -9,8 +9,14 @@
 #   /etc/rc.conf.d/kld                    kld_list="xdrm_intel": overrides
 #                                         rc.conf's i915kms, which stays
 #   /boot/loader.conf.d/xdrm.conf         the render engine on
-#                                         (hw.xdrm_intel.gt=1), and
-#                                         devmatch not to load i915kms
+#                                         (hw.xdrm_intel.gt=1), the
+#                                         panel's link ours to turn off
+#                                         and start again, which sleep
+#                                         needs (hw.xdrm_intel.panel_off=1:
+#                                         without it the driver refuses
+#                                         to suspend), and devmatch not
+#                                         to load i915kms
+# Run it again to update the boot settings it wrote.
 # The text console stays if the driver fails; `default.sh off` (or deleting
 # the two files above) then gives i915kms back from the next boot.
 set -eu
@@ -53,7 +59,7 @@ fi
 rm -f /etc/fbx-testboot
 printf '# %s\nkld_list="xdrm_intel"\n' "$MARK" > "$KLD"
 mkdir -p /boot/loader.conf.d
-printf '# %s\nhw.xdrm_intel.gt="1"\ndevmatch_blocklist="i915kms drm amdgpu radeonkms"\n' \
+printf '# %s\nhw.xdrm_intel.gt="1"\nhw.xdrm_intel.panel_off="1"\ndevmatch_blocklist="i915kms drm amdgpu radeonkms"\n' \
     "$MARK" > "$LDR"
 chmod 644 "$KLD" "$LDR"
 sync
