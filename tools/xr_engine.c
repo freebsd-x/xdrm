@@ -5,9 +5,16 @@
  *
  *   sudo xr_engine [result-file]
  *   sudo xr_engine cp TURKS_pfp.bin TURKS_me.bin [result-file]
+ *   sudo xr_engine gart TURKS_pfp.bin TURKS_me.bin [result-file]
+ *   sudo xr_engine pages
  *
  * The second: the 3D engine (drivers/radeon/xr_cp.c): its command processor
  * started, a rectangle and a triangle drawn in the same 32 MB and checked.
+ *
+ * The third: the card's page table (drivers/radeon/xr_gart.c), with pages of
+ * the system's memory lent by xdrm_radeon_pages.ko, which is to be loaded.
+ * The fourth only borrows such pages and checks them: it writes nothing of
+ * the card, and may run beside a driver.
  *
  * With no graphics driver loaded: the screen is the firmware's, which this
  * leaves alone. It writes only the engine's own registers and 32 MB of video
@@ -15,6 +22,7 @@
  * on the disk before the next step.
  *
  *   cc -Idrivers/radeon tools/xr_engine.c drivers/radeon/xr_engine.c \
+ *       drivers/radeon/xr_cp.c drivers/radeon/xr_gart.c \
  *       drivers/radeon/xr_readout.c -o xr_engine
  */
 #include <sys/types.h>
@@ -26,6 +34,7 @@
 
 #include <err.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -33,6 +42,8 @@
 
 #include "xr_cp.h"
 #include "xr_engine.h"
+#include "xr_gart.h"
+#include "xr_pages.h"
 #include "xr_readout.h"
 
 #define SCRATCH_AT	(96ull << 20)
@@ -127,6 +138,142 @@ map(int fd, const struct pci_conf *gpu, int reg, int attr, uint64_t least)
 	return ((uint8_t *)bm.pbm_map_base + bm.pbm_bar_off);
 }
 
+/* Pages of the system's memory, from xdrm_radeon_pages.ko. */
+static struct xr_gart_pages lent;
+static int lender = -1;
+
+static void
+borrow(const struct pci_conf *gpu, unsigned count)
+{
+	static void *cpu[XRP_MAX];
+	static uint64_t bus[XRP_MAX];
+	struct xrp_alloc a;
+	struct xrp_bus b;
+	uint8_t *base;
+	unsigned i;
+
+	if ((lender = open("/dev/xr_pages", O_RDWR)) < 0)
+		err(1, "/dev/xr_pages (is xdrm_radeon_pages.ko loaded?)");
+	memset(&a, 0, sizeof(a));
+	a.domain = gpu->pc_sel.pc_domain;
+	a.bus = gpu->pc_sel.pc_bus;
+	a.slot = gpu->pc_sel.pc_dev;
+	a.func = gpu->pc_sel.pc_func;
+	a.count = count;
+	if (ioctl(lender, XRP_ALLOC, &a) != 0)
+		err(1, "XRP_ALLOC");
+	base = mmap(NULL, (size_t)count * XRP_PAGE, PROT_READ | PROT_WRITE,
+	    MAP_SHARED, lender, 0);
+	if (base == MAP_FAILED)
+		err(1, "mmap of the pages");
+	memset(&b, 0, sizeof(b));
+	b.count = count;
+	b.bus = bus;
+	if (ioctl(lender, XRP_BUS, &b) != 0)
+		err(1, "XRP_BUS");
+	for (i = 0; i < count; i++)
+		cpu[i] = base + (size_t)i * XRP_PAGE;
+	lent.count = count;
+	lent.cpu = cpu;
+	lent.bus = bus;
+}
+
+/* Only the pages: borrowed, looked at, written, given back. */
+static int
+pages_only(const struct pci_conf *gpu)
+{
+	const unsigned count = 256;
+	uint64_t low = ~0ull, high = 0;
+	uint32_t *again, *w;
+	char line[200];
+	unsigned i, j;
+
+	borrow(gpu, count);
+	for (i = 0; i < count; i++) {
+		if ((lent.bus[i] & (XRP_PAGE - 1)) != 0 || lent.bus[i] >> 40 != 0)
+			errx(1, "page %u: 0x%jx is no address for the card", i,
+			    (uintmax_t)lent.bus[i]);
+		for (j = 0; j < i; j++)
+			if (lent.bus[j] == lent.bus[i])
+				errx(1, "pages %u and %u are one", j, i);
+		w = lent.cpu[i];
+		for (j = 0; j < XRP_PAGE / 4; j++)
+			if (w[j] != 0)
+				errx(1, "page %u is not empty", i);
+		for (j = 0; j < XRP_PAGE / 4; j++)
+			w[j] = i << 16 | j;
+		if (lent.bus[i] < low)
+			low = lent.bus[i];
+		if (lent.bus[i] > high)
+			high = lent.bus[i];
+	}
+	/* Mapped once more, they are the same pages. */
+	again = mmap(NULL, (size_t)count * XRP_PAGE, PROT_READ, MAP_SHARED,
+	    lender, 0);
+	if (again == MAP_FAILED)
+		err(1, "mmap, again");
+	for (i = 0; i < count; i++)
+		for (j = 0; j < XRP_PAGE / 4; j++)
+			if (again[i * (XRP_PAGE / 4) + j] != (i << 16 | j))
+				errx(1, "page %u reads back wrong at %u", i, j);
+	if (ioctl(lender, XRP_CLEAN) != 0)
+		err(1, "XRP_CLEAN");
+	snprintf(line, sizeof(line), "PASSED: %u pages, on the card's bus from"
+	    " 0x%jx to 0x%jx; the first three 0x%jx 0x%jx 0x%jx", count,
+	    (uintmax_t)low, (uintmax_t)high, (uintmax_t)lent.bus[0],
+	    (uintmax_t)lent.bus[1], (uintmax_t)lent.bus[2]);
+	say(NULL, line);
+	return (0);
+}
+
+static int
+gart(const struct pci_conf *gpu, const struct xr_engine_hw *hw,
+    const struct xr_cp_fw *fw)
+{
+	static const char *const steps[] = { "the checks", "writing the table",
+	    "turning it on", "a ring in the system's memory",
+	    "the card writing to the system's memory", "nothing: all passed" };
+	struct xr_gart_report rep;
+	char line[200];
+	int error, on = 1, off = 0;
+
+	borrow(gpu, 256);
+	if (ioctl(lender, XRP_MASTER, &on) != 0)
+		err(1, "XRP_MASTER");
+	error = xr_gart_try(hw, fw, &lent, &rep);
+	/* Only a card that has forgotten the pages gets them taken away
+	 * with the rest as before: otherwise the module keeps them from
+	 * everything else and the card from memory. */
+	if (rep.reached == XR_GART_CHECKS || rep.restored) {
+		(void)ioctl(lender, XRP_MASTER, &off);
+		(void)ioctl(lender, XRP_CLEAN);
+	}
+	snprintf(line, sizeof(line), "%s: stopped at %s%s", error == 0 ?
+	    "PASSED" : rep.reached == XR_GART_CHECKS ? "NOT TRIED" : "FAILED",
+	    steps[rep.reached], rep.reached == XR_GART_CHECKS || rep.restored ?
+	    "" : "; THE CARD IS NOT AS IT WAS: restart before anything else");
+	say(NULL, line);
+	if (rep.reached > XR_GART_CHECKS) {
+		snprintf(line, sizeof(line), "system aperture set by the try: "
+		    "%s; one command through the ring: %u us", rep.set_aperture
+		    ? "yes" : "no", rep.word_us);
+		say(NULL, line);
+	}
+	if (rep.reached > XR_GART_RING) {
+		snprintf(line, sizeof(line), "copied out to memory: read "
+		    "pointer %s (%u), register %s; other pages %s",
+		    rep.wb_rptr ? "yes" : "NO", rep.rptr_copy, rep.wb_scratch ?
+		    "yes" : "NO", rep.others_kept ? "untouched" : "CHANGED");
+		say(NULL, line);
+	}
+	if (rep.fault_status != 0 || rep.fault_addr != 0) {
+		snprintf(line, sizeof(line), "refused accesses: status 0x%08x,"
+		    " address 0x%08x", rep.fault_status, rep.fault_addr);
+		say(NULL, line);
+	}
+	return (error == 0 ? 0 : 1);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -150,7 +297,7 @@ main(int argc, char **argv)
 	struct xr_cp_report cprep;
 	struct xr_cp_fw fw;
 	const char *out;
-	bool cp;
+	bool cp, table, pages;
 	struct xr_state st;
 	const struct pci_conf *gpu = NULL;
 	char line[200];
@@ -159,17 +306,23 @@ main(int argc, char **argv)
 	int error, fd;
 
 	/* "cp": the 3D engine's command processor, with its two programs. */
-	cp = argc >= 2 && strcmp(argv[1], "cp") == 0;
+	table = argc >= 2 && strcmp(argv[1], "gart") == 0;
+	pages = argc == 2 && strcmp(argv[1], "pages") == 0;
+	cp = table || (argc >= 2 && strcmp(argv[1], "cp") == 0);
 	if (cp ? argc != 4 && argc != 5 : argc > 2)
 		errx(1, "usage: xr_engine [result-file]\n"
-		    "       xr_engine cp TURKS_pfp.bin TURKS_me.bin [result-file]");
-	if (cp) {
+		    "       xr_engine cp TURKS_pfp.bin TURKS_me.bin [result-file]\n"
+		    "       xr_engine gart TURKS_pfp.bin TURKS_me.bin [result-file]\n"
+		    "       xr_engine pages");
+	if (pages)
+		out = NULL;
+	else if (cp) {
 		fw.pfp = whole(argv[2], &fw.pfp_size);
 		fw.me = whole(argv[3], &fw.me_size);
 		out = argc == 5 ? argv[4] : NULL;
 	} else
 		out = argc == 2 ? argv[1] : NULL;
-	for (i = 0; i < sizeof(drivers) / sizeof(drivers[0]); i++) {
+	for (i = 0; !pages && i < sizeof(drivers) / sizeof(drivers[0]); i++) {
 		snprintf(line, sizeof(line), "%s.ko", drivers[i]);
 		if (kldfind(line) >= 0)
 			errx(1, "%s is loaded: this is for a card nothing "
@@ -197,6 +350,8 @@ main(int argc, char **argv)
 			gpu = &conf[i];
 	if (gpu == NULL)
 		errx(1, "no supported Radeon found");
+	if (pages)
+		return (pages_only(gpu));
 
 	mmio = map(fd, gpu, 0x18, PAT_UNCACHEABLE, XR_MMIO_SIZE);
 	memset(&hw, 0, sizeof(hw));
@@ -236,6 +391,8 @@ main(int argc, char **argv)
 	}
 	hw.vram = map(fd, gpu, 0x10, PAT_WRITE_COMBINING, hw.vram_size);
 
+	if (table)
+		return (gart(gpu, &hw, &fw));
 	if (cp) {
 		error = xr_cp_try(&hw, &fw, &cprep);
 		snprintf(line, sizeof(line), "%s: stopped at %s%s", error == 0 ?

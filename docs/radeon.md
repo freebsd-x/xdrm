@@ -136,8 +136,8 @@ software on it whatever the kernel driver does.
    sequence and its tables follow Linux 3.8's copy with this engine
    (`r600_blit_kms.c`, `evergreen_blit_shaders.c`, MIT). Run as step 6.
 
-8. **The page table** (written, passes on the simulated card; not in the
-   module yet): `drivers/radeon/xr_gart.c`. The card reaches the system's
+8. **The page table** (written, passes on the simulated card; not run on
+   the iMac yet): `drivers/radeon/xr_gart.c`. The card reaches the system's
    memory only through its own page table. The try builds one in the
    scratch part of video memory for 16 MB placed after video memory, turns
    it on as Linux's `evergreen_pcie_gart_enable` does, runs the command
@@ -146,9 +146,19 @@ software on it whatever the kernel driver does.
    turns everything off and back. It writes none of the memory controller's
    program: where the system aperture as found does not cover video memory
    it refuses, with nothing written (step 7's run logs those registers, so
-   we know before trying). The pages must come from the kernel (bus_dma,
-   below 2^40, bus mastering on): that glue is the next piece. After it:
-   commands from programs, interrupts.
+   we know before trying; where the firmware left it unset, as the iMac's
+   does, the try sets it to video memory for its time). The pages come
+   from a module of their own, `xdrm_radeon_pages.ko`
+   (`drivers/radeon/xr_pages_freebsd.c`, compiles; not loaded anywhere
+   yet): it lends pages from bus_dma with the card's tag (one page each,
+   below 2^40) to the program that runs the try, which maps them, and it
+   turns the card's bus mastering on and off. It writes no register. If the
+   program ends without saying the card has forgotten the pages, they are
+   never given back and bus mastering is turned off. `tools/xr_engine
+   pages` checks the lending alone, beside a running driver;
+   `hwtest/radeon-gart.sh` runs the whole try, with no driver loaded. The
+   driver will take its pages the same way. After it: commands from
+   programs, interrupts.
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with
