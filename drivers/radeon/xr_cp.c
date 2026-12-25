@@ -1354,6 +1354,19 @@ xr_cp_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 		    rd(&c, VM_CONTEXT1_CNTL));
 		return (ENODEV);
 	}
+	/*
+	 * As the firmware leaves it: halted, and nothing at work. A try that
+	 * was cut short leaves it running or hung, and what it then says of a
+	 * drawing says nothing; only switching the machine off clears that.
+	 */
+	if ((rd(&c, CP_ME_CNTL) & (CP_ME_HALT | CP_PFP_HALT)) !=
+	    (CP_ME_HALT | CP_PFP_HALT) ||
+	    (rd(&c, GRBM_STATUS) & ((1u << 31) | (1u << 29))) != 0) {
+		say(&c, "the 3D engine is not as the firmware leaves it (processor"
+		    " control 0x%llx, status 0x%llx): switch the machine off and"
+		    " on first", rd(&c, CP_ME_CNTL), rd(&c, GRBM_STATUS));
+		return (ENODEV);
+	}
 	xr_cp_keep(&c);
 	say(&c, "checks passed; processor control 0x%llx, card status 0x%llx",
 	    rd(&c, CP_ME_CNTL), rd(&c, GRBM_STATUS));

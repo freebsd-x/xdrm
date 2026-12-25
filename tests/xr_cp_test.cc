@@ -179,6 +179,8 @@ TEST(XrCp, RefusesWithoutWriting) {
     };
     { Try t; t.card.reg[0x5428] = 0; refused(t, "a card never set up"); }
     { Try t; t.card.reg[0x1410] = 1; refused(t, "the page table on"); }
+    { Try t; t.card.reg[0x86d8] = 0; refused(t, "the processor left running"); }
+    { Try t; t.card.reg[0x8010] |= 1u << 31; refused(t, "the engine left hung"); }
     { Try t; t.fw.pfp_size -= 4; refused(t, "a short program"); }
     { Try t; t.fw.me = nullptr; refused(t, "a program missing"); }
     { Try t; t.hw.scratch = kScratch + 4096; refused(t, "not on a 64 KB boundary"); }
