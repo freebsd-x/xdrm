@@ -1,5 +1,6 @@
 /*
- * xdrm_radeon — a first try of the card's 3D engine: its command processor.
+ * xdrm_radeon — a first try of the card's 3D engine: its command processor,
+ * and a rectangle and a triangle drawn with it.
  * SPDX-License-Identifier: BSD-2-Clause
  * Copyright (c) 2026 The FreeBSD-X Project
  */
@@ -27,13 +28,38 @@ enum xr_cp_step {
 	XR_CP_LOAD,		/* its programs */
 	XR_CP_START,		/* it takes the command that starts it */
 	XR_CP_WORD,		/* it writes a register it was told to */
+	XR_CP_STATE,		/* it takes what a drawing begins with, and rests */
+	XR_CP_RECT,		/* a rectangle of a texture, drawn where told */
+	XR_CP_TRIANGLE,		/* a triangle of it */
 	XR_CP_DONE
 };
 
+/* How a picture's pixels lie in memory, for the card to draw to and from. */
+enum xr_cp_layout {
+	XR_CP_NO_LAYOUT,	/* none tried, or none drew right */
+	XR_CP_LINEAR,		/* row after row */
+	XR_CP_TILED_ROWS,	/* tiles of 8x8, row after row within one */
+	XR_CP_TILED_BLOCKS	/* tiles of 8x8, of blocks of 4x2 */
+};
+
 struct xr_cp_report {
-	enum xr_cp_step reached;	/* the first step not passed */
+	/* The first step not passed; of the drawings, in the layout that got
+	 * furthest. */
+	enum xr_cp_step reached;
 	bool restored;			/* halted, its other registers as they were */
 	uint32_t word_us;		/* how long the one command took */
+	enum xr_cp_layout layout;	/* the first that drew both right */
+	uint32_t draw_us;		/* the rectangle and the triangle, in it */
+	/*
+	 * State and drawings are tried on the 3D engine as it was found; if
+	 * that fails, the processor is started again and they are tried once
+	 * more after what Linux writes of the engine by hand once at start.
+	 * "reached" and what follows it are the last attempt's.
+	 */
+	unsigned attempts;		/* 0 if it never came to them, 1, 2 */
+	enum xr_cp_step plain_reached;	/* where the first stopped; DONE: passed */
+	bool recovered;			/* after it failed, the processor started again */
+	bool with_setup;		/* the second passed */
 };
 
 /*

@@ -1,7 +1,14 @@
 #!/bin/sh
-# Try to start the Radeon's 3D engine, once (tools/xr_engine.c cp): load its
-# two programs, start its command processor, have it write one register, halt
-# it. As root, from the text console of a boot without the display driver: at
+# Try the Radeon's 3D engine, once (tools/xr_engine.c cp): load its two
+# programs, start its command processor, have it write one register, tell it
+# what a drawing begins with, have it draw a rectangle and a triangle of a
+# texture into a picture of 256x256 (both in video memory the screen doesn't
+# use) and check every pixel, halt it. The result says which layout of the
+# pictures it drew right in: row after row, or one of two kinds of tiles.
+# If state or drawing fails with the 3D engine as the firmware left it, the
+# processor is started again and they are tried once more after what Linux
+# writes of the engine by hand once at start; the result says which passed.
+# As root, from the text console of a boot without the display driver: at
 # the boot menu, Esc,
 #	set xdrm_radeon.skip=1
 #	boot

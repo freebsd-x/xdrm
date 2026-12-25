@@ -4,6 +4,10 @@
  * Copyright (c) 2026 The FreeBSD-X Project
  *
  *   sudo xr_engine [result-file]
+ *   sudo xr_engine cp TURKS_pfp.bin TURKS_me.bin [result-file]
+ *
+ * The second: the 3D engine (drivers/radeon/xr_cp.c): its command processor
+ * started, a rectangle and a triangle drawn in the same 32 MB and checked.
  *
  * With no graphics driver loaded: the screen is the firmware's, which this
  * leaves alone. It writes only the engine's own registers and 32 MB of video
@@ -133,7 +137,11 @@ main(int argc, char **argv)
 	struct xr_engine_hw hw;
 	static const char *const cpsteps[] = { "the checks",
 	    "loading its programs", "starting it", "writing a register",
-	    "nothing: all passed" };
+	    "the state a drawing begins with", "drawing a rectangle",
+	    "drawing a triangle", "nothing: all passed" };
+	static const char *const cplayouts[] = { "none", "row after row "
+	    "(linear)", "tiles, rows within a tile (1D tiled)", "tiles, blocks "
+	    "of 4x2 within a tile (1D tiled)" };
 	struct xr_engine_report rep;
 	struct xr_cp_report cprep;
 	struct xr_cp_fw fw;
@@ -232,6 +240,30 @@ main(int argc, char **argv)
 		    XR_CP_CHECKS || cprep.restored ? "" :
 		    "; THE PROCESSOR'S REGISTERS ARE NOT AS THEY WERE");
 		say(NULL, line);
+		if (cprep.attempts >= 1) {
+			snprintf(line, sizeof(line), "without the one-time "
+			    "set-up of the 3D engine: %s%s",
+			    cprep.plain_reached == XR_CP_DONE ? "passed" :
+			    "failed at ", cprep.plain_reached == XR_CP_DONE ?
+			    "" : cpsteps[cprep.plain_reached]);
+			say(NULL, line);
+		}
+		if (cprep.attempts == 1 && cprep.plain_reached != XR_CP_DONE)
+			say(NULL, "the processor did not start again after "
+			    "that: nothing tried with the set-up");
+		if (cprep.attempts == 2) {
+			snprintf(line, sizeof(line), "with the one-time set-up"
+			    ": %s%s", cprep.with_setup ? "passed" :
+			    "failed at ", cprep.with_setup ? "" :
+			    cpsteps[cprep.reached]);
+			say(NULL, line);
+		}
+		if (cprep.attempts >= 1 && cprep.reached > XR_CP_STATE) {
+			snprintf(line, sizeof(line), "the layout it drew right "
+			    "in: %s; both drawings in %u us",
+			    cplayouts[cprep.layout], cprep.draw_us);
+			say(NULL, line);
+		}
 		return (error == 0 ? 0 : 1);
 	}
 	error = xr_engine_try(&hw, &rep);
