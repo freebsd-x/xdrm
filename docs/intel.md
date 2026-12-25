@@ -49,3 +49,16 @@ the GPU. `hwtest/`: `prepare.sh` builds (no root), `arm.sh` makes the next
 boot, and only that one, skip i915kms, `run.sh` then shows colour bars for
 10 s and records everything in `~/vm/xdrm/hw/result.txt`. Register offsets and sequences follow Linux 7.4-rc6 i915/display
 (MIT).
+
+## The text console
+
+By default the console keeps drawing into the picture the firmware left, and
+the driver puts that picture back whenever no program has the screen. With
+`hw.xdrm.fbcon=1` (loader.conf) the driver makes a picture of its own for it,
+the size of the panel, and vt(4) draws there from then on
+(`os/freebsd/xdrm_fbcon.c`): sharp where the firmware had scaled a small
+picture up. Unloading the driver gives the firmware's back. Off by default
+until it has been tried for a while.
+
+If the driver ever leaves the screen dark: at the start-up menu, Esc, then
+`set xdrm_intel.skip=1` and `boot` start once without it.

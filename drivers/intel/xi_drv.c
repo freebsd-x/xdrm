@@ -36,7 +36,9 @@
 #define CUR_SLOTS	3
 #define CUR_SLOT_SIZE	0x00040000u	/* 256x256x4 */
 #define CUR_BASE	(SLOTS_BASE + SURF_SLOTS * SURF_SLOT_SIZE)
-#define SLOTS_END	(CUR_BASE + CUR_SLOTS * CUR_SLOT_SIZE)
+#define CON_BASE	(CUR_BASE + CUR_SLOTS * CUR_SLOT_SIZE)	/* the console */
+#define CON_SIZE	0x03000000u	/* (the GPU's begin at 0x30000000) */
+#define SLOTS_END	(CON_BASE + CON_SIZE)
 
 /* The cursor's share of the display buffer, and its watermark. */
 #define CUR_BLOCKS	32
@@ -114,6 +116,12 @@ struct xi {
 	 * them: after a power loss they may be gone with the rest. */
 	uint64_t *fw_ptes;
 	size_t fw_npte;
+	struct {
+		struct xdrm_mem *mem;	/* the console's own picture, or NULL */
+		size_t pages;
+		uint32_t stride;	/* bytes */
+		bool on;		/* instead of the firmware's */
+	} con;
 	unsigned underruns;	/* times they were seen */
 	struct {
 		bool ours;	/* a light we know how to switch */
@@ -238,7 +246,20 @@ slots_back(struct xi *x, struct slot *slots, unsigned nslots, uint32_t base,
 	(void)rd(x, XI_GFX_FLSH);
 }
 
-/* ...and the firmware's own, for the console. */
+/* The console's own picture, there now and again after a power loss. */
+static void
+con_map(struct xi *x)
+{
+	size_t i;
+
+	for (i = 0; i < x->con.pages; i++)
+		x->hw.wr64(x->hw.arg, XI_GGTT_PTE(CON_BASE + (uint32_t)i * 4096),
+		    xdrm_mem_paddr(x->con.mem, i) | XI_PTE_PRESENT);
+	wr(x, XI_GFX_FLSH, 1);
+	(void)rd(x, XI_GFX_FLSH);
+}
+
+/* ...and the firmware's, for the console without one. */
 static void
 fw_ptes_take(struct xi *x)
 {
@@ -1368,18 +1389,12 @@ wake_panel(struct xi *x)
 	(void)xi_link_on(&x->link);
 }
 
-/* Back to the firmware's picture, for the console. */
+/* The plane on the picture the firmware left, as it had it. */
 static void
-show_firmware(struct xi *x)
+plane_firmware(struct xi *x)
 {
-	unsigned pipe = x->pipe, i;
+	unsigned pipe = x->pipe;
 
-	if (!x->showing)
-		return;
-	psr_off(x);		/* the console writes to its picture */
-	x->showing = false;
-	wake_panel(x);
-	hide_cursor(x);
 	if (x->hw.fw_fb != NULL)
 		memset(x->hw.fw_fb, 0, x->hw.fw_fb_size);
 	if (x->p.fit) {
@@ -1394,6 +1409,49 @@ show_firmware(struct xi *x)
 	if (x->lat_ok)
 		plane_watermarks(x, DRM_FORMAT_MOD_LINEAR);
 	wr(x, XI_PLANE_SURF(pipe), x->fw.surf);
+}
+
+/* ...and on the console's own: linear XRGB8888, the size of the panel. */
+static void
+plane_console(struct xi *x)
+{
+	unsigned pipe = x->pipe;
+
+	if (x->lat_ok)
+		plane_watermarks(x, DRM_FORMAT_MOD_LINEAR);
+	else if (x->p.fit && !x->wm_ready)
+		raise_watermark(x);
+	if (x->p.fit) {
+		early_in_frame(x);
+		scaler_off(x);
+	}
+	wr(x, XI_PLANE_STRIDE(pipe), x->con.stride /
+	    stride_unit(DRM_FORMAT_MOD_LINEAR));
+	wr(x, XI_PLANE_POS(pipe), 0);
+	wr(x, XI_PLANE_SIZE(pipe), (x->p.vdisplay - 1) << 16 |
+	    (x->p.hdisplay - 1));
+	wr(x, XI_PLANE_OFFSET(pipe), 0);
+	wr(x, XI_PLANE_CTL(pipe), x->fw.ctl &
+	    ~(XI_PLANE_RGBX | XI_PLANE_TILING_MASK));
+	wr(x, XI_PLANE_SURF(pipe), CON_BASE);
+}
+
+/* Back to the console's picture: its own, or the firmware's. */
+static void
+show_console(struct xi *x)
+{
+	unsigned i;
+
+	if (!x->showing)
+		return;
+	psr_off(x);		/* the console writes to its picture */
+	x->showing = false;
+	wake_panel(x);
+	hide_cursor(x);
+	if (x->con.on)
+		plane_console(x);
+	else
+		plane_firmware(x);
 	/* Our buffers may be freed once nothing reads them any more. */
 	wait_frame(x);
 	for (i = 0; i < SURF_SLOTS; i++)
@@ -1404,6 +1462,65 @@ show_firmware(struct xi *x)
 	dc_update(x);		/* to say why not */
 	if (x->hw.console_restore != NULL)
 		x->hw.console_restore(x->hw.arg);
+}
+
+/* ── The console's own picture ───────────────────────────────────────── */
+
+int
+xi_console_make(struct xdrm_device *dev, struct xi_console *c)
+{
+	struct xi *x = dev->priv;
+	uint32_t stride = (x->p.hdisplay * 4 + 63) & ~63u;
+	size_t size = ((size_t)stride * x->p.vdisplay + 4095) & ~(size_t)4095;
+
+	if (x->con.mem != NULL)
+		return (EBUSY);
+	if (size > CON_SIZE)
+		return (E2BIG);
+	/* Write-combining: the display does not see the caches. */
+	x->con.mem = xdrm_mem_alloc(size, true, &c->vaddr);
+	if (x->con.mem == NULL)
+		return (ENOMEM);
+	x->con.pages = size / 4096;
+	x->con.stride = stride;
+	c->width = x->p.hdisplay;
+	c->height = x->p.vdisplay;
+	c->stride = stride;
+	xdrm_lock_lock(dev->lock);
+	con_map(x);
+	xdrm_lock_unlock(dev->lock);
+	return (0);
+}
+
+/* A program that has the screen keeps it; else the picture changes now. */
+void
+xi_console_use(struct xdrm_device *dev, bool on)
+{
+	struct xi *x = dev->priv;
+
+	xdrm_lock_lock(dev->lock);
+	if (x->con.mem != NULL && x->con.on != on) {
+		x->con.on = on;
+		if (!x->showing) {
+			x->showing = true;	/* (show_console does only from ours) */
+			show_console(x);
+		}
+	}
+	xdrm_lock_unlock(dev->lock);
+}
+
+void
+xi_console_free(struct xdrm_device *dev, bool keep)
+{
+	struct xi *x = dev->priv;
+
+	xi_console_use(dev, false);
+	xdrm_lock_lock(dev->lock);
+	if (x->con.mem != NULL && !keep)
+		xdrm_mem_free(x->con.mem);
+	x->con.mem = NULL;
+	x->con.pages = 0;
+	xdrm_lock_unlock(dev->lock);
 }
 
 /* ── Driver hooks ────────────────────────────────────────────────────── */
@@ -1512,7 +1629,7 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 		return;
 	}
 	if (!cs->active) {
-		show_firmware(x);
+		show_console(x);
 		return;
 	}
 	first = !x->showing;
@@ -1662,6 +1779,8 @@ xi_display_resume(struct xdrm_device *dev)
 		slots_back(x, x->surf, SURF_SLOTS, SLOTS_BASE, SURF_SLOT_SIZE);
 		slots_back(x, x->cur, CUR_SLOTS, CUR_BASE, CUR_SLOT_SIZE);
 		fw_ptes_back(x);
+		if (x->con.mem != NULL)
+			con_map(x);
 		/* (Suspend left PSR, the light and cursor off, the panel
 		 * asleep.) */
 		x->watching = false;	/* (the replay put the firmware's IMR back) */
@@ -1669,11 +1788,11 @@ xi_display_resume(struct xdrm_device *dev)
 		x->wm_set = false;
 		x->wm_ready = false;
 		ours = x->showing;
-		x->showing = !ours;	/* (show_firmware does only from ours) */
+		x->showing = !ours;	/* (show_console does only from ours) */
 		if (ours)
 			show(dev, NULL);
 		else
-			show_firmware(x);
+			show_console(x);
 	}
 	xdrm_lock_unlock(dev->lock);
 	if (why == NULL)
@@ -1699,7 +1818,7 @@ xi_master(struct xdrm_device *dev, bool there)
 	if (there)
 		show(dev, NULL);
 	else
-		show_firmware(dev->priv);
+		show_console(dev->priv);
 }
 
 static void
@@ -1709,7 +1828,7 @@ xi_release(struct xdrm_device *dev)
 
 	if (x != NULL) {
 		dc_gpu_fini(x);
-		show_firmware(x);
+		show_console(x);
 		dc_off(x);
 		pw2_restore(x);
 		if (x->watching)

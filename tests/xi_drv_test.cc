@@ -26,6 +26,10 @@ void xi_dc_status(struct xdrm_device*, char*, size_t);
 int xi_display_suspend(struct xdrm_device*);
 int xi_display_resume(struct xdrm_device*);
 void xi_dc_gpu(struct xdrm_device*, bool);
+struct xi_console { void* vaddr; uint32_t width, height, stride; };
+int xi_console_make(struct xdrm_device*, struct xi_console*);
+void xi_console_use(struct xdrm_device*, bool on);
+void xi_console_free(struct xdrm_device*, bool keep);
 int xdrm_brightness(struct xdrm_device*);
 int xdrm_set_brightness(struct xdrm_device*, unsigned percent);
 }
@@ -1216,6 +1220,156 @@ TEST_F(Resume, OnTheConsoleItsPictureComesBack) {
     frames(1);
     EXPECT_EQ(0x66u, sim_pixel(300, 300));
     EXPECT_EQ(0u, sim_bad_writes());
+}
+
+// The console in a picture of the driver's (hw.xdrm.fbcon): shown in place of
+// the firmware's whenever no program has the screen.
+struct Console : Resume {
+    xi_console con{};
+    void make() {
+        start();
+        ASSERT_EQ(0, xi_console_make(xdrm_test_device(), &con));
+        EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0)) << "not until it is used";
+        paint(0xc0c0c0);
+        xi_console_use(xdrm_test_device(), true);
+        frames(1);
+    }
+    void paint(uint32_t color) {
+        for (uint32_t y = 0; y < con.height; y++)
+            for (uint32_t x = 0; x < con.width; x++)
+                static_cast<uint32_t*>(con.vaddr)[y * con.stride / 4 + x] = color + (x == con.width - 1);
+    }
+    void TearDown() override {
+        if (con.vaddr) {
+            xi_console_free(xdrm_test_device(), false);
+            frames(1);
+            if (fd < 0) {
+                EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0)) << "the firmware's again";
+            }
+        }
+        Resume::TearDown();
+    }
+    void expectConsole(uint32_t color) {
+        EXPECT_EQ(color, sim_pixel(0, 0));
+        EXPECT_EQ(color + 1, sim_pixel(SIM_W - 1, SIM_H - 1));
+        EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
+        EXPECT_EQ(0u, sim_bad_writes());
+    }
+};
+
+TEST_F(Console, ShownAtOnceAndWhenTheProgramGoes) {
+    make();
+    EXPECT_EQ(SIM_W, con.width);
+    EXPECT_EQ(SIM_H, con.height);
+    expectConsole(0xc0c0c0);
+    EXPECT_EQ(1u, sim_console_restores()) << "vt draws all of it";
+    paint(0xd0d0d0);
+    expectConsole(0xd0d0d0);  // (writes show without being asked)
+    for (int round = 0; round < 50; round++) {
+        Dumb d = screenful(0x55);
+        ASSERT_EQ(0, on(d));
+        frames(1);
+        ASSERT_EQ(0x55u, sim_pixel(0, 0));
+        if (round % 3 == 1) {
+            ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+        }
+        ASSERT_EQ(0, drmDropMaster(fd));
+        frames(1);
+        expectConsole(0xd0d0d0);
+        ASSERT_EQ(0, drmSetMaster(fd));
+        if (round % 3 == 1) {
+            ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
+        }
+        frames(1);
+        ASSERT_EQ(0x55u, sim_pixel(0, 0));
+        ASSERT_EQ(0, drmModeRmFB(fd, d.fb));
+        ASSERT_EQ(0, drmModeDestroyDumbBuffer(fd, d.handle));
+    }
+    xdrm_test_close(fd);
+    fd = -1;
+    frames(1);
+    expectConsole(0xd0d0d0);
+}
+
+TEST_F(Console, AProgramKeepsTheScreen) {
+    start();
+    ASSERT_EQ(0, on(screenful(0x55)));
+    frames(1);
+    ASSERT_EQ(0, xi_console_make(xdrm_test_device(), &con));
+    paint(0xc0c0c0);
+    xi_console_use(xdrm_test_device(), true);
+    frames(1);
+    EXPECT_EQ(0x55u, sim_pixel(0, 0));
+    ASSERT_EQ(0, drmDropMaster(fd));
+    frames(1);
+    expectConsole(0xc0c0c0);
+    // And it stays when the console's picture is taken away.
+    ASSERT_EQ(0, drmSetMaster(fd));
+    frames(1);
+    xi_console_free(xdrm_test_device(), false);
+    con = {};
+    frames(1);
+    EXPECT_EQ(0x55u, sim_pixel(0, 0));
+    ASSERT_EQ(0, drmDropMaster(fd));
+    frames(1);
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+}
+
+// The firmware's half-size picture was scaled up: ours is the panel's size, and
+// the scaling is as it was once the console's picture is gone.
+TEST_F(Console, FullSizeWhereTheFirmwaresWasScaled) {
+    sim_reset_scaled();
+    sim_set_panel_off(true);
+    const uint32_t regs[] = {0x6001c, 0x68180, 0x68170, 0x68174,
+                             0x70180, 0x70188, 0x7018c, 0x70190, 0x7019c, 0x701a4};
+    uint32_t before[10];
+    for (int i = 0; i < 10; i++) before[i] = sim_reg(regs[i]);
+    make();
+    expectConsole(0xc0c0c0);
+    EXPECT_EQ(0u, sim_reg(0x68180)) << "no scaling";
+    static_cast<uint32_t*>(con.vaddr)[101 * con.stride / 4 + 201] = 0xabcdef;
+    EXPECT_EQ(0xabcdefu, sim_pixel(201, 101)) << "each pixel in its place";
+    EXPECT_NE(0xabcdefu, sim_pixel(202, 101));
+    xi_console_use(xdrm_test_device(), false);
+    frames(1);
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(639, 479));
+    for (int i = 0; i < 10; i++) EXPECT_EQ(before[i], sim_reg(regs[i])) << i;
+}
+
+TEST_F(Console, NoSelfRefreshOnIt) {
+    sim_set_psr(1, 0);
+    sim_ask_psr(true);
+    make();
+    char s[128];
+    xi_psr_status(xdrm_test_device(), s, sizeof(s));
+    EXPECT_EQ(0, strncmp(s, "off", 3)) << s;
+    ASSERT_EQ(0, on(screenful(0x55)));
+    frames(1);
+    xi_psr_status(xdrm_test_device(), s, sizeof(s));
+    EXPECT_EQ(0, strncmp(s, "on", 2)) << s;
+    ASSERT_EQ(0, drmDropMaster(fd));
+    xi_psr_status(xdrm_test_device(), s, sizeof(s));
+    EXPECT_EQ(0, strncmp(s, "off", 3)) << s;
+    frames(1);
+    expectConsole(0xc0c0c0);
+}
+
+TEST_F(Console, ComesBackAfterSleep) {
+    make();
+    suspendAndResume();
+    frames(1);
+    expectConsole(0xc0c0c0);
+    suspendAndResume(true, true);  // the GGTT lost too
+    frames(1);
+    expectConsole(0xc0c0c0);
+    // From the desktop: that first, the console when it goes.
+    ASSERT_EQ(0, on(screenful(0x55)));
+    suspendAndResume(true, true);
+    frames(1);
+    EXPECT_EQ(0x55u, sim_pixel(300, 300));
+    ASSERT_EQ(0, drmDropMaster(fd));
+    frames(1);
+    expectConsole(0xc0c0c0);
 }
 
 // Panel self refresh and deep sleep come back too: the DMC is given its

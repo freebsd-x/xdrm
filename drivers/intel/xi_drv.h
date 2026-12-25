@@ -54,6 +54,20 @@ void xi_dc_status(struct xdrm_device *dev, char *buf, size_t len);
  * not sleep: for xi_hw.gpu_awake. */
 void xi_dc_gpu(struct xdrm_device *dev, bool awake);
 /*
+ * The text console in a picture of the driver's, the size of the panel,
+ * instead of the firmware's. Make it (black; 0 or an errno), let vt draw
+ * into it, then use it: from then on the screen goes back to it whenever no
+ * program has the display. Before the device goes: not used, vt let go of
+ * it, freed. If vt will not let go it is kept, mapped, for good.
+ */
+struct xi_console {
+	void *vaddr;			/* XRGB8888 */
+	uint32_t width, height, stride;
+};
+int xi_console_make(struct xdrm_device *dev, struct xi_console *c);
+void xi_console_use(struct xdrm_device *dev, bool on);
+void xi_console_free(struct xdrm_device *dev, bool keep);
+/*
  * Suspend (the display about to lose its power) and resume (it had none):
  * 0, or EIO if it did not come back (the log says why). For now the display
  * core only: power well 1, its clock, its buffer (docs/suspend.md).

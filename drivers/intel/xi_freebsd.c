@@ -43,6 +43,7 @@ struct xi_softc {
 	struct xdrm_device *dev;
 	struct xi_gt *gt;		/* or NULL; dev's */
 	struct cdev *light;		/* /dev/backlight */
+	struct xdrm_fbcon *con;		/* the console on our picture */
 	/* The render engine's interrupt. */
 	struct resource *irq;
 	void *intr;
@@ -331,6 +332,49 @@ xi_sysctl_psr(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
 }
 
+/*
+ * The text console on a picture of ours (hw.xdrm.fbcon=1): vt first, so that
+ * there is something to see when the screen changes to it.
+ */
+static void
+xi_console_start(struct xi_softc *sc)
+{
+	struct xdrm_fbcon_picture pic;
+	struct xi_console c;
+
+	if (!xdrm_fbcon_wanted())
+		return;
+	if (xi_console_make(sc->dev, &c) != 0) {
+		device_printf(sc->self, "no memory for the console's picture\n");
+		return;
+	}
+	memset(&pic, 0, sizeof(pic));
+	pic.vaddr = c.vaddr;
+	pic.width = c.width;
+	pic.height = c.height;
+	pic.stride = c.stride;
+	pic.bpp = 32;
+	pic.rmask = 0xff0000;
+	pic.gmask = 0xff00;
+	pic.bmask = 0xff;
+	sc->con = xdrm_fbcon_attach(&pic);
+	if (sc->con == NULL) {
+		xi_console_free(sc->dev, false);
+		return;
+	}
+	xi_console_use(sc->dev, true);
+}
+
+static void
+xi_console_stop(struct xi_softc *sc)
+{
+
+	if (sc->con == NULL)
+		return;
+	xi_console_free(sc->dev, !xdrm_fbcon_detach(sc->con));
+	sc->con = NULL;
+}
+
 static int
 xi_attach(device_t dev)
 {
@@ -338,8 +382,17 @@ xi_attach(device_t dev)
 	struct xi_hw hw;
 	const char *why = NULL, *native;
 	unsigned ggms;
-	int dmar = 0, error;
+	int dmar = 0, skip = 0, error;
 
+	/*
+	 * A start without this driver, on the firmware's text console: at the
+	 * start-up menu, Esc, then "set xdrm_intel.skip=1" and "boot".
+	 */
+	TUNABLE_INT_FETCH("xdrm_intel.skip", &skip);
+	if (skip != 0) {
+		device_printf(dev, "skipped, as asked at the start-up menu\n");
+		return (ENXIO);
+	}
 	if ((native = xdrm_native_driver()) != NULL) {
 		device_printf(dev, "%s is loaded: not attaching\n", native);
 		return (EBUSY);
@@ -437,6 +490,7 @@ xi_attach(device_t dev)
 		    sc, 0, xi_sysctl_status, "A", "what the GPU is up to");
 	if (xdrm_brightness(sc->dev) >= 0)
 		sc->light = backlight_register("intel_backlight", dev);
+	xi_console_start(sc);
 	return (0);
 fail:
 	xi_dmc_put(sc);
@@ -453,6 +507,7 @@ xi_detach(device_t dev)
 	if (sc->dev != NULL) {
 		if (!xdrm_device_retire(sc->dev))
 			return (EBUSY);
+		xi_console_stop(sc);
 		(void)sysctl_ctx_free(&sc->sysctls);
 		if (sc->light != NULL)
 			backlight_destroy(sc->light);
