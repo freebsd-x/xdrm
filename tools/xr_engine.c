@@ -27,6 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "xr_cp.h"
 #include "xr_engine.h"
 #include "xr_readout.h"
 
@@ -83,6 +84,24 @@ say(void *arg, const char *line)
 	}
 }
 
+/* A file, whole: one of the processor's programs. */
+static const uint8_t *
+whole(const char *path, size_t *size)
+{
+	static uint8_t buf[2][8192];
+	static int n;
+	ssize_t got;
+	int fd;
+
+	if ((fd = open(path, O_RDONLY)) < 0)
+		err(1, "%s", path);
+	if ((got = read(fd, buf[n], sizeof(buf[n]))) < 0)
+		err(1, "%s", path);
+	close(fd);
+	*size = (size_t)got;
+	return (buf[n++]);
+}
+
 static void *
 map(int fd, const struct pci_conf *gpu, int reg, int attr, uint64_t least)
 {
@@ -112,7 +131,14 @@ main(int argc, char **argv)
 	struct pci_match_conf pat;
 	struct pci_conf_io pc;
 	struct xr_engine_hw hw;
+	static const char *const cpsteps[] = { "the checks",
+	    "loading its programs", "starting it", "writing a register",
+	    "nothing: all passed" };
 	struct xr_engine_report rep;
+	struct xr_cp_report cprep;
+	struct xr_cp_fw fw;
+	const char *out;
+	bool cp;
 	struct xr_state st;
 	const struct pci_conf *gpu = NULL;
 	char line[200];
@@ -120,8 +146,17 @@ main(int argc, char **argv)
 	unsigned i;
 	int error, fd;
 
-	if (argc > 2)
-		errx(1, "usage: xr_engine [result-file]");
+	/* "cp": the 3D engine's command processor, with its two programs. */
+	cp = argc >= 2 && strcmp(argv[1], "cp") == 0;
+	if (cp ? argc != 4 && argc != 5 : argc > 2)
+		errx(1, "usage: xr_engine [result-file]\n"
+		    "       xr_engine cp TURKS_pfp.bin TURKS_me.bin [result-file]");
+	if (cp) {
+		fw.pfp = whole(argv[2], &fw.pfp_size);
+		fw.me = whole(argv[3], &fw.me_size);
+		out = argc == 5 ? argv[4] : NULL;
+	} else
+		out = argc == 2 ? argv[1] : NULL;
 	for (i = 0; i < sizeof(drivers) / sizeof(drivers[0]); i++) {
 		snprintf(line, sizeof(line), "%s.ko", drivers[i]);
 		if (kldfind(line) >= 0)
@@ -130,9 +165,9 @@ main(int argc, char **argv)
 	}
 	if ((fd = open("/dev/pci", O_RDWR)) < 0)
 		err(1, "/dev/pci (run as root)");
-	if (argc == 2 && (result = open(argv[1], O_WRONLY | O_CREAT | O_APPEND,
+	if (out != NULL && (result = open(out, O_WRONLY | O_CREAT | O_APPEND,
 	    0644)) < 0)
-		err(1, "%s", argv[1]);
+		err(1, "%s", out);
 	memset(&pat, 0, sizeof(pat));
 	pat.pc_vendor = 0x1002;
 	pat.pc_class = 3;
@@ -189,6 +224,16 @@ main(int argc, char **argv)
 	}
 	hw.vram = map(fd, gpu, 0x10, PAT_WRITE_COMBINING, hw.vram_size);
 
+	if (cp) {
+		error = xr_cp_try(&hw, &fw, &cprep);
+		snprintf(line, sizeof(line), "%s: stopped at %s%s", error == 0 ?
+		    "PASSED" : cprep.reached == XR_CP_CHECKS ? "NOT TRIED" :
+		    "FAILED", cpsteps[cprep.reached], cprep.reached ==
+		    XR_CP_CHECKS || cprep.restored ? "" :
+		    "; THE PROCESSOR'S REGISTERS ARE NOT AS THEY WERE");
+		say(NULL, line);
+		return (error == 0 ? 0 : 1);
+	}
 	error = xr_engine_try(&hw, &rep);
 	snprintf(line, sizeof(line), "%s: stopped at %s%s", error == 0 ?
 	    "PASSED" : rep.reached == XR_ENGINE_CHECKS ? "NOT TRIED" : "FAILED",

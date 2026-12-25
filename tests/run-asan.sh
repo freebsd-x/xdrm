@@ -31,6 +31,9 @@ c++ -std=c++17 $S $(pkg-config --cflags gtest) -I"$X/drivers/radeon" -o "$O/xr_r
 cc -std=c11 $S -Wall -Wextra -Werror -I"$X/drivers/radeon" -c "$X/drivers/radeon/xr_engine.c" -o "$O/xr_engine.o"
 c++ -std=c++17 $S $(pkg-config --cflags gtest) -I"$X/drivers/radeon" -o "$O/xr_engine_test" "$X/tests/xr_engine_test.cc" "$O/xr_engine.o" $(pkg-config --libs gtest_main) -lpthread
 "$O/xr_engine_test" "$@"
+cc -std=c11 $S -Wall -Wextra -Werror -I"$X/drivers/radeon" -c "$X/drivers/radeon/xr_cp.c" -o "$O/xr_cp.o"
+c++ -std=c++17 $S $(pkg-config --cflags gtest) -I"$X/drivers/radeon" -o "$O/xr_cp_test" "$X/tests/xr_cp_test.cc" "$O/xr_cp.o" $(pkg-config --libs gtest_main) -lpthread
+"$O/xr_cp_test" "$@"
 # Nor does what it reads of the card's video BIOS.
 cc -std=c11 $S -Wall -Wextra -Werror -I"$X/drivers/radeon" -c "$X/drivers/radeon/xr_atom.c" -o "$O/xr_atom.o"
 c++ -std=c++17 $S $(pkg-config --cflags gtest) -I"$X/drivers/radeon" -o "$O/xr_atom_test" "$X/tests/xr_atom_test.cc" "$O/xr_atom.o" $(pkg-config --libs gtest_main) -lpthread
