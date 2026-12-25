@@ -149,8 +149,9 @@ software on it whatever the kernel driver does.
    we know before trying; where the firmware left it unset, as the iMac's
    does, the try sets it to video memory for its time). The pages come
    from a module of their own, `xdrm_radeon_pages.ko`
-   (`drivers/radeon/xr_pages_freebsd.c`, compiles; not loaded anywhere
-   yet): it lends pages from bus_dma with the card's tag (one page each,
+   (`drivers/radeon/xr_pages_freebsd.c`; on the iMac 2026-12-26 beside the
+   running driver: 256 pages lent, checked and given back, some above
+   4 GB): it lends pages from bus_dma with the card's tag (one page each,
    below 2^40) to the program that runs the try, which maps them, and it
    turns the card's bus mastering on and off. It writes no register. If the
    program ends without saying the card has forgotten the pages, they are
