@@ -104,6 +104,22 @@ software on it whatever the kernel driver does.
    on it. One thing is open: at the end a register of the engine did not
    read as before, or it did not say it was idle; that run did not say which
    (the next will).
+6. **The 3D engine's command processor**, a first try (run on the iMac
+   2026-12-25: it starts): `drivers/radeon/xr_cp.c`. Everything the card
+   draws in 3D goes through two small processors that run AMD's programs
+   (`TURKS_pfp.bin`, 4480 bytes, and `TURKS_me.bin`, 5504; linux-firmware's
+   `radeon/`, not in this repository) and take commands from a ring. The try
+   loads the two programs, resets the processor and what it feeds, gives it
+   a ring in video memory, sends the command that starts it, has it write
+   one spare register, and halts it; the page table stays off, and the
+   memory controller's program is not needed on a card the firmware set up.
+   `hwtest/radeon-cp.sh` (root, the display driver not loaded, no desktop)
+   runs `tools/xr_engine cp` and keeps what it says. On the iMac: the
+   processor was halted as the firmware leaves it (control 0x14000000), took
+   its programs and its ring from video memory, and wrote the register in
+   63 us; halted again, its other registers and the display's read as
+   before. Next (the roadmap's item 17): buffers and the page table,
+   commands from programs, interrupts.
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with
