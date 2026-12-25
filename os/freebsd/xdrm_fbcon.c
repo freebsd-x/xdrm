@@ -8,8 +8,8 @@
  * draws there until the driver goes; then it has the firmware's again.
  *
  * Which picture is on the screen is the driver's business: the program that
- * had it gives it up on a window switch (xdrm_driver.master_changed), so vt's
- * "enter" hook has nothing to do here.
+ * had it gives it up on a window switch (xdrm_driver.master_changed). Only
+ * after a crash is there no program left to do that: then the driver is asked.
  *
  * Off unless hw.xdrm.fbcon=1 (loader.conf, or kenv before loading): without
  * it nothing here runs and the console stays where the firmware put it.
@@ -33,7 +33,24 @@
 
 struct xdrm_fbcon {
 	struct fb_info info;		/* vt's softc while attached */
+	void (*crash)(void *arg);
+	void *arg;
 };
+
+/*
+ * vt wants its window on the screen: after a window switch (nothing to do
+ * then, see above), and in a crash, before it draws the message. The kernel
+ * debugger is not a crash: the desktop goes on after it.
+ */
+static int
+fbcon_enter(void *priv)
+{
+	struct xdrm_fbcon *con = priv;
+
+	if (KERNEL_PANICKED() && con->crash != NULL)
+		con->crash(con->arg);
+	return (0);
+}
 
 bool
 xdrm_fbcon_wanted(void)
@@ -69,6 +86,10 @@ xdrm_fbcon_attach(const struct xdrm_fbcon_picture *pic)
 	info->fb_bpp = info->fb_depth = pic->bpp;
 	info->fb_size = pic->stride * pic->height;
 	info->fb_vbase = (vm_offset_t)pic->vaddr;
+	con->crash = pic->crash;
+	con->arg = pic->arg;
+	info->enter = fbcon_enter;
+	info->fb_priv = con;
 	info->fb_flags = FB_FLAG_NOMMAP;	/* never a program's */
 	vt_config_cons_colors(info, COLOR_FORMAT_RGB,
 	    pic->rmask >> (ffs(pic->rmask) - 1), ffs(pic->rmask) - 1,
@@ -100,6 +121,7 @@ xdrm_fbcon_detach(struct xdrm_fbcon *con)
 		return (true);
 	error = vt_fb_detach(&con->info);
 	if (error != 0) {
+		con->info.enter = NULL;		/* this code may go away */
 		printf("xdrm: the console kept the driver's picture "
 		    "(error %d)\n", error);
 		return (false);

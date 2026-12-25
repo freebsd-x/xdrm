@@ -121,6 +121,7 @@ struct xi {
 		size_t pages;
 		uint32_t stride;	/* bytes */
 		bool on;		/* instead of the firmware's */
+		bool crashed;		/* on the screen for the last time */
 	} con;
 	unsigned underruns;	/* times they were seen */
 	struct {
@@ -1417,14 +1418,6 @@ plane_console(struct xi *x)
 {
 	unsigned pipe = x->pipe;
 
-	if (x->lat_ok)
-		plane_watermarks(x, DRM_FORMAT_MOD_LINEAR);
-	else if (x->p.fit && !x->wm_ready)
-		raise_watermark(x);
-	if (x->p.fit) {
-		early_in_frame(x);
-		scaler_off(x);
-	}
 	wr(x, XI_PLANE_STRIDE(pipe), x->con.stride /
 	    stride_unit(DRM_FORMAT_MOD_LINEAR));
 	wr(x, XI_PLANE_POS(pipe), 0);
@@ -1448,9 +1441,17 @@ show_console(struct xi *x)
 	x->showing = false;
 	wake_panel(x);
 	hide_cursor(x);
-	if (x->con.on)
+	if (x->con.on) {
+		if (x->lat_ok)
+			plane_watermarks(x, DRM_FORMAT_MOD_LINEAR);
+		else if (x->p.fit && !x->wm_ready)
+			raise_watermark(x);
+		if (x->p.fit) {
+			early_in_frame(x);
+			scaler_off(x);
+		}
 		plane_console(x);
-	else
+	} else
 		plane_firmware(x);
 	/* Our buffers may be freed once nothing reads them any more. */
 	wait_frame(x);
@@ -1521,6 +1522,35 @@ xi_console_free(struct xdrm_device *dev, bool keep)
 	x->con.mem = NULL;
 	x->con.pages = 0;
 	xdrm_lock_unlock(dev->lock);
+}
+
+/*
+ * show_console, for when nothing else runs. What that does by waiting or by
+ * asking the panel is left out: it is harmless without, as the driver does
+ * not come back from here. The panel is not told that self refresh is over:
+ * it shows what the link brings it once the display sends frames again.
+ */
+void
+xi_console_crash(struct xdrm_device *dev)
+{
+	struct xi *x = dev->priv;
+	const uint32_t psr = XI_PSR_CTL(XI_TRANS_EDP);
+
+	if (!x->con.on || !x->showing || x->asleep || x->light.off ||
+	    x->con.crashed)
+		return;
+	x->con.crashed = true;		/* first: a fault here comes back */
+	/* No more deep sleep. (dc_write reads back, 100 times at most.) */
+	if (x->dc.on)
+		dc_write(x, 0);
+	hide_cursor(x);
+	if (x->lat_ok)
+		plane_watermarks(x, DRM_FORMAT_MOD_LINEAR);
+	plane_console(x);
+	if (x->psr.on) {
+		psr_poke(x);
+		wr(x, psr, rd(x, psr) & ~XI_PSR_ENABLE);
+	}
 }
 
 /* ── Driver hooks ────────────────────────────────────────────────────── */

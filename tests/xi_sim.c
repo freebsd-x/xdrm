@@ -51,6 +51,7 @@ static int drift_ppm;
 static uint64_t unlit;		/* when the light went out */
 static uint8_t dpcd[0x700];	/* (the panel's, below) */
 static uint64_t power_at;
+static unsigned waits;
 static unsigned restores, writes, bad;
 static const void *dmc_img;	/* the DMC's program file given, or NULL */
 static size_t dmc_len;
@@ -853,6 +854,7 @@ sim_delay(void *arg, unsigned us)
 {
 
 	(void)arg;
+	waits++;
 	xdrm_test_advance((uint64_t)us * 1000);
 }
 
@@ -1019,6 +1021,20 @@ sim_set_pcode(bool answers)
 }
 void sim_set_psr(uint8_t version, uint8_t caps) { dpcd[0x070] = version; dpcd[0x071] = caps; }
 uint8_t sim_dpcd(uint32_t addr) { return (addr < sizeof(dpcd) ? dpcd[addr] : 0); }
+
+unsigned
+sim_crash(void)
+{
+	struct xdrm_device *dev = xdrm_test_device();
+	unsigned before = waits;
+
+	xdrm_lock_lock(dev->lock);
+	xi_console_crash(dev);
+	xi_console_crash(dev);		/* (vt asks more than once) */
+	xdrm_lock_unlock(dev->lock);	/* only for the test to end */
+	return (waits - before);
+}
+
 unsigned sim_pokes(void) { return (pokes); }
 void sim_ask_psr(bool on) { psr_asked = on; }
 bool sim_pw2_on(void) { return ((well_states() & (1u << 30)) != 0); }

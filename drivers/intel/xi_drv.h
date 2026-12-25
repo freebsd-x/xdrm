@@ -68,6 +68,12 @@ int xi_console_make(struct xdrm_device *dev, struct xi_console *c);
 void xi_console_use(struct xdrm_device *dev, bool on);
 void xi_console_free(struct xdrm_device *dev, bool keep);
 /*
+ * The kernel has crashed with a program's picture on the screen: the
+ * console's there, by writing registers alone. Takes no lock and waits for
+ * nothing. A dark panel is left dark.
+ */
+void xi_console_crash(struct xdrm_device *dev);
+/*
  * Suspend (the display about to lose its power) and resume (it had none):
  * 0, or EIO if it did not come back (the log says why). For now the display
  * core only: power well 1, its clock, its buffer (docs/suspend.md).

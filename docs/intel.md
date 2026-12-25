@@ -60,5 +60,10 @@ the size of the panel, and vt(4) draws there from then on
 picture up. Unloading the driver gives the firmware's back. Off by default
 until it has been tried for a while.
 
+It is also what lets a crash be read: if the kernel panics while a program
+has the screen, the driver puts the console's picture there by writing
+registers alone, without locks or waiting (`xi_console_crash`). Only
+simulated so far. A dark panel is left dark.
+
 If the driver ever leaves the screen dark: at the start-up menu, Esc, then
 `set xdrm_intel.skip=1` and `boot` start once without it.

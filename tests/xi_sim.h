@@ -64,6 +64,9 @@ bool sim_pw2_on(void);		/* someone asks for power well 2 */
 /* The panel's real speed differs from what the registers say by this. */
 void sim_set_drift_ppm(int ppm);
 uint32_t sim_pixel(uint32_t x, uint32_t y);	/* on the screen now */
+/* The kernel crashes: xi_console_crash with the device's lock held for good
+ * (it would hang on taking it). How many times it waited. */
+unsigned sim_crash(void);
 void sim_underrun(void);		/* the display buffer ran dry */
 uint32_t sim_surface(void);	/* GGTT address shown now */
 uint64_t sim_last_vblank(void);	/* when it began (the fake clock) */

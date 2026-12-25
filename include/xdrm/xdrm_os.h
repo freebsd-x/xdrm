@@ -60,6 +60,14 @@ struct xdrm_fbcon_picture {
 	uint32_t stride;		/* bytes per line */
 	uint32_t bpp;			/* 16, 24 or 32 */
 	uint32_t rmask, gmask, bmask;
+	/*
+	 * The kernel has crashed: put this picture on the screen, for the
+	 * message. Optional; called more than once. Nothing else runs any
+	 * more and locks may be held for good: no locks, no sleeping, and
+	 * if the screen cannot be had by writing registers, nothing.
+	 */
+	void (*crash)(void *arg);
+	void *arg;
 };
 bool xdrm_fbcon_wanted(void);		/* hw.xdrm.fbcon */
 /* NULL: switched off (hw.xdrm.fbcon), or the console stays where it is. */

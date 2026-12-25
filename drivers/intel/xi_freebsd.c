@@ -332,6 +332,14 @@ xi_sysctl_psr(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
 }
 
+static void
+xi_crash(void *arg)
+{
+	struct xi_softc *sc = arg;
+
+	xi_console_crash(sc->dev);
+}
+
 /*
  * The text console on a picture of ours (hw.xdrm.fbcon=1): vt first, so that
  * there is something to see when the screen changes to it.
@@ -357,6 +365,8 @@ xi_console_start(struct xi_softc *sc)
 	pic.rmask = 0xff0000;
 	pic.gmask = 0xff00;
 	pic.bmask = 0xff;
+	pic.crash = xi_crash;
+	pic.arg = sc;
 	sc->con = xdrm_fbcon_attach(&pic);
 	if (sc->con == NULL) {
 		xi_console_free(sc->dev, false);

@@ -1354,6 +1354,52 @@ TEST_F(Console, NoSelfRefreshOnIt) {
     expectConsole(0xc0c0c0);
 }
 
+// A crash with the desktop on the screen, tiled, with a cursor, in self refresh
+// and deep sleep: the message must show, with no lock and without waiting.
+TEST_F(Console, ACrashShowsIt) {
+    std::vector<uint8_t> file = dmcFile();
+    sim_set_psr(1, 4 << 1);
+    sim_ask_psr(true);
+    sim_set_reg(0x45400, 0xa | kPw2Req);
+    sim_set_dmc(file.data(), file.size(), 6);
+    make();
+    ASSERT_EQ(0, on(screenful(0x55)));
+    Dumb cur = dumb(64, 64, 0xff00ff00, DRM_FORMAT_ARGB8888);
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc, cur.handle, 64, 64));
+    frames(1);
+    ASSERT_EQ(2u, sim_reg(0x45504) & 3) << dcStatus();
+    ASSERT_NE(0u, sim_reg(0x6f800) & 0x80000000);
+    ASSERT_EQ(0x00ff00u, sim_pixel(0, 0));
+    const unsigned pokes = sim_pokes();
+    EXPECT_EQ(0u, sim_crash()) << "it waited";
+    frames(1);
+    expectConsole(0xc0c0c0);
+    EXPECT_EQ(0u, sim_reg(0x45504) & 3) << "deep sleep off";
+    EXPECT_EQ(0u, sim_reg(0x6f800) & 0x80000000) << "self refresh off";
+    EXPECT_GT(sim_pokes(), pokes) << "and the panel told of the new picture";
+    paint(0xd0d0d0);  // the message, a line at a time
+    expectConsole(0xd0d0d0);
+}
+
+TEST_F(Console, ACrashInTheDarkOrOnTheConsoleChangesNothing) {
+    make();
+    unsigned before = sim_writes();
+    EXPECT_EQ(0u, sim_crash());
+    EXPECT_EQ(before, sim_writes()) << "it is there already";
+    ASSERT_EQ(0, on(screenful(0x55)));
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+    before = sim_writes();
+    EXPECT_EQ(0u, sim_crash());
+    EXPECT_EQ(before, sim_writes()) << "the panel has no power";
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
+    xi_console_use(xdrm_test_device(), false);
+    frames(1);
+    before = sim_writes();
+    EXPECT_EQ(0u, sim_crash());
+    EXPECT_EQ(before, sim_writes()) << "switched off: as without it";
+    EXPECT_EQ(0x55u, sim_pixel(0, 0));
+}
+
 TEST_F(Console, ComesBackAfterSleep) {
     make();
     suspendAndResume();
