@@ -34,3 +34,7 @@ c++ -std=c++17 $S $(pkg-config --cflags gtest) -I"$X/drivers/radeon" -o "$O/xr_a
 cc -std=c11 $S -Wall -Wextra -Werror -I"$X/drivers/radeon" -c "$X/drivers/radeon/xr_exec.c" -o "$O/xr_exec.o"
 c++ -std=c++17 $S $(pkg-config --cflags gtest) -I"$X/drivers/radeon" -o "$O/xr_exec_test" "$X/tests/xr_exec_test.cc" "$O/xr_exec.o" "$O/xr_atom.o" $(pkg-config --libs gtest_main) -lpthread
 "$O/xr_exec_test" "$@"
+# Nor does the firmware's list of monitor ports.
+cc -std=c11 $S -Wall -Wextra -Werror -c "$X/drivers/intel/xi_vbt.c" -o "$O/xi_vbt.o"
+c++ -std=c++17 $S $(pkg-config --cflags gtest) -o "$O/xi_vbt_test" "$X/tests/xi_vbt_test.cc" "$O/xi_vbt.o" $(pkg-config --libs gtest_main) -lpthread
+"$O/xi_vbt_test" "$@"

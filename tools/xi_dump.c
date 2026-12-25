@@ -5,6 +5,8 @@
  *
  *   sudo xi_dump          (root: maps the GPU's registers read-only)
  *   sudo xi_dump --wait   wait until a screen is on (idle turns it off)
+ *   sudo xi_dump --ports [FILE]   which monitor ports the firmware says the
+ *                         machine has (docs/external.md); its table to FILE
  *
  * Safe next to a running i915: the mapping has no write permission, and
  * registers of unpowered pipes are not touched. Prints the decoded state,
@@ -24,6 +26,7 @@
 
 #include "xi_readout.h"
 #include "xi_regs.h"
+#include "xi_vbt.h"
 
 static const volatile uint8_t *mmio;
 static struct { uint32_t reg, val; } seen[256];
@@ -50,6 +53,60 @@ any_active(const struct xi_state *st)
 	    st->pipe[2].active);
 }
 
+/* Read only, too: the PCI config register that says where, and memory. */
+static int
+ports(int pci, const struct pcisel *sel, const char *file)
+{
+	static uint8_t region[XI_OPREGION_SIZE], vbt[XI_VBT_MAX_SIZE];
+	struct pci_io io;
+	struct xi_vbt v;
+	uint64_t addr;
+	size_t off, size;
+	const char *why;
+	char line[160];
+	unsigned i;
+	int mem, out;
+
+	memset(&io, 0, sizeof(io));
+	io.pi_sel = *sel;
+	io.pi_reg = XI_OPREGION_PCI;
+	io.pi_width = 4;
+	if (ioctl(pci, PCIOCREAD, &io) != 0)
+		err(1, "PCIOCREAD");
+	if (io.pi_data == 0)
+		errx(1, "the firmware left no OpRegion");
+	if ((mem = open("/dev/mem", O_RDONLY)) < 0)
+		err(1, "/dev/mem");
+	if (pread(mem, region, sizeof(region), (off_t)io.pi_data) !=
+	    (ssize_t)sizeof(region))
+		err(1, "reading the OpRegion at 0x%08x", io.pi_data);
+	why = xi_opregion_vbt(region, io.pi_data, &off, &addr, &size);
+	if (why != NULL)
+		errx(1, "%s (0x%08x)", why, io.pi_data);
+	if (addr == 0)
+		memcpy(vbt, region + off, size);
+	else if (pread(mem, vbt, size, (off_t)addr) != (ssize_t)size)
+		err(1, "reading the VBT at 0x%jx", (uintmax_t)addr);
+	close(mem);
+	printf("OpRegion %u.%u at 0x%08x, VBT %s, %zu bytes at most\n",
+	    region[23], region[22], io.pi_data,
+	    addr == 0 ? "in it" : "elsewhere", size);
+	if (file != NULL) {
+		if ((out = open(file, O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0)
+			err(1, "%s", file);
+		if (write(out, vbt, size) != (ssize_t)size || close(out) != 0)
+			err(1, "%s", file);
+	}
+	if ((why = xi_vbt_parse(vbt, size, &v)) != NULL)
+		errx(1, "the VBT: %s", why);
+	printf("version %u, %u ports\n", v.version, v.nports);
+	for (i = 0; i < v.nports; i++) {
+		xi_vbt_describe(&v.port[i], line, sizeof(line));
+		printf("  %s\n", line);
+	}
+	return (0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -59,11 +116,12 @@ main(int argc, char **argv)
 	struct pci_bar_mmap bm;
 	struct xi_state st;
 	unsigned i;
-	int fd, wait;
+	int fd, list, wait;
 
 	wait = argc == 2 && strcmp(argv[1], "--wait") == 0;
-	if (argc > 1 && !wait)
-		errx(1, "usage: xi_dump [--wait]");
+	list = (argc == 2 || argc == 3) && strcmp(argv[1], "--ports") == 0;
+	if (argc > 1 && !wait && !list)
+		errx(1, "usage: xi_dump [--wait | --ports [FILE]]");
 	if ((fd = open("/dev/pci", O_RDWR)) < 0)
 		err(1, "/dev/pci (run as root)");
 	memset(&pat, 0, sizeof(pat));
@@ -88,6 +146,9 @@ main(int argc, char **argv)
 	default:
 		errx(1, "8086:%04x is not a Gen9 GPU", conf.pc_device);
 	}
+
+	if (list)
+		return (ports(fd, &conf.pc_sel, argc == 3 ? argv[2] : NULL));
 
 	memset(&bm, 0, sizeof(bm));
 	bm.pbm_sel = conf.pc_sel;

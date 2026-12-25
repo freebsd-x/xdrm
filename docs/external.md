@@ -31,6 +31,9 @@ a second port, pipe, PLL and a monitor), then tried on the laptop.
    EDID) and AUX channel (DP's), the HDMI level shifter. Read the child
    device entries only. Without a VBT: no external ports (as now).
    Sim: a VBT blob in its OpRegion.
+   *Written: `drivers/intel/xi_vbt.c`, tests/xi_vbt_test.cc, and
+   `xi_dump --ports` to see a machine's (root, read only). The driver does
+   not use it yet.*
 
 2. **Plugged in or not.** South display hot-plug: enable detection for
    DDI B/C/D (PCH_PORT_HOTPLUG / SHOTPLUG_CTL), read the live state
@@ -108,9 +111,8 @@ a second port, pipe, PLL and a monitor), then tried on the laptop.
 ## What's needed from you
 
 - Which ports the laptop has (HDMI, USB-C with DisplayPort, mini-DP) and
-  a monitor to plug in. A dump of the VBT (as root, once:
-  `/home/wheel/vm/xdrm/hw-3d/xi_dump` will get an option for it) tells
-  the rest.
+  a monitor to plug in. The VBT (as root, once: `xi_dump --ports`)
+  tells the rest.
 - On each hardware step: plug in, run a test script, send its output,
   as for suspend.
 
