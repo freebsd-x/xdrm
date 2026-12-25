@@ -45,6 +45,8 @@ rd(void *arg, uint32_t reg)
 {
 
 	(void)arg;
+	if (reg > XR_MMIO_SIZE - 4)
+		return (0xffffffffu);	/* not mapped: never touched */
 	return (*(volatile uint32_t *)(void *)(mmio + reg));
 }
 
@@ -53,6 +55,8 @@ wr(void *arg, uint32_t reg, uint32_t val)
 {
 
 	(void)arg;
+	if (reg > XR_MMIO_SIZE - 4)
+		return;
 	*(volatile uint32_t *)(void *)(mmio + reg) = val;
 }
 

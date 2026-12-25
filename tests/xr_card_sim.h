@@ -287,11 +287,29 @@ struct Card {
         if (!(reg[0xc104] & (1u << 27)))
             store(reg[0xc10c] | static_cast<uint64_t>(reg[0xc110] & 0xff) << 32, copies_by_block ? rp & ~1023u : rp);
     }
+    // Only the first 128 KB of registers is mapped, as on the card: beyond it the CPU would
+    // fault. Those above are reached through the index (0) and data (4) pair.
+    uint32_t index = 0;
+    static void beyond(uint32_t r) {
+        std::fprintf(stderr, "register 0x%x read or written beyond the 128 KB that is mapped\n", r);
+        std::abort();
+    }
     uint32_t rd(uint32_t r) {
+        if (r == 4) return rdAny(index);
+        if (r >= 0x20000) beyond(r);
+        return rdAny(r);
+    }
+    void wr(uint32_t r, uint32_t v) {
+        if (r == 0) { index = v; return; }
+        if (r == 4) { wrAny(index, v); return; }
+        if (r >= 0x20000) beyond(r);
+        wrAny(r, v);
+    }
+    uint32_t rdAny(uint32_t r) {
         clock += 1000;
         return reg.count(r) ? reg[r] : 0;
     }
-    void wr(uint32_t r, uint32_t v) {
+    void wrAny(uint32_t r, uint32_t v) {
         written.insert(r);
         clock += 1000;
         if (r == stuck) { if (stuck_now) return; stuck_now = true; }

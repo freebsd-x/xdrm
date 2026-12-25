@@ -38,7 +38,7 @@ struct Try {
     // Every register written reads as it did before (those of no lasting value read 0 both times).
     void expectAllAsBefore() {
         for (uint32_t r : card.written)
-            EXPECT_EQ(card.rd(r), before.count(r) ? before[r] : 0u) << std::hex << "register 0x" << r;
+            EXPECT_EQ(card.rdAny(r), before.count(r) ? before[r] : 0u) << std::hex << "register 0x" << r;
     }
     std::string said() const { std::string s; for (const auto& l : card.log) s += l + "\n"; return s; }
     // A pixel of the picture drawn to, when it lies row after row.

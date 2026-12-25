@@ -64,7 +64,7 @@ struct Try {
     // Every register written reads as it did before; but the one that answers a request.
     void expectAllAsBefore() {
         for (uint32_t r : card.written)
-            if (r != 0x1470) EXPECT_EQ(card.rd(r), before.count(r) ? before[r] : 0u) << std::hex << "register 0x" << r;
+            if (r != 0x1470) EXPECT_EQ(card.rdAny(r), before.count(r) ? before[r] : 0u) << std::hex << "register 0x" << r;
     }
     void expectOnlyAllowed() {
         for (uint32_t r : card.written) EXPECT_TRUE(allowed(r)) << std::hex << r;

@@ -55,6 +55,7 @@
 #include "xr_cp.h"
 #include "xr_cp_ring.h"
 #include "xr_cp_state.h"
+#include "xr_regs.h"
 
 #ifdef _KERNEL
 #include <sys/param.h>
@@ -328,8 +329,32 @@ tell(const struct xr_cp_ring *c, const char *line)
 		c->hw->log(c->hw->arg, line);
 }
 
-static uint32_t rd(const struct xr_cp_ring *c, uint32_t r) { return (c->hw->rd(c->hw->arg, r)); }
-static void wr(const struct xr_cp_ring *c, uint32_t r, uint32_t v) { c->hw->wr(c->hw->arg, r, v); }
+/*
+ * The card's registers are mapped for their first 128 KB only; those above
+ * (the 3D engine's context registers, from 0x28000) are reached through the
+ * index and data pair at the start, as Linux's r100_mm_rreg does.
+ */
+static uint32_t
+rd(const struct xr_cp_ring *c, uint32_t r)
+{
+
+	if (r < XR_MMIO_SIZE)
+		return (c->hw->rd(c->hw->arg, r));
+	c->hw->wr(c->hw->arg, XR_MM_INDEX, r);
+	return (c->hw->rd(c->hw->arg, XR_MM_DATA));
+}
+
+static void
+wr(const struct xr_cp_ring *c, uint32_t r, uint32_t v)
+{
+
+	if (r < XR_MMIO_SIZE) {
+		c->hw->wr(c->hw->arg, r, v);
+		return;
+	}
+	c->hw->wr(c->hw->arg, XR_MM_INDEX, r);
+	c->hw->wr(c->hw->arg, XR_MM_DATA, v);
+}
 static void wait_us(const struct xr_cp_ring *c, unsigned us) { c->hw->delay_us(c->hw->arg, us); }
 
 static void
