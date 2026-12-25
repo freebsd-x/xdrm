@@ -80,7 +80,8 @@ software on it whatever the kernel driver does.
      all, or it hangs before the disk is back. To find out, the wake code would
      have to leave marks in the clock's memory. Paused there.
 
-5. **The copy engine**, a first try (simulated only; not yet run on the iMac):
+5. **The copy engine**, a first try (run on the iMac 2026-12-25: it works, and is no
+   faster than the CPU):
    `drivers/radeon/xr_engine.c`. Turks has an engine beside its 3D one that
    fills and copies memory ("async DMA"). In Linux it is started with a dozen
    register writes and no firmware. The try starts it with its ring in video
@@ -94,6 +95,15 @@ software on it whatever the kernel driver does.
    table). `hwtest/radeon-engine.sh` (root, from a boot with
    `xdrm_radeon.skip=1` and no desktop) runs `tools/xr_engine` and keeps what
    it says. It cannot blend: that is the 3D engine's, which needs firmware.
+   On the iMac: it started with no firmware and took its ring from video
+   memory; the word, the fill and the copy were right, with nothing around
+   them touched, and the display's registers read the same before and after.
+   A 1920x1080 picture: copied in 4.4 ms as one run and 8.2 ms row by row,
+   filled in 2.6 ms. The driver's own copy into video memory takes 5.3 ms,
+   so there is little to win with it, and the desktop's drawing is not built
+   on it. One thing is open: at the end a register of the engine did not
+   read as before, or it did not say it was idle; that run did not say which
+   (the next will).
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with
