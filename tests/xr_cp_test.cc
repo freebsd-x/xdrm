@@ -1,238 +1,24 @@
 // xdrm_radeon's try of the 3D engine's command processor, on a card made up
-// here: its registers, its memory, and a processor that runs the ring once its
-// two programs are loaded and it was told to start. It draws, too: three
-// vertices as a rectangle or a triangle, from the texture and into the picture
-// the commands named, in the layout they named.
+// for it (xr_card_sim.h): its registers, its memory, and a processor that runs
+// the ring once its two programs are loaded and it was told to start. It
+// draws, too: three vertices as a rectangle or a triangle, from the texture
+// and into the picture the commands named, in the layout they named.
 // SPDX-License-Identifier: BSD-2-Clause
 // Copyright (c) 2026 The FreeBSD-X Project
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <cerrno>
-#include <cmath>
 #include <cstring>
 #include <map>
-#include <set>
 #include <string>
 #include <vector>
 
+#include "xr_card_sim.h"
 #include "xr_cp.h"
 
 namespace {
 
-constexpr uint64_t kVram = 64ull << 20, kScratch = 16ull << 20;
-constexpr uint32_t kHalt = (1u << 28) | (1u << 26);
-
-struct Card {
-    std::map<uint32_t, uint32_t> reg;
-    std::vector<uint8_t> mem = std::vector<uint8_t>(kVram, 0x5a);
-    std::vector<std::string> log;
-    std::set<uint32_t> written;
-    std::vector<uint32_t> pfp, me;   // what was loaded
-    uint64_t first = 0, clock = 0;
-    unsigned unknown = 0;            // commands it doesn't know
-    unsigned stale = 0;              // run without the CPU's writes flushed
-    unsigned loaded_running = 0;     // a program loaded while it ran
-    bool flushed = true;
-    bool inited = false;             // it took the command that starts it
-    bool reset_seen = false;
-    bool deaf_in_vram = false;       // it reads its ring as zeros
-    bool no_start = false;           // it never reads the ring
-    bool wont_write = false;         // it reads commands and does nothing
-    bool sticky = false;             // a register that doesn't take its old value back
-    // The 3D engine: a drawing context's registers, what a cleared one has,
-    // textures and vertex buffers, and the rest the commands set.
-    std::map<uint32_t, uint32_t> ctx, cleared, res, sampler, ctl;
-    bool in_preamble = false, have_cleared = false, mode_control = false, context_control = false;
-    uint32_t index_type = ~0u, instances = 0;
-    unsigned syncs = 0;
-    unsigned draws = 0;              // drawings asked for
-    unsigned bad_draws = 0;          // of them, those with something missing or out of place
-    bool hangs_on_state = false;     // the state's first command stops it, busy
-    bool ignores_linear = false;     // it takes every picture as one in tiles
-    bool tile_blocks = false;        // within a tile, blocks of 4x2 and not rows
-    bool draws_nothing = false;
-    bool no_triangles = false;       // rectangles only
-    bool off_by_one = false;         // its rectangles are one pixel to the right
-    bool needs_setup = false;        // it draws only once its tiling and export buffers are set by hand
-    bool hang_without_setup = false; // and until then the state hangs it
-    bool stays_hung = false;         // once hung, a reset doesn't help
-    bool dead = false;               // hung
-
-    Card() {
-        reg[0x5428] = 512;
-        reg[0x2024] = (((512u << 20) - 1) >> 24) << 16;
-        reg[0x86d8] = kHalt;         // as the firmware leaves it
-        reg[0x8010] = 0x00003828;
-        reg[0xc104] = 0x00000a0f;
-        reg[0x8760] = 0x00000101;
-        reg[0x8500] = 0x12345678;
-        reg[0x8c00] = 0x00000002;    // (anything: to see them put back)
-        reg[0x8c18] = 0x10101060;
-        reg[0x8958] = 0x00000001;
-        reg[0x802c] = 0xc0000000;
-        reg[0x9058] = 0x00000020;
-        reg[0x8cf0] = 0x00001234;
-        reg[0x28c58] = 0x0000000e;
-    }
-    uint32_t& word(uint64_t gpu) { return *reinterpret_cast<uint32_t*>(&mem[gpu - first]); }
-    bool halted() { return (reg[0x86d8] & kHalt) != 0; }
-    bool inScratch(uint64_t gpu, uint64_t bytes) const {
-        return gpu >= first + kScratch && gpu + bytes <= first + kScratch + XR_ENGINE_SCRATCH;
-    }
-    float real(uint64_t gpu) { float f; std::memcpy(&f, &mem[gpu - first], 4); return f; }
-    // Which word of a picture a pixel is: array mode 1 is row after row, 2 is
-    // tiles of 8x8.
-    uint32_t place(uint32_t mode, uint32_t pitch, uint32_t x, uint32_t y) const {
-        if (mode == 1 && !ignores_linear) return y * pitch + x;
-        const uint32_t in = tile_blocks ? ((x & 3) | (y & 1) << 2 | (x & 4) << 1 | (y & 6) << 3) : (y & 7) * 8 + (x & 7);
-        return ((y / 8) * (pitch / 8) + x / 8) * 64 + in;
-    }
-    void draw(uint32_t count, uint32_t source) {
-        ++draws;
-        const uint32_t kind = reg[0x8958];
-        // What the state before must have left.
-        const uint64_t vs = static_cast<uint64_t>(ctx[0x2885c]) << 8, ps = static_cast<uint64_t>(ctx[0x28840]) << 8;
-        bool ok = count == 3 && source == 2 && instances == 1 && index_type == 0 && mode_control && context_control &&
-                  (kind == 0x11 || kind == 4) && ctx[0x28238] == 0xf && ctx[0x28808] == 0x00cc0010 && sampler[0] == 0x12 &&
-                  reg[0x8c00] == 0xe4000003 && reg[0x8c18] == 0x14141480 && reg[0x8c20] == 0x002a002a &&
-                  inScratch(vs, 64) && inScratch(ps, 80) && word(vs) == 4 && word(vs + 4) == 0x80800400 && word(ps) == 3 &&
-                  ctx[0x28860] == 2 && ctx[0x28844] == 1 && ctx[0x2884c] == 2;
-        // The picture drawn to, the texture, the vertices.
-        const uint64_t to = static_cast<uint64_t>(ctx[0x28c60]) << 8, from = static_cast<uint64_t>(res[2]) << 8;
-        const uint32_t pitch = (ctx[0x28c64] + 1) * 8, info = ctx[0x28c70];
-        const uint32_t w = (ctx[0x28c78] & 0xffff) + 1, h = (ctx[0x28c78] >> 16) + 1, mode = (info >> 8) & 0xf;
-        const uint32_t tpitch = (((res[0] >> 6) & 0xfff) + 1) * 8, tw = (res[0] >> 18) + 1, th = (res[1] & 0x3fff) + 1;
-        const uint32_t tmode = res[1] >> 28;
-        const uint64_t vb = res[0x580] | static_cast<uint64_t>(res[0x582] & 0xff) << 32;
-        ok = ok && ((info >> 2) & 0x3f) == 0x1a && (mode == 1 || mode == 2) && pitch % 64 == 0 && h % 8 == 0 && w <= pitch &&
-             ctx[0x28c68] == pitch * h / 64 - 1 && inScratch(to, pitch * h * 4ull);
-        ok = ok && (res[0] & 7) == 1 && (res[7] & 0x3f) == 0x1a && res[7] >> 30 == 2 && (tmode == 1 || tmode == 2) &&
-             res[4] == (0u << 16 | 1u << 19 | 2u << 22 | 3u << 25) && tw <= tpitch && inScratch(from, tpitch * th * 4ull);
-        ok = ok && ((res[0x582] >> 8) & 0xff) == 16 && res[0x581] == 47 && res[0x587] >> 30 == 3 && inScratch(vb, 48);
-        if (!ok) { ++bad_draws; return; }
-        if (draws_nothing || (no_triangles && kind == 4)) return;
-        if (needs_setup && (reg[0x98f8] == 0 || reg[0x900c] == 0)) return;
-        double X[3], Y[3], S[3], T[3];
-        for (int i = 0; i < 3; ++i) { X[i] = real(vb + i * 16); Y[i] = real(vb + i * 16 + 4); S[i] = real(vb + i * 16 + 8); T[i] = real(vb + i * 16 + 12); }
-        const double area = (X[1] - X[0]) * (Y[2] - Y[0]) - (Y[1] - Y[0]) * (X[2] - X[0]);
-        if (area == 0) return;
-        const uint32_t sx1 = ctx[0x28030] & 0xffff, sy1 = ctx[0x28030] >> 16, sx2 = ctx[0x28034] & 0xffff, sy2 = ctx[0x28034] >> 16;
-        for (uint32_t y = sy1; y < std::min(sy2, h); ++y)
-            for (uint32_t x = sx1; x < std::min(sx2, w); ++x) {
-                const double px = x + 0.5, py = y + 0.5;
-                double b[3];
-                bool in = true;
-                for (int i = 0; i < 3; ++i) {
-                    // The edge opposite vertex i; its side of the pixel's middle, inside being positive.
-                    const int a = (i + 1) % 3, c = (i + 2) % 3;
-                    double dx = X[c] - X[a], dy = Y[c] - Y[a], e = dx * (py - Y[a]) - dy * (px - X[a]);
-                    if (area < 0) { dx = -dx; dy = -dy; e = -e; }
-                    b[i] = e / std::fabs(area);
-                    // On an edge: the triangle's if it is a left edge or a top one.
-                    if (e < 0 || (e == 0 && !(dy < 0 || (dy == 0 && dx > 0)))) in = false;
-                }
-                if (kind == 0x11)   // the three are corners of a rectangle with level sides
-                    in = px >= std::min({X[0], X[1], X[2]}) && px < std::max({X[0], X[1], X[2]}) &&
-                         py >= std::min({Y[0], Y[1], Y[2]}) && py < std::max({Y[0], Y[1], Y[2]});
-                if (!in) continue;
-                const double s = b[0] * S[0] + b[1] * S[1] + b[2] * S[2], t = b[0] * T[0] + b[1] * T[1] + b[2] * T[2];
-                const uint32_t tx = static_cast<uint32_t>(std::clamp(std::floor(s), 0.0, tw - 1.0));
-                const uint32_t ty = static_cast<uint32_t>(std::clamp(std::floor(t), 0.0, th - 1.0));
-                const uint32_t ox = x + (off_by_one && kind == 0x11 ? 1 : 0);
-                word(to + place(mode, pitch, ox, y) * 4ull) = word(from + place(tmode, tpitch, tx, ty) * 4ull);
-            }
-    }
-    void runRing() {
-        if (dead || halted() || no_start || pfp.size() != 1120 || me.size() != 1376 || !reset_seen) return;
-        if (!flushed) ++stale;
-        const uint32_t words = 2u << (reg[0xc104] & 0x3f);   // (8 bytes << n) / 4
-        const uint64_t base = static_cast<uint64_t>(reg[0xc100]) << 8;
-        uint32_t rp = reg[0x8700] & (words - 1);
-        const uint32_t wp = reg[0xc114] & (words - 1);
-        const auto next = [&] {
-            const uint32_t v = deaf_in_vram ? 0 : word(base + rp * 4ull);
-            rp = (rp + 1) & (words - 1);
-            return v;
-        };
-        while (rp != wp) {
-            const uint32_t h = next();
-            if (h >> 30 != 3) { ++unknown; reg[0x8700] = rp; return; }   // it hangs there
-            const uint32_t op = (h >> 8) & 0xff, n = ((h >> 16) & 0x3fff) + 1;
-            std::vector<uint32_t> d;
-            for (uint32_t i = 0; i < n && rp != wp; ++i) d.push_back(next());
-            if (op == 0x44) inited = d.size() == 6 && d[0] == 1 && d[2] == 7;
-            else if (op == 0x10) continue;
-            else if (!inited || d.size() != n) ++unknown;
-            else if (op == 0x68) {
-                for (size_t i = 1; i < d.size() && !wont_write; ++i) reg[0x8000 + (d[0] + i - 1) * 4] = d[i];
-            } else if (op == 0x4a) {              // what follows is a cleared context's state; or: that was it
-                if (hangs_on_state || (hang_without_setup && reg[0x98f8] == 0)) {
-                    reg[0x8010] |= 1u << 31; reg[0x8700] = rp; dead = true; return;
-                }
-                if (d[0] == 2u << 28) { in_preamble = true; cleared.clear(); }
-                else if (d[0] == 3u << 28 && in_preamble) { in_preamble = false; have_cleared = true; }
-                else ++unknown;
-            } else if (op == 0x69) {
-                for (size_t i = 1; i < d.size(); ++i) {
-                    const uint32_t r = 0x28000 + (d[0] + i - 1) * 4;
-                    if (r >= 0x29000) { ++unknown; break; }
-                    ctx[r] = d[i];
-                    if (in_preamble) cleared[r] = d[i];
-                }
-            } else if (op == 0x12) {
-                if (have_cleared) ctx = cleared; else ++unknown;
-            } else if (op == 0x6d) {
-                if (d.size() != 9 || d[0] % 8 != 0) ++unknown;
-                for (size_t i = 1; i < d.size(); ++i) res[d[0] + i - 1] = d[i];
-            } else if (op == 0x6e) {
-                for (size_t i = 1; i < d.size(); ++i) sampler[d[0] + i - 1] = d[i];
-            } else if (op == 0x6f) {
-                for (size_t i = 1; i < d.size(); ++i) ctl[d[0] + i - 1] = d[i];
-            } else if (op == 0x43) {
-                if (d.size() == 4 && d[0] != 0) ++syncs; else ++unknown;
-            } else if (op == 0x2a) index_type = d[0];
-            else if (op == 0x2f) instances = d[0];
-            else if (op == 0x18) mode_control = d[0] == 1;
-            else if (op == 0x28) context_control = d.size() == 2;
-            else if (op == 0x2d) {
-                if (d.size() == 2) draw(d[0], d[1]); else ++unknown;
-            } else ++unknown;
-        }
-        reg[0x8700] = rp;
-    }
-    uint32_t rd(uint32_t r) {
-        clock += 1000;
-        return reg.count(r) ? reg[r] : 0;
-    }
-    void wr(uint32_t r, uint32_t v) {
-        written.insert(r);
-        clock += 1000;
-        switch (r) {
-        case 0x5480: flushed = true; return;
-        case 0xc154: if (!halted()) ++loaded_running; pfp.push_back(v); return;
-        case 0xc160: if (!halted()) ++loaded_running; me.push_back(v); return;
-        case 0xc150: case 0xc15c: case 0xc158: return;
-        case 0x8020:
-            if (v & 1) {
-                reset_seen = true; inited = false; reg[0x8700] = 0;
-                if (!stays_hung) { dead = false; reg[0x8010] &= ~(1u << 31); }
-            }
-            reg[r] = v; return;
-        case 0xc108: if (reg[0xc104] & (1u << 31)) reg[0x8700] = v; return;
-        case 0x8540: if (sticky && v != 0) return; break;
-        default: break;
-        }
-        reg[r] = v;
-        if (r == 0xc114 || r == 0x86d8) runRing();
-    }
-};
-
-uint32_t rd(void* a, uint32_t r) { return static_cast<Card*>(a)->rd(r); }
-void wr(void* a, uint32_t r, uint32_t v) { static_cast<Card*>(a)->wr(r, v); }
-void delay(void* a, unsigned us) { static_cast<Card*>(a)->clock += us * 1000ull; }
-uint64_t now(void* a) { return static_cast<Card*>(a)->clock; }
-void say(void* a, const char* line) { static_cast<Card*>(a)->log.emplace_back(line); }
+using namespace xr_card_sim;
 
 struct Try {
     Card card;

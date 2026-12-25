@@ -1,0 +1,68 @@
+/*
+ * xdrm_radeon — the command processor and its ring, as the tries share them:
+ * that of the 3D engine (xr_cp.c, where all of this is) and that of the
+ * card's page table (xr_gart.c).
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026 The FreeBSD-X Project
+ */
+#ifndef XR_CP_RING_H
+#define XR_CP_RING_H
+
+#include "xr_cp.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The ring is 64 KB: 16 pages of 4 KB, which need not follow each other for
+ * the CPU. For the card they do. */
+#define XR_CP_RING_PAGES	16u
+#define XR_CP_PAGE_WORDS	1024u
+#define XR_CP_RING_WORDS	(XR_CP_RING_PAGES * XR_CP_PAGE_WORDS)
+
+/* How many registers xr_cp.c keeps (it checks these two numbers). */
+#define XR_CP_KEPT		30u
+#define XR_CP_ONCE		119u
+
+struct xr_cp_ring {
+	const struct xr_engine_hw *hw;
+	/* The ring: as the CPU reaches each page of it, and where it begins as
+	 * the card counts addresses (a multiple of 256). */
+	volatile uint32_t *ring[XR_CP_RING_PAGES];
+	uint64_t ring_at;
+	/* Where the card would copy its read pointer out to, and the scratch
+	 * registers it writes, as it counts addresses; and whether it is to. */
+	uint64_t rptr_at, scratch_at;
+	bool notes;
+	uint32_t wptr;			/* words */
+	uint32_t was[XR_CP_KEPT];	/* (xr_cp_keep()) */
+	/* xr_cp.c's own, for its drawings: */
+	volatile uint32_t *mem;		/* the scratch part */
+	uint64_t base;			/* its address, as the card counts */
+	bool once_saved;
+	uint32_t once_was[XR_CP_ONCE];
+};
+
+/* The two programs are what they should be. */
+bool xr_cp_fw_ok(const struct xr_cp_fw *fw);
+/* Reads the registers a stop puts back. Before anything is written. */
+void xr_cp_keep(struct xr_cp_ring *c);
+/* Loads the two programs, both processors halted. */
+void xr_cp_load(struct xr_cp_ring *c, const struct xr_cp_fw *fw);
+/* Starts it, or starts it again, with the ring empty. */
+bool xr_cp_start(struct xr_cp_ring *c);
+/* Has it write one register, as Linux tries a ring: three words. */
+bool xr_cp_word(struct xr_cp_ring *c, uint32_t *took_us);
+/* Puts n commands that do nothing into the ring, of two words each; and has
+ * it read what was put, waiting until it has. */
+void xr_cp_put_nothing(struct xr_cp_ring *c, unsigned n);
+bool xr_cp_run(struct xr_cp_ring *c, unsigned most_ms);
+/* Halts it and puts the kept registers back. False if one of them does not
+ * read as it was, or it would not halt. */
+bool xr_cp_stop(struct xr_cp_ring *c);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

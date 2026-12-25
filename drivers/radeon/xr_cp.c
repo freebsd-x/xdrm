@@ -53,6 +53,7 @@
  * of its own the ring points to.
  */
 #include "xr_cp.h"
+#include "xr_cp_ring.h"
 #include "xr_cp_state.h"
 
 #ifdef _KERNEL
@@ -263,6 +264,7 @@ static const uint32_t kept[] = {
 	VGT_NUM_INSTANCES
 };
 #define KEPT	(sizeof(kept) / sizeof(kept[0]))
+_Static_assert(KEPT == XR_CP_KEPT, "xr_cp_ring.h has another number");
 
 /*
  * What the second attempt writes by hand besides (setup_once()): put back at
@@ -289,6 +291,7 @@ static const struct {
 	{ PA_CL_ENHANCE, 1 }, { GRBM_GFX_INDEX, 1 }
 };
 #define ONCE	(17u + 8 + 12 + 48 + 32 + 2)
+_Static_assert(ONCE == XR_CP_ONCE, "xr_cp_ring.h has another number");
 
 /* The k-th of them; 0 after the last. */
 static uint32_t
@@ -302,18 +305,11 @@ once_reg(unsigned k)
 	return (0);
 }
 
-struct cp {
-	const struct xr_engine_hw *hw;
-	volatile uint32_t *mem;		/* the scratch part */
-	uint64_t base;			/* its address, as the card counts */
-	uint32_t wptr;			/* words */
-	uint32_t was[KEPT];
-	bool once_saved;
-	uint32_t once_was[ONCE];
-};
+/* (What all here works on, struct xr_cp_ring, is in xr_cp_ring.h: the try of
+ * the card's page table, xr_gart.c, starts the processor with it too.) */
 
 static void
-say(const struct cp *c, const char *fmt, uint64_t a, uint64_t b)
+say(const struct xr_cp_ring *c, const char *fmt, uint64_t a, uint64_t b)
 {
 	char line[160];
 
@@ -325,28 +321,28 @@ say(const struct cp *c, const char *fmt, uint64_t a, uint64_t b)
 }
 
 static void
-tell(const struct cp *c, const char *line)
+tell(const struct xr_cp_ring *c, const char *line)
 {
 
 	if (c->hw->log != NULL)
 		c->hw->log(c->hw->arg, line);
 }
 
-static uint32_t rd(const struct cp *c, uint32_t r) { return (c->hw->rd(c->hw->arg, r)); }
-static void wr(const struct cp *c, uint32_t r, uint32_t v) { c->hw->wr(c->hw->arg, r, v); }
-static void wait_us(const struct cp *c, unsigned us) { c->hw->delay_us(c->hw->arg, us); }
+static uint32_t rd(const struct xr_cp_ring *c, uint32_t r) { return (c->hw->rd(c->hw->arg, r)); }
+static void wr(const struct xr_cp_ring *c, uint32_t r, uint32_t v) { c->hw->wr(c->hw->arg, r, v); }
+static void wait_us(const struct xr_cp_ring *c, unsigned us) { c->hw->delay_us(c->hw->arg, us); }
 
 static void
-put(struct cp *c, uint32_t word)
+put(struct xr_cp_ring *c, uint32_t word)
 {
 
-	c->mem[AT_RING / 4 + c->wptr] = word;
+	c->ring[c->wptr / XR_CP_PAGE_WORDS][c->wptr % XR_CP_PAGE_WORDS] = word;
 	c->wptr = (c->wptr + 1) & (RING_WORDS - 1);
 }
 
 /* Run what was put, and wait until the processor has read it all. */
 static bool
-run(struct cp *c, unsigned most_ms)
+run(struct xr_cp_ring *c, unsigned most_ms)
 {
 	unsigned waited;
 
@@ -367,7 +363,7 @@ run(struct cp *c, unsigned most_ms)
 
 /* Run what was put, and wait until the engine has nothing left to do. */
 static bool
-run_to_rest(struct cp *c, unsigned most_ms)
+run_to_rest(struct xr_cp_ring *c, unsigned most_ms)
 {
 	unsigned waited;
 
@@ -387,7 +383,7 @@ run_to_rest(struct cp *c, unsigned most_ms)
 }
 
 static void
-put_all(struct cp *c, const uint32_t *words, size_t n)
+put_all(struct xr_cp_ring *c, const uint32_t *words, size_t n)
 {
 	size_t i;
 
@@ -397,7 +393,7 @@ put_all(struct cp *c, const uint32_t *words, size_t n)
 
 /* What follows sets n registers of a drawing context, from this one on. */
 static void
-put_context(struct cp *c, uint32_t reg, uint32_t n)
+put_context(struct xr_cp_ring *c, uint32_t reg, uint32_t n)
 {
 
 	put(c, PACKET3(P3_SET_CONTEXT_REG, n));
@@ -405,7 +401,7 @@ put_context(struct cp *c, uint32_t reg, uint32_t n)
 }
 
 static void
-put_config(struct cp *c, uint32_t reg, uint32_t n)
+put_config(struct xr_cp_ring *c, uint32_t reg, uint32_t n)
 {
 
 	put(c, PACKET3(P3_SET_CONFIG_REG, n));
@@ -414,7 +410,7 @@ put_config(struct cp *c, uint32_t reg, uint32_t n)
 
 /* The card's caches of this memory are to agree with it. */
 static void
-put_sync(struct cp *c, uint32_t what, uint32_t bytes, uint64_t addr)
+put_sync(struct xr_cp_ring *c, uint32_t what, uint32_t bytes, uint64_t addr)
 {
 
 	put(c, PACKET3(P3_SURFACE_SYNC, 3));
@@ -427,7 +423,7 @@ put_sync(struct cp *c, uint32_t what, uint32_t bytes, uint64_t addr)
 /* What Linux sends once after the start (evergreen_cp_start): the state a
  * context is cleared to, a context cleared to it, and three more. */
 static void
-put_clear_state(struct cp *c)
+put_clear_state(struct xr_cp_ring *c)
 {
 
 	put(c, PACKET3(P3_PREAMBLE_CNTL, 0));
@@ -454,7 +450,7 @@ put_clear_state(struct cp *c)
 /* What Linux 3.8 sent before each of its copies (set_default_state, with a
  * Turks's numbers; set_shaders). */
 static void
-put_copy_state(struct cp *c)
+put_copy_state(struct xr_cp_ring *c)
 {
 
 	put(c, PACKET3(P3_CLEAR_STATE, 0));
@@ -608,7 +604,7 @@ float_of(uint32_t n)
 
 /* A vertex as the shaders take it: a place in the picture, one in the texture. */
 static void
-vertex(struct cp *c, uint32_t where, unsigned i, uint32_t x, uint32_t y,
+vertex(struct xr_cp_ring *c, uint32_t where, unsigned i, uint32_t x, uint32_t y,
     uint32_t s, uint32_t t)
 {
 	volatile uint32_t *v = c->mem + where / 4 + i * 4;
@@ -621,7 +617,7 @@ vertex(struct cp *c, uint32_t where, unsigned i, uint32_t x, uint32_t y,
 
 /* All a drawing reads and writes, as before any. */
 static void
-prepare(struct cp *c, const struct layout *l)
+prepare(struct xr_cp_ring *c, const struct layout *l)
 {
 	uint32_t i, x, y;
 
@@ -660,7 +656,7 @@ prepare(struct cp *c, const struct layout *l)
  * vertices, the drawing itself, and what was drawn out of the card's caches.
  */
 static void
-put_drawing(struct cp *c, const struct layout *l, uint32_t kind,
+put_drawing(struct xr_cp_ring *c, const struct layout *l, uint32_t kind,
     uint32_t vertices, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
 {
 	const uint64_t from = c->base + AT_FROM, to = c->base + AT_TO;
@@ -738,7 +734,7 @@ put_drawing(struct cp *c, const struct layout *l, uint32_t kind,
 /* The memory of the tile where the rectangle begins (in rows: of its first
  * 8x8 pixels), for whoever reads the log to see what the card made of it. */
 static void
-show_tile(const struct cp *c, const struct layout *l)
+show_tile(const struct xr_cp_ring *c, const struct layout *l)
 {
 	const volatile uint32_t *p = c->mem + AT_TO / 4;
 	char line[160];
@@ -765,7 +761,7 @@ show_tile(const struct cp *c, const struct layout *l)
  * those too near the triangle's edges to say, are as they were.
  */
 static bool
-picture_is(const struct cp *c, const struct layout *l, bool triangle,
+picture_is(const struct xr_cp_ring *c, const struct layout *l, bool triangle,
     const char *what)
 {
 	const volatile uint32_t *p = c->mem + AT_TO / 4;
@@ -806,7 +802,7 @@ picture_is(const struct cp *c, const struct layout *l, bool triangle,
 
 /* The texture is as it was, and so is what lies around the two pictures. */
 static bool
-others_kept(const struct cp *c, const struct layout *l)
+others_kept(const struct xr_cp_ring *c, const struct layout *l)
 {
 	static const uint32_t guards[] = { AT_GUARD0, AT_GUARD1,
 	    AT_GUARD1 + GUARD_WORDS * 4, AT_GUARD2 };
@@ -828,7 +824,7 @@ others_kept(const struct cp *c, const struct layout *l)
 }
 
 static void
-load(const struct cp *c, uint32_t at, uint32_t data, const uint8_t *file,
+load(const struct xr_cp_ring *c, uint32_t at, uint32_t data, const uint8_t *file,
     size_t bytes)
 {
 	size_t i;
@@ -841,7 +837,7 @@ load(const struct cp *c, uint32_t at, uint32_t data, const uint8_t *file,
 
 /* Halted, an empty ring, and the registers as they were. */
 static void
-stop(struct cp *c, struct xr_cp_report *rep)
+stop(struct xr_cp_ring *c, struct xr_cp_report *rep)
 {
 	unsigned i;
 
@@ -884,7 +880,7 @@ stop(struct cp *c, struct xr_cp_report *rep)
  * processor and what it feeds, the ring empty, and the command that starts
  * it. */
 static bool
-start(struct cp *c)
+start(struct xr_cp_ring *c)
 {
 
 	wr(c, CP_ME_CNTL, CP_ME_HALT | CP_PFP_HALT);	/* (if it ran) */
@@ -907,13 +903,15 @@ start(struct cp *c)
 	wr(c, CP_RB_RPTR_WR, 0);
 	wr(c, CP_RB_WPTR, 0);
 	c->wptr = 0;
-	wr(c, CP_RB_RPTR_ADDR, (uint32_t)(c->base + AT_NOTES) & 0xfffffffcu);
-	wr(c, CP_RB_RPTR_ADDR_HI, (uint32_t)((c->base + AT_NOTES) >> 32) & 0xff);
-	wr(c, SCRATCH_ADDR, (uint32_t)((c->base + AT_NOTES + 1024) >> 8));
-	wr(c, SCRATCH_UMSK, 0);
+	wr(c, CP_RB_RPTR_ADDR, (uint32_t)c->rptr_at & 0xfffffffcu);
+	wr(c, CP_RB_RPTR_ADDR_HI, (uint32_t)(c->rptr_at >> 32) & 0xff);
+	wr(c, SCRATCH_ADDR, (uint32_t)(c->scratch_at >> 8));
+	/* Whether it copies its read pointer, and the scratch registers it
+	 * writes, out to memory (Linux: "if (rdev->wb.enabled)"). */
+	wr(c, SCRATCH_UMSK, c->notes ? 0xff : 0);
 	wait_us(c, 1000);
-	wr(c, CP_RB_CNTL, RING_CNTL | RB_NO_UPDATE);
-	wr(c, CP_RB_BASE, (uint32_t)((c->base + AT_RING) >> 8));
+	wr(c, CP_RB_CNTL, c->notes ? RING_CNTL : RING_CNTL | RB_NO_UPDATE);
+	wr(c, CP_RB_BASE, (uint32_t)(c->ring_at >> 8));
 	wr(c, CP_DEBUG, (1u << 27) | (1u << 28));
 	put(c, PACKET3(P3_ME_INITIALIZE, 5));
 	put(c, 1);
@@ -938,7 +936,7 @@ start(struct cp *c)
 
 /* One register, as Linux tries a ring. */
 static bool
-word(struct cp *c, uint32_t *took_us)
+word(struct xr_cp_ring *c, uint32_t *took_us)
 {
 	uint64_t t0;
 	uint32_t i, got;
@@ -968,7 +966,7 @@ word(struct cp *c, uint32_t *took_us)
 
 /* Write a register by hand, and log what it was, and what it is now. */
 static void
-set(const struct cp *c, uint32_t reg, uint32_t val)
+set(const struct xr_cp_ring *c, uint32_t reg, uint32_t val)
 {
 	char line[160];
 	uint32_t was = rd(c, reg);
@@ -1030,7 +1028,7 @@ backend_map(uint32_t pipes, uint32_t backends, uint32_t all_backends,
  * only for numbers it keeps (memory banks, shader pipes) is not read.
  */
 static void
-setup_once(struct cp *c)
+setup_once(struct xr_cp_ring *c)
 {
 	const uint32_t gprs = TURKS_GPRS - 4 * 2;
 	const uint32_t ps_threads = 128;
@@ -1122,13 +1120,21 @@ setup_once(struct cp *c)
  * that hangs is not tried in another layout.
  */
 static bool
-drawings(struct cp *c, struct xr_cp_report *rep)
+drawings(struct xr_cp_ring *c, struct xr_cp_report *rep)
 {
-	/* What Linux would have set by hand, and one more it sets (0xa020). */
+	/*
+	 * What Linux would have set by hand, and one more it sets (0xa020).
+	 * Then, only read here, what the try of the page table (xr_gart.c)
+	 * needs to be as it expects: where video memory is, the system
+	 * aperture (first page, last page, default), and the page table's
+	 * controls (L2, context 0, the first MD and MB L1 TLB).
+	 */
 	static const uint32_t found[] = { GB_ADDR_CONFIG, GB_BACKEND_MAP,
 	    CC_RB_BACKEND_DISABLE, SX_EXPORT_BUFFER_SIZES, PA_SC_FIFO_SIZE,
 	    SQ_MS_FIFO_SIZES, SPI_CONFIG_CNTL_1, VGT_CACHE_INVALIDATION,
-	    SX_DEBUG_1, 0xa020, TA_CNTL_AUX, SQ_CONFIG, GRBM_GFX_INDEX };
+	    SX_DEBUG_1, 0xa020, TA_CNTL_AUX, SQ_CONFIG, GRBM_GFX_INDEX,
+	    0x2024, 0x2034, 0x2038, 0x203c, 0x1400, 0x1410, 0x1414, 0x2654,
+	    0x2234 };
 	const struct xr_engine_hw *hw = c->hw;
 	const struct layout *l;
 	uint64_t t0;
@@ -1202,11 +1208,91 @@ failed:
 	return (false);
 }
 
+/*
+ * What xr_gart.c uses of the above (xr_cp_ring.h).
+ */
+bool
+xr_cp_fw_ok(const struct xr_cp_fw *fw)
+{
+
+	return (fw != NULL && fw->pfp != NULL && fw->me != NULL &&
+	    fw->pfp_size == XR_CP_PFP_BYTES && fw->me_size == XR_CP_ME_BYTES);
+}
+
+void
+xr_cp_keep(struct xr_cp_ring *c)
+{
+	unsigned i;
+
+	for (i = 0; i < KEPT; i++)
+		c->was[i] = rd(c, kept[i]);
+}
+
+/* Its programs, with both processors halted. */
+void
+xr_cp_load(struct xr_cp_ring *c, const struct xr_cp_fw *fw)
+{
+
+	wr(c, CP_ME_CNTL, CP_ME_HALT | CP_PFP_HALT);
+	wr(c, SCRATCH_UMSK, 0);
+	wr(c, CP_RB_CNTL, RB_NO_UPDATE | (15u << 8) | 3u);
+	load(c, CP_PFP_UCODE_ADDR, CP_PFP_UCODE_DATA, fw->pfp, fw->pfp_size);
+	wr(c, CP_PFP_UCODE_ADDR, 0);
+	load(c, CP_ME_RAM_WADDR, CP_ME_RAM_DATA, fw->me, fw->me_size);
+	wr(c, CP_PFP_UCODE_ADDR, 0);
+	wr(c, CP_ME_RAM_WADDR, 0);
+	wr(c, CP_ME_RAM_RADDR, 0);
+	say(c, "programs loaded: control 0x%llx, status 0x%llx",
+	    rd(c, CP_ME_CNTL), rd(c, GRBM_STATUS));
+}
+
+bool
+xr_cp_start(struct xr_cp_ring *c)
+{
+
+	return (start(c));
+}
+
+bool
+xr_cp_word(struct xr_cp_ring *c, uint32_t *took_us)
+{
+
+	return (word(c, took_us));
+}
+
+/* n commands that do nothing, of two words each. */
+void
+xr_cp_put_nothing(struct xr_cp_ring *c, unsigned n)
+{
+
+	while (n-- != 0) {
+		put(c, PACKET3(P3_NOP, 0));
+		put(c, 0);
+	}
+}
+
+bool
+xr_cp_run(struct xr_cp_ring *c, unsigned most_ms)
+{
+
+	return (run(c, most_ms));
+}
+
+bool
+xr_cp_stop(struct xr_cp_ring *c)
+{
+	struct xr_cp_report rep;
+
+	memset(&rep, 0, sizeof(rep));
+	stop(c, &rep);
+	return (rep.restored);
+}
+
 int
 xr_cp_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
     struct xr_cp_report *rep)
 {
-	struct cp c;
+	struct xr_cp_ring c;
 	uint64_t vram_first, vram_last;
 	uint32_t i, loc, us;
 
@@ -1224,8 +1310,7 @@ xr_cp_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 		say(&c, "the card is off or was never set up", 0, 0);
 		return (ENODEV);
 	}
-	if (fw == NULL || fw->pfp == NULL || fw->me == NULL ||
-	    fw->pfp_size != XR_CP_PFP_BYTES || fw->me_size != XR_CP_ME_BYTES) {
+	if (!xr_cp_fw_ok(fw)) {
 		say(&c, "its programs aren't the two files they should be"
 		    " (%llu and %llu bytes)", fw != NULL ? fw->pfp_size : 0,
 		    fw != NULL ? fw->me_size : 0);
@@ -1244,14 +1329,18 @@ xr_cp_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 		    rd(&c, VM_CONTEXT1_CNTL));
 		return (ENODEV);
 	}
-	for (i = 0; i < KEPT; i++)
-		c.was[i] = rd(&c, kept[i]);
+	xr_cp_keep(&c);
 	say(&c, "checks passed; processor control 0x%llx, card status 0x%llx",
 	    rd(&c, CP_ME_CNTL), rd(&c, GRBM_STATUS));
 	say(&c, "  its ring was: control 0x%llx, at 0x%llx00", c.was[12],
 	    c.was[10]);
 	c.mem = (volatile uint32_t *)(void *)((uint8_t *)hw->vram + hw->scratch);
 	c.base = vram_first + hw->scratch;
+	for (i = 0; i < XR_CP_RING_PAGES; i++)
+		c.ring[i] = c.mem + AT_RING / 4 + i * XR_CP_PAGE_WORDS;
+	c.ring_at = c.base + AT_RING;
+	c.rptr_at = c.base + AT_NOTES;
+	c.scratch_at = c.base + AT_NOTES + 1024;
 	for (i = 0; i < RING_WORDS; i++)
 		c.mem[AT_RING / 4 + i] = PACKET3(P3_NOP, 0x3fff);
 	for (i = 0; i < 64; i++)
@@ -1262,19 +1351,8 @@ xr_cp_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 		return (ENODEV);
 	}
 
-	/* Its programs, with both processors halted. */
 	rep->reached = XR_CP_LOAD;
-	wr(&c, CP_ME_CNTL, CP_ME_HALT | CP_PFP_HALT);
-	wr(&c, SCRATCH_UMSK, 0);
-	wr(&c, CP_RB_CNTL, RB_NO_UPDATE | (15u << 8) | 3u);
-	load(&c, CP_PFP_UCODE_ADDR, CP_PFP_UCODE_DATA, fw->pfp, fw->pfp_size);
-	wr(&c, CP_PFP_UCODE_ADDR, 0);
-	load(&c, CP_ME_RAM_WADDR, CP_ME_RAM_DATA, fw->me, fw->me_size);
-	wr(&c, CP_PFP_UCODE_ADDR, 0);
-	wr(&c, CP_ME_RAM_WADDR, 0);
-	wr(&c, CP_ME_RAM_RADDR, 0);
-	say(&c, "programs loaded: control 0x%llx, status 0x%llx",
-	    rd(&c, CP_ME_CNTL), rd(&c, GRBM_STATUS));
+	xr_cp_load(&c, fw);
 
 	/* Start. */
 	rep->reached = XR_CP_START;
