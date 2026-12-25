@@ -341,7 +341,7 @@ xi_crash(void *arg)
 }
 
 /*
- * The text console on a picture of ours (hw.xdrm.fbcon=1): vt first, so that
+ * The text console on a picture of ours (unless hw.xdrm.fbcon=0): vt first, so that
  * there is something to see when the screen changes to it.
  */
 static void

@@ -15,6 +15,8 @@ cd /xdrm
 export LD_LIBRARY_PATH=/xdrm
 
 step efifb "$(sysctl -n machdep.efi_arch 2>/dev/null)"
+# First with the console left on the firmware's picture.
+kenv hw.xdrm.fbcon=0 >/dev/null
 kldload ./xdrm.ko && step load-xdrm ok || step FAIL load-xdrm
 kldload ./xdrm_fb.ko && step load-xdrm_fb ok || step FAIL load-xdrm_fb
 dmesg | grep -E '^xdrm' | tail -5
@@ -40,8 +42,8 @@ kldunload xdrm && step unload-xdrm ok || step FAIL unload-xdrm
 ls /dev/dri 2>/dev/null; echo "(dev/dri after unload)"
 dmesg | grep -q 'Replacing driver "efifb"' && step FAIL console-moved-unasked || step console-off ok
 
-# The console through the driver (hw.xdrm.fbcon), off until now.
-kenv hw.xdrm.fbcon=1 >/dev/null
+# The console through the driver, as it is when nobody says otherwise.
+kenv -u hw.xdrm.fbcon >/dev/null
 kldload ./xdrm.ko && kldload ./xdrm_fb.ko || step FAIL fbcon-load
 dmesg | grep -q 'Replacing driver "efifb" with new "fb"' && step fbcon ok || step FAIL fbcon
 echo "XDRM: this line is drawn through the driver" > /dev/ttyv0

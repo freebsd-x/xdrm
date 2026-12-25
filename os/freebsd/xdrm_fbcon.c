@@ -11,8 +11,8 @@
  * had it gives it up on a window switch (xdrm_driver.master_changed). Only
  * after a crash is there no program left to do that: then the driver is asked.
  *
- * Off unless hw.xdrm.fbcon=1 (loader.conf, or kenv before loading): without
- * it nothing here runs and the console stays where the firmware put it.
+ * hw.xdrm.fbcon=0 (loader.conf, or kenv before loading) turns it off: then
+ * nothing here runs and the console stays where the firmware put it.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -55,7 +55,7 @@ fbcon_enter(void *priv)
 bool
 xdrm_fbcon_wanted(void)
 {
-	int on = 0;
+	int on = 1;
 
 	TUNABLE_INT_FETCH("hw.xdrm.fbcon", &on);
 	return (on != 0);
