@@ -30,6 +30,7 @@
 #include "xdrm_fbdrv.h"
 
 static struct xdrm_device *fb_dev;
+static struct xdrm_fbcon *fb_con;
 static void *fb_map;
 static uint64_t fb_map_size;
 
@@ -75,6 +76,7 @@ static int
 xdrm_fb_load(void)
 {
 	struct xdrm_fb_scanout so;
+	struct xdrm_fbcon_picture pic;
 	const char *native;
 	int error;
 
@@ -108,20 +110,39 @@ xdrm_fb_load(void)
 	}
 	printf("xdrm_fb: %ux%u, %u bpp, stride %u, at 0x%jx\n", so.width,
 	    so.height, so.bpp, so.stride, (uintmax_t)so.paddr);
+	/*
+	 * This driver has only the firmware's picture, so the console draws
+	 * where it did before, but through the driver, as with the others.
+	 */
+	memset(&pic, 0, sizeof(pic));
+	pic.vaddr = so.vaddr;
+	pic.width = so.width;
+	pic.height = so.height;
+	pic.stride = so.stride;
+	pic.bpp = so.bpp;
+	pic.rmask = so.rmask;
+	pic.gmask = so.gmask;
+	pic.bmask = so.bmask;
+	fb_con = xdrm_fbcon_attach(&pic);
 	return (0);
 }
 
 static int
 xdrm_fb_unload(void)
 {
+	bool unmap;
+
 	if (fb_dev == NULL)
 		return (0);
 	if (!xdrm_device_retire(fb_dev))
 		return (EBUSY);
+	unmap = xdrm_fbcon_detach(fb_con);
+	fb_con = NULL;
 	xdrm_device_unregister(fb_dev);
 	xdrm_device_free(fb_dev);
 	fb_dev = NULL;
-	pmap_unmapdev(fb_map, fb_map_size);
+	if (unmap)
+		pmap_unmapdev(fb_map, fb_map_size);
 	fb_map = NULL;
 	return (0);
 }

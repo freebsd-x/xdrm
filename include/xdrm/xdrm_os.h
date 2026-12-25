@@ -47,6 +47,25 @@ extern "C" {
  */
 void xdrm_console_restore(void *arg);
 const char *xdrm_native_driver(void);
+
+/*
+ * FreeBSD (os/freebsd/xdrm_fbcon.c): the text console drawn into a picture
+ * of the driver's instead of the firmware's. The picture stays mapped until
+ * the console is detached.
+ */
+struct xdrm_fbcon;
+struct xdrm_fbcon_picture {
+	void *vaddr;
+	uint32_t width, height;
+	uint32_t stride;		/* bytes per line */
+	uint32_t bpp;			/* 16, 24 or 32 */
+	uint32_t rmask, gmask, bmask;
+};
+bool xdrm_fbcon_wanted(void);		/* hw.xdrm.fbcon */
+/* NULL: switched off (hw.xdrm.fbcon), or the console stays where it is. */
+struct xdrm_fbcon *xdrm_fbcon_attach(const struct xdrm_fbcon_picture *pic);
+/* False: the picture must stay mapped for good. NULL is fine. */
+bool xdrm_fbcon_detach(struct xdrm_fbcon *con);
 #endif
 
 /* Memory. May sleep; returns zeroed memory or NULL. */

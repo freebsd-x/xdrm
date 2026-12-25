@@ -38,7 +38,47 @@ sleep 5
 kldunload xdrm_fb && step unload-xdrm_fb ok || step FAIL unload-xdrm_fb
 kldunload xdrm && step unload-xdrm ok || step FAIL unload-xdrm
 ls /dev/dri 2>/dev/null; echo "(dev/dri after unload)"
-dmesg | tail -15
-step end
+dmesg | grep -q 'Replacing driver "efifb"' && step FAIL console-moved-unasked || step console-off ok
+
+# The console through the driver (hw.xdrm.fbcon), off until now.
+kenv hw.xdrm.fbcon=1 >/dev/null
+kldload ./xdrm.ko && kldload ./xdrm_fb.ko || step FAIL fbcon-load
+dmesg | grep -q 'Replacing driver "efifb" with new "fb"' && step fbcon ok || step FAIL fbcon
+echo "XDRM: this line is drawn through the driver" > /dev/ttyv0
+step wait: fbcon
+sleep 4
+# Between the text windows, and there and back while a program has the screen.
+i=0
+while [ $i -lt 50 ]; do
+	vidcontrol -s 2 < /dev/ttyv0 && vidcontrol -s 1 < /dev/ttyv0 || break
+	i=$((i + 1))
+done
+[ $i -eq 50 ] && step fbcon-switch ok || step FAIL "fbcon-switch after $i"
+./xdrm_try /dev/dri/card0 --show 3 >/dev/null && step fbcon-show ok || step FAIL fbcon-show
+step wait: fbcon-after
+sleep 4
+# There and back, a few times: vt must find the firmware's picture again.
+i=0
+while [ $i -lt 10 ]; do
+	kldunload xdrm_fb && kldload ./xdrm_fb.ko || break
+	i=$((i + 1))
+done
+[ $i -eq 10 ] && step fbcon-reload ok || step FAIL "fbcon-reload after $i"
+kldunload xdrm_fb && kldunload xdrm && step fbcon-unload ok || step FAIL fbcon-unload
+echo "XDRM: and this one without it" > /dev/ttyv0
+step wait: fbcon-gone
+sleep 4
+dmesg | grep -E '^(VT|xdrm)' | tail -8
+
+# Last, a crash on purpose while a program has the screen: its message must
+# be readable on the screen. The host ends the machine.
+kldload ./xdrm.ko && kldload ./xdrm_fb.ko || step FAIL crash-load
+sysctl debug.debugger_on_panic=0 kern.panic_reboot_wait_time=60 >/dev/null 2>&1
 sync
+step end
+./xdrm_try /dev/dri/card0 --show 30 >/dev/null &
+sleep 3
+step crash
+sysctl debug.kdb.panic=1
+step FAIL no-crash
 poweroff

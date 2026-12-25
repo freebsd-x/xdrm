@@ -1,7 +1,8 @@
 #!/bin/sh
 # Run the xdrm VM test (root: bhyve). A fresh copy of the 15.1 image boots
 # with a UEFI framebuffer; the guest loads xdrm + xdrm_fb, shows the test
-# pattern, unloads and powers off. Serial log + screenshots land in
+# pattern, unloads, does it again with the console drawn through the driver
+# (hw.xdrm.fbcon), and crashes on purpose. Serial log + screenshots land in
 # $VM/run/. Needs: pkg install edk2-bhyve. Takes about 2 minutes.
 #   sudo sh kernel/xdrm/vmtest/run.sh
 # "run.sh desktop" boots the whole FreeBSD-X desktop on xdrm_fb instead (after
@@ -89,7 +90,15 @@ elif wait_for begin 240; then
         sleep 2; snap 3-pattern-later
     fi
     wait_for show-done 60 && { sleep 2; snap 4-after; }
-    wait_for end 120
+    wait_for "wait: fbcon" 60 && { sleep 2; snap 5-fbcon; }
+    wait_for "wait: fbcon-after" 90 && { sleep 2; snap 6-fbcon-after; }
+    wait_for "wait: fbcon-gone" 60 && { sleep 2; snap 7-fbcon-gone; }
+    if wait_for crash 60; then
+        sleep 5; snap 8-crash
+        grep -q "^panic: kdb_sysctl_panic\|panic: " "$OUT/serial.log" &&
+            echo "   crashed, as asked" || echo "   no crash in the log"
+        kill $BHYVE 2>/dev/null
+    fi
 else
     echo "guest never reached the test script"; snap 0-stuck
 fi

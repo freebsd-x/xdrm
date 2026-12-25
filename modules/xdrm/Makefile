@@ -4,7 +4,7 @@ X=	${.CURDIR}/../..
 
 KMOD=	xdrm
 SRCS=	xdrm_mode.c xdrm_edid.c xdrm_dp.c xdrm_fb.c xdrm_gem.c xdrm_sync.c xdrm_vblank.c xdrm_atomic.c \
-	xdrm_ioctl.c xdrm_freebsd.c xdrm_console.c opt_syscons.h opt_splash.h opt_teken.h
+	xdrm_ioctl.c xdrm_freebsd.c xdrm_console.c xdrm_fbcon.c opt_syscons.h opt_splash.h opt_teken.h
 
 CFLAGS+= -I${X}/include -I${X}/contrib -I${X}/core -I${X}/compat
 
