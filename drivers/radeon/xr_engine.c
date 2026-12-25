@@ -193,11 +193,18 @@ stop(struct engine *e, struct xr_engine_report *rep)
 		    ~DMA_RB_ENABLE : ~0u));
 	rep->restored = true;
 	for (i = 0; i < sizeof(kept) / sizeof(kept[0]); i++)
-		if (kept[i] != DMA_RB_CNTL && rd(e, kept[i]) != e->was[i])
+		if (kept[i] != DMA_RB_CNTL && rd(e, kept[i]) != e->was[i]) {
+			say(e, "register 0x%llx reads 0x%llx,", kept[i],
+			    rd(e, kept[i]));
+			say(e, "  not 0x%llx as before", e->was[i], 0);
 			rep->restored = false;
+		}
 	if ((rd(e, DMA_RB_CNTL) & DMA_RB_ENABLE) != 0 ||
-	    (rd(e, DMA_STATUS) & DMA_IDLE) == 0)
+	    (rd(e, DMA_STATUS) & DMA_IDLE) == 0) {
+		say(e, "still on or busy: control 0x%llx, status 0x%llx",
+		    rd(e, DMA_RB_CNTL), rd(e, DMA_STATUS));
 		rep->restored = false;
+	}
 	say(e, rep->restored ? "stopped; its registers are as they were" :
 	    "stopped, but its registers are NOT as they were", 0, 0);
 }
