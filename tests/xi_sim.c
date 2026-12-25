@@ -839,7 +839,9 @@ sim_wr64(void *arg, uint32_t reg, uint64_t val)
 	catch_up();
 	writes++;
 	if (reg < 0x800000 || reg >= 0x1000000 || pfn >= NPTES ||
-	    !(val & 1) || (pfn < 0x10000000 / 4096 &&
+	    /* (only the console's picture is ever taken out) */
+	    (!(val & 1) && (val != 0 || pfn < 0x2c0c0000 / 4096 ||
+	    pfn >= (0x2c0c0000 + 0x03000000) / 4096)) || (pfn < 0x10000000 / 4096 &&
 	    /* (the firmware's own back: as it wrote them) */
 	    !(pfn >= FW_SURF / 4096 && pfn < FW_SURF / 4096 + FW_PAGES &&
 	    val == fw_pte()))) {
@@ -1007,6 +1009,7 @@ const char *sim_log_line(void) { return (last_log); }
 
 uint32_t sim_surface(void) { catch_up(); return (shown.surf); }
 uint32_t sim_reg(uint32_t reg) { return (regs[reg / 4]); }
+uint64_t sim_pte(uint32_t addr) { return (ptes[addr / 4096]); }
 void sim_set_reg(uint32_t reg, uint32_t val) { regs[reg / 4] = val; }
 void sim_set_ggtt_size(uint64_t bytes) { ggtt_size = bytes; }
 void sim_set_hw_cursor(bool on) { hw_cursor = on; }

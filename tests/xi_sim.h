@@ -32,6 +32,7 @@ bool sim_core_on(void);
 int sim_cdclk_level(void);	/* the voltage pcode was told; -1 none since reset */
 int sim_create(const char **why);	/* xi_create, for xdrm_test_open() */
 uint32_t sim_reg(uint32_t reg);
+uint64_t sim_pte(uint32_t addr);	/* the GGTT's entry */
 void sim_set_reg(uint32_t reg, uint32_t val);
 void sim_set_ggtt_size(uint64_t bytes);
 /* The panel's light: PWM duty out of SIM_LIGHT_MAX, 0 when dark. */

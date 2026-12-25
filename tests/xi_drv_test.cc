@@ -1315,6 +1315,58 @@ TEST_F(Console, AProgramKeepsTheScreen) {
     EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
 }
 
+// Its memory is the system's again: the display must have no way to it.
+TEST_F(Console, NothingLeftPointingAtItsMemory) {
+    auto mapped = [] {
+        unsigned n = 0;
+        for (uint32_t at = 0x2c0c0000; at < 0x2c0c0000 + 0x03000000; at += 4096)
+            n += sim_pte(at) & 1;
+        return n;
+    };
+    make();
+    EXPECT_EQ((con.stride * con.height + 4095) / 4096, mapped());
+    xi_console_free(xdrm_test_device(), false);
+    con = {};
+    frames(1);
+    EXPECT_EQ(0u, mapped());
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+    suspendAndResume();
+    EXPECT_EQ(0u, mapped()) << "nor after a resume";
+}
+
+// The desktop's start and end: it keeps what GETCRTC says and sets that again
+// before it goes. The console's picture is no framebuffer: none is said, and
+// putting that back is no error.
+TEST_F(Console, WhatADesktopFoundCanBePutBack) {
+    make();
+    auto putBack = [&](drmModeCrtc* was) {
+        return drmModeSetCrtc(fd, crtc, was->buffer_id, was->x, was->y, was->mode_valid ? &conn : nullptr,
+                              was->mode_valid ? 1 : 0, was->mode_valid ? &was->mode : nullptr);
+    };
+    for (int round = 0; round < 3; round++) {
+        drmModeCrtc* was = drmModeGetCrtc(fd, crtc);
+        ASSERT_NE(nullptr, was);
+        EXPECT_EQ(0u, was->buffer_id) << round;
+        Dumb d = screenful(0x55);
+        ASSERT_EQ(0, on(d));
+        frames(1);
+        ASSERT_EQ(0x55u, sim_pixel(0, 0));
+        EXPECT_EQ(0, putBack(was)) << round << ": " << strerror(errno) << ", mode " << was->mode_valid;
+        frames(1);
+        expectConsole(0xc0c0c0);
+        drmModeFreeCrtc(was);
+        ASSERT_EQ(0, drmModeRmFB(fd, d.fb));
+        // Another way round: the picture goes first, as when a desktop crashes.
+        if (round == 1) {
+            Dumb e = screenful(0x66);
+            ASSERT_EQ(0, on(e));
+            ASSERT_EQ(0, drmModeRmFB(fd, e.fb));
+            frames(1);
+            expectConsole(0xc0c0c0);
+        }
+    }
+}
+
 // The firmware's half-size picture was scaled up: ours is the panel's size, and
 // the scaling is as it was once the console's picture is gone.
 TEST_F(Console, FullSizeWhereTheFirmwaresWasScaled) {

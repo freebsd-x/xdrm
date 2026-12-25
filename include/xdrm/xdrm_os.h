@@ -74,6 +74,7 @@ bool xdrm_fbcon_wanted(void);		/* hw.xdrm.fbcon */
 struct xdrm_fbcon *xdrm_fbcon_attach(const struct xdrm_fbcon_picture *pic);
 /* False: the picture must stay mapped for good. NULL is fine. */
 bool xdrm_fbcon_detach(struct xdrm_fbcon *con);
+bool xdrm_fbcon_kept(void);		/* one could not be: xdrm.ko stays */
 #endif
 
 /* Memory. May sleep; returns zeroed memory or NULL. */

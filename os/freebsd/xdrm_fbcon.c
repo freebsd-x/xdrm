@@ -107,6 +107,16 @@ xdrm_fbcon_attach(const struct xdrm_fbcon_picture *pic)
 	return (con);
 }
 
+/* vt kept one of ours: its fb_info is this module's, so it stays loaded. */
+static bool kept;
+
+bool
+xdrm_fbcon_kept(void)
+{
+
+	return (kept);
+}
+
 /*
  * vt has the firmware's picture again. False: it would not let go (another
  * driver took the console over from this one), and the picture must stay
@@ -121,7 +131,8 @@ xdrm_fbcon_detach(struct xdrm_fbcon *con)
 		return (true);
 	error = vt_fb_detach(&con->info);
 	if (error != 0) {
-		con->info.enter = NULL;		/* this code may go away */
+		con->info.enter = NULL;		/* the driver may go away */
+		kept = true;
 		printf("xdrm: the console kept the driver's picture "
 		    "(error %d)\n", error);
 		return (false);

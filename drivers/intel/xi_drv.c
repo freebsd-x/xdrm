@@ -260,6 +260,19 @@ con_map(struct xi *x)
 	(void)rd(x, XI_GFX_FLSH);
 }
 
+/* Before its memory is given back: the display must not find it there. */
+static void
+con_unmap(struct xi *x)
+{
+	size_t i;
+
+	for (i = 0; i < x->con.pages; i++)
+		x->hw.wr64(x->hw.arg, XI_GGTT_PTE(CON_BASE + (uint32_t)i * 4096),
+		    0);
+	wr(x, XI_GFX_FLSH, 1);
+	(void)rd(x, XI_GFX_FLSH);
+}
+
 /* ...and the firmware's, for the console without one. */
 static void
 fw_ptes_take(struct xi *x)
@@ -1412,7 +1425,10 @@ plane_firmware(struct xi *x)
 	wr(x, XI_PLANE_SURF(pipe), x->fw.surf);
 }
 
-/* ...and on the console's own: linear XRGB8888, the size of the panel. */
+/*
+ * ...and on the console's own: linear XRGB8888, the size of the panel. (The
+ * format is the firmware's: xi_takeover_blocker takes only 8888.)
+ */
 static void
 plane_console(struct xi *x)
 {
@@ -1517,8 +1533,10 @@ xi_console_free(struct xdrm_device *dev, bool keep)
 
 	xi_console_use(dev, false);
 	xdrm_lock_lock(dev->lock);
-	if (x->con.mem != NULL && !keep)
+	if (x->con.mem != NULL && !keep) {
+		con_unmap(x);
 		xdrm_mem_free(x->con.mem);
+	}
 	x->con.mem = NULL;
 	x->con.pages = 0;
 	xdrm_lock_unlock(dev->lock);
@@ -1528,7 +1546,9 @@ xi_console_free(struct xdrm_device *dev, bool keep)
  * show_console, for when nothing else runs. What that does by waiting or by
  * asking the panel is left out: it is harmless without, as the driver does
  * not come back from here. The panel is not told that self refresh is over:
- * it shows what the link brings it once the display sends frames again.
+ * it shows what the link brings it once the display sends frames again. Nor
+ * is there scaling to undo: only the firmware's picture is ever scaled, and
+ * the program's (x->showing) has ended that.
  */
 void
 xi_console_crash(struct xdrm_device *dev)

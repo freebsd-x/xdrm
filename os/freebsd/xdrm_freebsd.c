@@ -871,7 +871,8 @@ xdrm_modevent(module_t mod, int type, void *data)
 		return (0);
 	case MOD_QUIESCE:
 	case MOD_UNLOAD:
-		return (atomic_load_int(&nfds) != 0 ? EBUSY : 0);
+		return (atomic_load_int(&nfds) != 0 || xdrm_fbcon_kept() ?
+		    EBUSY : 0);
 	default:
 		return (EOPNOTSUPP);
 	}
