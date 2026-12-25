@@ -48,11 +48,14 @@ echo "XDRM: this line is drawn through the driver" > /dev/ttyv0
 step wait: fbcon
 sleep 4
 # Between the text windows, and there and back while a program has the screen.
+# (vt switches only to a window someone has open; no getty runs yet.)
+exec 3<> /dev/ttyv1
 i=0
 while [ $i -lt 50 ]; do
 	vidcontrol -s 2 < /dev/ttyv0 && vidcontrol -s 1 < /dev/ttyv0 || break
 	i=$((i + 1))
 done
+exec 3>&-
 [ $i -eq 50 ] && step fbcon-switch ok || step FAIL "fbcon-switch after $i"
 ./xdrm_try /dev/dri/card0 --show 3 >/dev/null && step fbcon-show ok || step FAIL fbcon-show
 step wait: fbcon-after
