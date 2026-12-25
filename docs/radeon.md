@@ -118,7 +118,36 @@ software on it whatever the kernel driver does.
    processor was halted as the firmware leaves it (control 0x14000000), took
    its programs and its ring from video memory, and wrote the register in
    63 us; halted again, its other registers and the display's read as
-   before. Next (the roadmap's item 17): buffers and the page table,
+   before.
+
+7. **A rectangle and a triangle** (written, passes on the simulated card;
+   not run on the iMac yet): the same try goes on after the register write.
+   It sends the state a drawing begins with, two small shaders, a 256x256
+   texture and a picture to draw in (all in the scratch part of video
+   memory), draws one rectangle and one triangle from the texture, and
+   checks every pixel. Pictures are tried in rows first (what the CPU
+   reads), then in the card's tiles in two orders. If nothing is drawn or
+   the engine hangs, the processor is started again and the 3D engine's
+   part of Linux's one-time set-up (`evergreen_gpu_init`: about 40
+   registers in 0x8000-0x9fff and 0x28000-0x28fff, saved first and put
+   back) is written for a second attempt; nothing of the display, the
+   memory controller or the bus is written. What the run says: whether the
+   card draws without that set-up or with it, and in which layout. The
+   sequence and its tables follow Linux 3.8's copy with this engine
+   (`r600_blit_kms.c`, `evergreen_blit_shaders.c`, MIT). Run as step 6.
+
+8. **The page table** (written, passes on the simulated card; not in the
+   module yet): `drivers/radeon/xr_gart.c`. The card reaches the system's
+   memory only through its own page table. The try builds one in the
+   scratch part of video memory for 16 MB placed after video memory, turns
+   it on as Linux's `evergreen_pcie_gart_enable` does, runs the command
+   processor with its ring in the system's memory, has it write a page of
+   that memory (its read pointer and the spare register, copied out), and
+   turns everything off and back. It writes none of the memory controller's
+   program: where the system aperture as found does not cover video memory
+   it refuses, with nothing written (step 7's run logs those registers, so
+   we know before trying). The pages must come from the kernel (bus_dma,
+   below 2^40, bus mastering on): that glue is the next piece. After it:
    commands from programs, interrupts.
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
