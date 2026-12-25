@@ -53,6 +53,9 @@ struct xr_gart_report {
 	/* What it says of accesses it refused, read at the end (0 if it never
 	 * came to that): see xr_gart.c for how sure the two registers are. */
 	uint32_t fault_status, fault_addr;
+	/* The firmware had left the system aperture unset: the try set it to
+	 * video memory for its time, and put it back. */
+	bool set_aperture;
 };
 
 /*

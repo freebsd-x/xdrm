@@ -75,6 +75,7 @@ struct Card {
     uint64_t valid_bit = 1ull << 0, readable_bit = 1ull << 5, writeable_bit = 1ull << 6;   // of an entry
     uint32_t stuck = 0;              // a register that takes one write and no more
     bool stuck_now = false;
+    uint32_t deaf = 0;               // a register that takes no write at all
 
     Card() {
         reg[0x5428] = 512;
@@ -91,10 +92,12 @@ struct Card {
         reg[0x9058] = 0x00000020;
         reg[0x8cf0] = 0x00001234;
         reg[0x28c58] = 0x0000000e;
-        reg[0x2034] = 0;             // the system aperture: video memory
-        reg[0x2038] = ((512u << 20) - 1) >> 12;
-        reg[0x2654] = reg[0x2658] = reg[0x265c] = 0x00168000;   // (anything: to see them put back)
-        reg[0x1400] = 0x0001c002;
+        // The memory controller as the firmware of the iMac leaves it: the system
+        // aperture never set, every L1 TLB off.
+        reg[0x2034] = reg[0x2038] = reg[0x203c] = 0;
+        reg[0x2654] = reg[0x2658] = reg[0x265c] = 0x01560000;
+        reg[0x2234] = reg[0x2238] = reg[0x223c] = reg[0x2240] = 0x01568000;
+        reg[0x1400] = 0x0005c002;
     }
     // --- The page table. ---
     static constexpr uint32_t kTlb[7] = {0x2654, 0x2658, 0x265c, 0x2234, 0x2238, 0x223c, 0x2240};
@@ -106,13 +109,15 @@ struct Card {
         return true;
     }
     // Video memory is reached as the firmware had it: no control says otherwise, or
-    // all that are on leave the system aperture alone and that covers video memory.
+    // all that are on leave the system aperture alone and that covers the video
+    // memory the card has. Looked at after every register write, whichever.
     bool fbReached() const {
         const uint64_t lo = static_cast<uint64_t>(regOr0(0x2034)) << 12, hi = static_cast<uint64_t>(regOr0(0x2038)) << 12 | 0xfff;
+        const uint64_t last = first + std::min<uint64_t>(512, regOr0(0x5428)) * (1ull << 20) - 1;
         for (uint32_t r : kTlb) {
             const uint32_t v = regOr0(r);
             if (!(v & 1)) continue;
-            if ((v & 0x18) != 0x18 || lo > first || hi < first + (512ull << 20) - 1) return false;
+            if ((v & 0x18) != 0x18 || lo > first || hi < last) return false;
         }
         return true;
     }
@@ -313,6 +318,7 @@ struct Card {
         written.insert(r);
         clock += 1000;
         if (r == stuck) { if (stuck_now) return; stuck_now = true; }
+        if (r != 0 && r == deaf) return;
         switch (r) {
         case 0x1470:                 // forget what you remember of the table
             if ((v & 0xf) == 1) { remembered = tableNow(); reg[r] = forget_fails ? 2u << 4 : 1u << 4; }

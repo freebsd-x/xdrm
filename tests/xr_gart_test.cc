@@ -24,8 +24,10 @@ constexpr uint64_t kPte = 0x67;      // valid, system, snooped, readable, writea
 
 // Every register the try may write: the table's and its caches', the request
 // to forget the table, and the processor's (as xr_cp_test has them). Nothing
-// of the display, nor of where video memory is or how the CPU reaches it.
-bool allowed(uint32_t r) {
+// of the display, nor of where video memory is or how the CPU reaches it. The
+// three of the system aperture only where the firmware never set it.
+bool allowed(uint32_t r, bool aperture) {
+    if (r == 0x2034 || r == 0x2038 || r == 0x203c) return aperture;
     static const std::set<uint32_t> table = {0x1400, 0x1404, 0x1408, 0x1410, 0x1414, 0x1470, 0x1518, 0x153c, 0x155c, 0x157c,
                                              0x2234, 0x2238, 0x223c, 0x2240, 0x2654, 0x2658, 0x265c};
     // (The 3D engine's few are put back as they were when the processor is stopped.)
@@ -66,9 +68,16 @@ struct Try {
         for (uint32_t r : card.written)
             if (r != 0x1470) EXPECT_EQ(card.rdAny(r), before.count(r) ? before[r] : 0u) << std::hex << "register 0x" << r;
     }
-    void expectOnlyAllowed() {
-        for (uint32_t r : card.written) EXPECT_TRUE(allowed(r)) << std::hex << r;
+    // And at no moment was video memory reached otherwise than before.
+    void expectOnlyAllowed(bool aperture = true) {
+        for (uint32_t r : card.written) EXPECT_TRUE(allowed(r, aperture)) << std::hex << r;
         EXPECT_EQ(card.fb_lost, 0u);
+    }
+    // A firmware that did set the system aperture: to video memory.
+    void apertureSet() {
+        card.reg[0x2034] = static_cast<uint32_t>(card.first >> 12);
+        card.reg[0x2038] = static_cast<uint32_t>((card.first + (512ull << 20) - 1) >> 12);
+        card.reg[0x203c] = card.reg[0x2034] + 0x123;
     }
     std::string said() const { std::string s; for (const auto& l : card.log) s += l + "\n"; return s; }
     // Video memory but the 64 KB of the table is as it was.
@@ -88,8 +97,6 @@ struct Try {
     void videoMemoryAt(uint64_t first) {
         card.first = first;
         card.reg[0x2024] = static_cast<uint32_t>(first >> 24) | static_cast<uint32_t>((first + (512ull << 20) - 1) >> 24) << 16;
-        card.reg[0x2034] = static_cast<uint32_t>(first >> 12);
-        card.reg[0x2038] = static_cast<uint32_t>((first + (512ull << 20) - 1) >> 12);
     }
 };
 
@@ -120,10 +127,24 @@ TEST(XrGart, RunsARingInTheMachinesMemoryAndWritesToIt) {
     EXPECT_NE(said.find("register 0x157c was 0x00000000, written 0x00020fff"), std::string::npos) << said;
     EXPECT_NE(said.find("register 0x153c was 0x00000000, written 0x00001000"), std::string::npos) << said;   // at 16 MB
     EXPECT_NE(said.find("register 0x1518 was 0x00000000, written 0x00240000"), std::string::npos) << said;
-    EXPECT_NE(said.find("register 0x1400 was 0x0001c002, written 0x0001c203"), std::string::npos) << said;
+    EXPECT_NE(said.find("register 0x1400 was 0x0005c002, written 0x0001c203"), std::string::npos) << said;
     EXPECT_NE(said.find("register 0x1408 was 0x00000000, written 0x00000080"), std::string::npos) << said;
-    EXPECT_NE(said.find("register 0x2654 was 0x00168000, written 0x0016801b"), std::string::npos) << said;
-    EXPECT_NE(said.find("register 0x2240 was 0x00000000, written 0x0016801b"), std::string::npos) << said;
+    EXPECT_NE(said.find("register 0x2654 was 0x01560000, written 0x0016801b"), std::string::npos) << said;
+    EXPECT_NE(said.find("register 0x2240 was 0x01568000, written 0x0016801b"), std::string::npos) << said;
+    // The system aperture, which this firmware never set: to the 512 MB of video memory,
+    // what is not mapped to 32 KB after the table; before any L1 TLB was on (the card
+    // counts no moment at which video memory was not reached), and back to 0 at the end.
+    EXPECT_TRUE(t.rep.set_aperture);
+    EXPECT_NE(said.find("the system aperture was never set: the try sets it"), std::string::npos) << said;
+    EXPECT_NE(said.find("register 0x2034 was 0x00000000, written 0x00000000"), std::string::npos) << said;
+    EXPECT_NE(said.find("register 0x2038 was 0x00000000, written 0x0001ffff, reads 0x0001ffff"), std::string::npos) << said;
+    EXPECT_NE(said.find("register 0x203c was 0x00000000, written 0x00001008, reads 0x00001008"), std::string::npos) << said;
+    EXPECT_LT(said.find("register 0x203c was"), said.find("register 0x2654 was"));
+    EXPECT_NE(said.find("the system aperture is as it was found again"), std::string::npos) << said;
+    EXPECT_EQ(t.card.reg[0x2034], 0u);
+    EXPECT_EQ(t.card.reg[0x2038], 0u);
+    EXPECT_EQ(t.card.reg[0x203c], 0u);
+    EXPECT_EQ(t.card.fb_lost, 0u);
     EXPECT_NE(said.find("register 0x1410 was 0x00000000, written 0x00000011"), std::string::npos) << said;
     EXPECT_EQ(t.entry(0), t.bus[0] | 0x2);
     EXPECT_EQ(t.entry(1), t.bus[1] | kPte);
@@ -144,7 +165,9 @@ TEST(XrGart, RunsARingInTheMachinesMemoryAndWritesToIt) {
     // All as it was: the table off, the processor halted, every register.
     t.expectAllAsBefore();
     t.tableOffAndHalted();
-    EXPECT_EQ(t.card.reg[0x1400], 0x0001c002u);
+    EXPECT_EQ(t.card.reg[0x1400], 0x0005c002u);
+    EXPECT_EQ(t.card.reg[0x2654], 0x01560000u);
+    EXPECT_EQ(t.card.reg[0x2240], 0x01568000u);
     EXPECT_EQ(t.card.reg[0x8500], 0x12345678u);
     EXPECT_EQ(t.card.reg[0xc104], 0x00000a0fu);
     EXPECT_NE(said.find("the table is off; all registers are as they were"), std::string::npos) << said;
@@ -174,10 +197,74 @@ TEST(XrGart, VideoMemoryNotAtZero) {
     EXPECT_NE(said.find("written 0x00060000"), std::string::npos) << said;   // the range: from 1.5 GB
     EXPECT_NE(said.find("written 0x00060fff"), std::string::npos) << said;
     EXPECT_NE(said.find("register 0x153c was 0x00000000, written 0x00041000"), std::string::npos) << said;
+    EXPECT_NE(said.find("register 0x2034 was 0x00000000, written 0x00040000"), std::string::npos) << said;
+    EXPECT_NE(said.find("register 0x2038 was 0x00000000, written 0x0005ffff"), std::string::npos) << said;
+    EXPECT_NE(said.find("register 0x203c was 0x00000000, written 0x00041008"), std::string::npos) << said;
     EXPECT_EQ(t.card.faults + t.card.wild + t.card.stale_table, 0u);
     t.expectAllAsBefore();
     t.expectOnlyAllowed();
     EXPECT_TRUE(t.restUntouched());
+}
+
+TEST(XrGart, AnApertureTheFirmwareSetIsLeftAlone) {
+    Try t;
+    t.apertureSet();
+    ASSERT_EQ(t.run(), 0) << t.said();
+    EXPECT_EQ(t.rep.reached, XR_GART_DONE);
+    EXPECT_TRUE(t.rep.restored);
+    EXPECT_FALSE(t.rep.set_aperture);
+    EXPECT_TRUE(t.rep.wb_rptr && t.rep.wb_scratch);
+    EXPECT_FALSE(t.card.written.count(0x2034) || t.card.written.count(0x2038) || t.card.written.count(0x203c));
+    EXPECT_EQ(t.said().find("the try sets it"), std::string::npos) << t.said();
+    EXPECT_EQ(t.card.reg[0x2038], 0x1ffffu);
+    EXPECT_EQ(t.card.reg[0x203c], 0x123u);
+    t.expectAllAsBefore();
+    t.tableOffAndHalted();
+    t.expectOnlyAllowed(false);
+    {   // So with video memory elsewhere.
+        Try u;
+        u.videoMemoryAt(0x40000000);
+        u.apertureSet();
+        ASSERT_EQ(u.run(), 0) << u.said();
+        u.expectAllAsBefore();
+        u.expectOnlyAllowed(false);
+    }
+}
+
+TEST(XrGart, AnApertureRegisterThatDoesNotTakeItsValueStopsItBeforeAnyTlb) {
+    for (uint32_t deaf : {0x2038u, 0x203cu}) {
+        Try t;
+        t.card.deaf = deaf;
+        EXPECT_EQ(t.run(), EIO);
+        EXPECT_EQ(t.rep.reached, XR_GART_ENABLE) << t.said();
+        EXPECT_TRUE(t.rep.restored) << t.said();
+        // Nothing but the three was written: no L1 TLB, no table, nothing of the processor.
+        EXPECT_EQ(t.card.written, (std::set<uint32_t>{0x2034, 0x2038, 0x203c, 0x5480})) << t.said();
+        EXPECT_NE(t.said().find("no L1 TLB is turned on"), std::string::npos) << t.said();
+        EXPECT_NE(t.said().find("the system aperture is as it was found again"), std::string::npos) << t.said();
+        t.expectAllAsBefore();
+        EXPECT_EQ(t.card.fb_lost, 0u);
+        EXPECT_TRUE(t.card.pfp.empty());
+    }
+    {   // One that takes the try's value and not the old one back: reported, with every L1 TLB off.
+        Try t;
+        t.card.stuck = 0x2038;
+        EXPECT_EQ(t.run(), EIO);
+        EXPECT_EQ(t.rep.reached, XR_GART_DONE) << t.said();
+        EXPECT_FALSE(t.rep.restored);
+        EXPECT_NE(t.said().find("register 0x2038 reads 0x1ffff,"), std::string::npos) << t.said();
+        t.tableOffAndHalted();
+        EXPECT_EQ(t.card.fb_lost, 0u);
+    }
+    {   // An L1 TLB that stays on: the aperture is left over video memory, and that is said.
+        Try t;
+        t.card.stuck = 0x2238;
+        EXPECT_EQ(t.run(), EIO);
+        EXPECT_FALSE(t.rep.restored);
+        EXPECT_NE(t.said().find("the system aperture is left as the try set it"), std::string::npos) << t.said();
+        EXPECT_EQ(t.card.reg[0x2038], 0x1ffffu);
+        EXPECT_EQ(t.card.fb_lost, 0u);
+    }
 }
 
 TEST(XrGart, RefusesWithoutWriting) {
@@ -201,18 +288,32 @@ TEST(XrGart, RefusesWithoutWriting) {
     { Try t; t.hw.scratch = kScratch + 4096; refused(t, "not on a 64 KB boundary"); }
     { Try t; t.hw.scratch_size = 32u << 10; refused(t, "no room"); }
     { Try t; t.hw.vram_size = kScratch; refused(t, "outside what is mapped"); }
-    // The system aperture, which the try does not write: not all of video memory in it
-    // (the screen would lose its picture), or the table's range in it too.
-    { Try t; t.card.reg[0x2038] = 0; refused(t, "no system aperture"); EXPECT_NE(t.said().find("0x2034, 0x2038, 0x203c read 0x0, 0x0"), std::string::npos) << t.said(); }
+    { Try t; t.card.reg[0x86d8] = 0; refused(t, "the processor running"); }
+    { Try t; t.card.reg[0x8010] |= 1u << 31; refused(t, "the 3D engine at work"); }
+    { Try t; t.card.reg[0x8010] |= 1u << 29; refused(t, "the processor busy"); }
+    // A system aperture the firmware set, which the try does not write: not all of video
+    // memory in it (the screen would lose its picture), or the table's range in it too.
+    { Try t; t.apertureSet(); t.card.reg[0x2038] = 0xffff; refused(t, "half of video memory"); EXPECT_NE(t.said().find("0x2034, 0x2038, 0x203c read 0x0, 0xffff"), std::string::npos) << t.said(); }
     { Try t; t.card.reg[0x2034] = 0x100; refused(t, "the aperture begins after video memory does"); }
     { Try t; t.card.reg[0x2038] = 0x20000; refused(t, "the aperture has the table's range too"); }
+    // One never set, but with an L1 TLB on: no firmware known leaves that.
+    { Try t; t.card.reg[0x223c] |= 1; refused(t, "no aperture and an L1 TLB on"); EXPECT_NE(t.said().find("1 of the L1 TLBs are on"), std::string::npos) << t.said(); }
     { Try t; t.card.reg[0x2024] = 0xffff0000; refused(t, "no addresses left after video memory"); }
     {   // 256 MB of memory in a range of 512 MB, the aperture over the memory: enough.
         Try t;
         t.card.reg[0x5428] = 256;
         t.card.reg[0x2038] = ((256u << 20) - 1) >> 12;
-        // (The made-up card would count the screen lost: it takes all 512 MB as memory.)
         EXPECT_EQ(t.run(), 0) << t.said();
+        EXPECT_FALSE(t.rep.set_aperture);
+        t.expectOnlyAllowed(false);
+    }
+    {   // The same with the aperture never set: the try sets it over the memory there is.
+        Try t;
+        t.card.reg[0x5428] = 256;
+        EXPECT_EQ(t.run(), 0) << t.said();
+        EXPECT_NE(t.said().find("register 0x2038 was 0x00000000, written 0x0000ffff"), std::string::npos) << t.said();
+        t.expectAllAsBefore();
+        t.expectOnlyAllowed();
     }
 }
 

@@ -29,20 +29,39 @@
  * 1 to 16 are the ring, 17 is where the card copies things out to, and the
  * rest are there to see that the card leaves them alone.
  *
- * What is NOT done, on purpose: nothing of Linux's evergreen_mc_program. The
- * screen is read out of video memory through the same memory controller, so
- * where video memory is (MC_VM_FB_LOCATION), the "system aperture"
- * (MC_VM_SYSTEM_APERTURE_*) and the CPU's window (HDP_NONSURFACE_*) stay as
- * the firmware left them. But Linux's page table counts on the system
- * aperture: the mode it sets in the seven "L1 TLB" controls
- * (SYSTEM_ACCESS_MODE_NOT_IN_SYS; the names are all the files say of it)
- * is understood as: an address inside the system aperture is taken as it is,
- * one outside goes through the table. Linux sets the aperture to video memory
- * just before. Here it is only read: the try refuses, with nothing written,
- * unless the aperture as found covers the video memory the card has and ends
- * before the range of the table. With that, Linux's value for the L1 TLB
- * controls leaves video memory reached as before, and is written unchanged;
- * the values found are logged.
+ * What is NOT done, on purpose: Linux's evergreen_mc_program, but for one
+ * part of it. The screen is read out of video memory through the same memory
+ * controller, so where video memory is (MC_VM_FB_LOCATION) and the CPU's
+ * window (HDP_NONSURFACE_*) stay as the firmware left them, and the display
+ * is not stopped for it. But Linux's page table counts on the "system
+ * aperture" (MC_VM_SYSTEM_APERTURE_*): the mode it sets in the seven "L1 TLB"
+ * controls (SYSTEM_ACCESS_MODE_NOT_IN_SYS; the names are all the files say of
+ * it) is understood as: an address inside the system aperture is taken as it
+ * is, one outside goes through the table. Linux sets the aperture to video
+ * memory just before (evergreen_mc_program, the branch for a card not on
+ * AGP). So:
+ *  - An aperture that is set as found (its first or last page not 0) is only
+ *    read: the try refuses, with nothing written, unless it covers the video
+ *    memory the card has and ends before the range of the table.
+ *  - An aperture never set (first and last page both 0, as the firmware of
+ *    the iMac leaves it) with all seven L1 TLB controls off as found: the try
+ *    sets it itself, as Linux does: from where video memory begins to the
+ *    last byte of the video memory the card has (CONFIG_MEMSIZE; never
+ *    beyond MC_VM_FB_LOCATION's end, after which the table's range begins,
+ *    which must stay outside. Linux has mc.vram_end there, which is the same
+ *    unless it took less memory than the card has), and as the address for
+ *    what is not mapped one in the scratch part, 32 KB after the table
+ *    (Linux: its "vram_scratch" page). The three are written before any L1
+ *    TLB control is on, read back (if one did not take its value they are
+ *    put back and the try ends there), and put back last, once the seven
+ *    controls are as found and read back as off. That writing them is safe
+ *    while every L1 TLB is off rests on this: an aperture nothing consults
+ *    changes nothing. It is an assumption from the registers' names, as the
+ *    meaning of the mode is.
+ *  - Never set, but with an L1 TLB on as found: refused.
+ * With the aperture over video memory, Linux's value for the L1 TLB controls
+ * leaves video memory reached as before, and is written unchanged; the values
+ * found are logged.
  *
  * Not confirmed from the Linux files at hand, and so to be found out by a
  * run or looked up: the entry's layout beyond the flag bits (the function
@@ -154,13 +173,18 @@
 
 /* Of the processor, for the log only. */
 #define GRBM_STATUS		0x8010u
+#define  CP_BUSY		(1u << 29)
+#define  GUI_ACTIVE		(1u << 31)
 #define CP_ME_CNTL		0x86d8u
+#define  CP_ME_HALT		(1u << 28)
+#define  CP_PFP_HALT		(1u << 26)
 #define CP_RB_RPTR		0x8700u
 #define PACKET3_NOP_ALL		(0xc0001000u | (0x3fffu << 16))
 
 #define RANGE_BYTES		(16ull << 20)
 #define ENTRIES			((unsigned)(RANGE_BYTES / XR_GART_PAGE))
 #define TABLE_ROOM		(64u << 10)	/* the table is half of it */
+#define AT_UNMAPPED		(32u << 10)	/* named to the aperture; unused */
 #define ADDRESS_BITS		40		/* the card's, and the bus's for it */
 
 /* Which of the given pages is what. */
@@ -194,6 +218,9 @@ struct gart {
 	uint64_t first, last;		/* the range, as the card counts */
 	uint32_t was[KEPT];
 	bool begun;			/* something of the table's registers written */
+	/* The system aperture was never set: the try sets it, to these. */
+	bool sets_sys, sys_begun;
+	uint32_t sys_to[3], sys_was[3];
 	struct xr_cp_ring cp;
 	bool cp_begun;
 };
@@ -320,12 +347,68 @@ build(struct gart *g)
 	return (true);
 }
 
+static const uint32_t sys_regs[3] = { MC_VM_SYSTEM_APERTURE_LOW_ADDR,
+    MC_VM_SYSTEM_APERTURE_HIGH_ADDR, MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR };
+
+/* The system aperture as it was found. Only with every L1 TLB off. */
+static bool
+aperture_back(struct gart *g)
+{
+	unsigned i;
+	bool ok = true;
+
+	for (i = 0; i < TLBS; i++)
+		if ((rd(g, kept[i]) & ENABLE_L1_TLB) != 0) {
+			say(g, "an L1 TLB is still on (0x%llx reads 0x%llx): the"
+			    " system aperture is left as the try set it", kept[i],
+			    rd(g, kept[i]));
+			return (false);
+		}
+	for (i = 3; i-- != 0;)
+		wr(g, sys_regs[i], g->sys_was[i]);
+	for (i = 0; i < 3; i++)
+		if (rd(g, sys_regs[i]) != g->sys_was[i]) {
+			say(g, "register 0x%llx reads 0x%llx,", sys_regs[i],
+			    rd(g, sys_regs[i]));
+			say(g, "  not 0x%llx as before", g->sys_was[i], 0);
+			ok = false;
+		}
+	if (ok)
+		say(g, "the system aperture is as it was found again", 0, 0);
+	return (ok);
+}
+
+/* evergreen_mc_program's three, for a card not on AGP, and no more of it:
+ * before any L1 TLB is on. */
+static bool
+aperture(struct gart *g)
+{
+	unsigned i;
+
+	say(g, "the system aperture was never set: the try sets it to video"
+	    " memory, as Linux does.", 0, 0);
+	say(g, "  (Taken as safe: every L1 TLB is off, so nothing consults it"
+	    " yet. An assumption.)", 0, 0);
+	g->sys_begun = true;
+	for (i = 0; i < 3; i++)
+		set(g, sys_regs[i], g->sys_to[i]);
+	for (i = 0; i < 3; i++)
+		if (rd(g, sys_regs[i]) != g->sys_to[i]) {
+			say(g, "register 0x%llx does not take 0x%llx: no L1 TLB"
+			    " is turned on", sys_regs[i], g->sys_to[i]);
+			return (false);
+		}
+	return (true);
+}
+
 /* evergreen_pcie_gart_enable, for a Turks. */
 static bool
 enable(struct gart *g)
 {
 	unsigned i;
 
+	if (g->sets_sys && !aperture(g))
+		return (false);
 	g->begun = true;
 	say(g, "the table on, as Linux does:", 0, 0);
 	set(g, VM_L2_CNTL, L2_ON);
@@ -380,7 +463,8 @@ others_kept(const struct gart *g)
 /*
  * The processor halted and its registers back; then the table off as
  * evergreen_pcie_gart_disable has it, the card told to forget it, and the
- * registers of it as they were.
+ * registers of it as they were. Last, and only once every L1 TLB reads as
+ * off, the system aperture, if the try had set it.
  */
 static void
 stop(struct gart *g, struct xr_gart_report *rep)
@@ -392,6 +476,8 @@ stop(struct gart *g, struct xr_gart_report *rep)
 		rep->restored = false;
 	if (!g->begun) {
 		say(g, "the table was never on", 0, 0);
+		if (g->sys_begun && !aperture_back(g))
+			rep->restored = false;
 		return;
 	}
 	faults(g, rep, "at the end");
@@ -418,6 +504,8 @@ stop(struct gart *g, struct xr_gart_report *rep)
 		    rd(g, VM_CONTEXT0_CNTL), rd(g, VM_CONTEXT1_CNTL));
 		rep->restored = false;
 	}
+	if (g->sys_begun && !aperture_back(g))
+		rep->restored = false;
 	say(g, rep->restored ? "the table is off; all registers are as they were" :
 	    "the table is off, but registers are NOT as they were", 0, 0);
 }
@@ -430,7 +518,7 @@ xr_gart_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 	struct xr_cp_ring *c = &g.cp;
 	volatile uint32_t *notes;
 	uint64_t vram_first, vram_last, used_last, sys_first, sys_last;
-	uint32_t i, loc, us, copy = 0, scratch = 0;
+	uint32_t i, loc, us, copy = 0, scratch = 0, tlbs_on = 0;
 	bool looked = false;
 
 	memset(rep, 0, sizeof(*rep));
@@ -489,10 +577,22 @@ xr_gart_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 		    " ends at 0x%llx", vram_last, 0);
 		return (ENODEV);
 	}
+	/*
+	 * As the firmware leaves the 3D engine: halted, and nothing at work
+	 * (as xr_cp_try has it).
+	 */
+	if ((rd(&g, CP_ME_CNTL) & (CP_ME_HALT | CP_PFP_HALT)) !=
+	    (CP_ME_HALT | CP_PFP_HALT) ||
+	    (rd(&g, GRBM_STATUS) & (GUI_ACTIVE | CP_BUSY)) != 0) {
+		say(&g, "the 3D engine is not as the firmware leaves it (processor"
+		    " control 0x%llx, status 0x%llx): switch the machine off and"
+		    " on first", rd(&g, CP_ME_CNTL), rd(&g, GRBM_STATUS));
+		return (ENODEV);
+	}
 	/* The system aperture, as found: addresses in it will be taken as they
 	 * are, those outside go through the table. All of the video memory the
 	 * card has must be in it, or the screen would lose its picture; and
-	 * the table's range must not be. */
+	 * the table's range must not be. One never set, the try sets. */
 	used_last = vram_first + ((uint64_t)rd(&g, CONFIG_MEMSIZE) << 20) - 1;
 	if (used_last > vram_last)
 		used_last = vram_last;
@@ -503,7 +603,25 @@ xr_gart_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 	    vram_first, used_last);
 	say(&g, "  the system aperture as found: 0x%llx to 0x%llx", sys_first,
 	    sys_last);
-	if (sys_first > vram_first || sys_last < used_last ||
+	for (i = 0; i < TLBS; i++)
+		if ((rd(&g, kept[i]) & ENABLE_L1_TLB) != 0)
+			tlbs_on++;
+	if (rd(&g, MC_VM_SYSTEM_APERTURE_LOW_ADDR) == 0 &&
+	    rd(&g, MC_VM_SYSTEM_APERTURE_HIGH_ADDR) == 0) {
+		if (tlbs_on != 0) {
+			say(&g, "the system aperture was never set, but %llu of"
+			    " the L1 TLBs are on: not as any firmware known",
+			    tlbs_on, 0);
+			return (ENODEV);
+		}
+		g.sets_sys = rep->set_aperture = true;
+		g.sys_to[0] = (uint32_t)(vram_first >> 12);
+		g.sys_to[1] = (uint32_t)(used_last >> 12);
+		g.sys_to[2] = (uint32_t)((vram_first + hw->scratch +
+		    AT_UNMAPPED) >> 12);
+		for (i = 0; i < 3; i++)
+			g.sys_was[i] = rd(&g, sys_regs[i]);
+	} else if (sys_first > vram_first || sys_last < used_last ||
 	    sys_last >= g.first) {
 		say(&g, "the system aperture is not video memory and no more:"
 		    " with the table on,", 0, 0);
