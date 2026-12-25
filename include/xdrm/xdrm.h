@@ -426,6 +426,13 @@ void xdrm_device_free(struct xdrm_device *dev);
 /* Kernel only: publish as /dev/dri/cardN (first free N), and renderD(128+N)
  * if it has a GPU; withdraw, once retired. */
 int xdrm_device_register(struct xdrm_device *dev);
+/*
+ * Whether a driver has the screen. Counted when it registers and withdraws,
+ * and a driver registers only once it has taken the screen over: xdrm_intel
+ * and xdrm_radeon attach in that order, and fail before it if they can't.
+ */
+bool xdrm_has_device(void);
+void xdrm_device_counted(bool registered);	/* the two above only */
 /* No more files. False: it is in use, and stays as it is. */
 bool xdrm_device_retire(struct xdrm_device *dev);
 void xdrm_device_unregister(struct xdrm_device *dev);

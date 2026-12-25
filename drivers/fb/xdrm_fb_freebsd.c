@@ -85,6 +85,11 @@ xdrm_fb_load(void)
 		    "not attaching\n", native);
 		return (EBUSY);
 	}
+	/* "xdrm_intel xdrm_fb" in kld_list: this one if that one can't. */
+	if (xdrm_has_device()) {
+		printf("xdrm_fb: the display has its driver; not needed\n");
+		return (EBUSY);
+	}
 	error = find_scanout(&so);
 	if (error != 0) {
 		printf("xdrm_fb: no framebuffer from the loader\n");

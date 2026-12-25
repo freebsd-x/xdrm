@@ -437,6 +437,9 @@ xdrm_fbdrv_create(const struct xdrm_fb_scanout *so, struct xdrm_device **out)
 	struct fbdrv *d;
 	int error;
 
+	/* The firmware's picture isn't shown once another driver has it. */
+	if (xdrm_has_device())
+		return (EBUSY);
 	if (so->width == 0 || so->height == 0 || so->width > 16384 ||
 	    so->height > 16384 || so->stride < so->width * (so->bpp / 8) ||
 	    (so->bpp != 16 && so->bpp != 24 && so->bpp != 32) ||

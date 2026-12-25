@@ -21,6 +21,8 @@
 extern "C" {
 int xdrm_brightness(struct xdrm_device*);
 int xdrm_set_brightness(struct xdrm_device*, unsigned percent);
+bool xdrm_has_device(void);
+void xdrm_device_counted(bool registered);
 }
 
 namespace {
@@ -210,6 +212,32 @@ int handleEvents(int fd, Flips& f) {
         g_flips->user = reinterpret_cast<uint64_t>(data);
     };
     return drmHandleEvent(fd, &ctx);
+}
+
+// "xdrm_intel xdrm_fb" in kld_list: xdrm_fb only where no driver took the screen.
+TEST(XdrmFb, StepsAsideForAnotherDriver) {
+    std::vector<uint32_t> screen(W * H);
+    xdrm_test_screen s{};
+    s.pixels = screen.data();
+    s.width = W;
+    s.height = H;
+    s.stride = W * 4;
+    s.bpp = 32;
+    s.rmask = 0xff0000;
+    s.gmask = 0xff00;
+    s.bmask = 0xff;
+    EXPECT_FALSE(xdrm_has_device());
+    xdrm_device_counted(true);
+    xdrm_device_counted(true);          // (two cards)
+    EXPECT_TRUE(xdrm_has_device());
+    EXPECT_EQ(EBUSY, xdrm_test_fb_device(&s));
+    xdrm_device_counted(false);
+    EXPECT_EQ(EBUSY, xdrm_test_fb_device(&s));
+    xdrm_device_counted(false);
+    EXPECT_FALSE(xdrm_has_device());
+    ASSERT_EQ(0, xdrm_test_fb_device(&s));
+    xdrm_test_destroy_device();
+    EXPECT_EQ(0, xdrm_test_allocations());
 }
 
 }  // namespace

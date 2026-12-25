@@ -351,6 +351,25 @@ xdrm_mode_simple(struct drm_mode_modeinfo *m, uint32_t w, uint32_t h,
 
 /* ── Building a device ───────────────────────────────────────────────── */
 
+static unsigned xdrm_ndevices;
+
+bool
+xdrm_has_device(void)
+{
+
+	return (__atomic_load_n(&xdrm_ndevices, __ATOMIC_ACQUIRE) != 0);
+}
+
+void
+xdrm_device_counted(bool registered)
+{
+
+	if (registered)
+		__atomic_add_fetch(&xdrm_ndevices, 1, __ATOMIC_ACQ_REL);
+	else
+		__atomic_sub_fetch(&xdrm_ndevices, 1, __ATOMIC_ACQ_REL);
+}
+
 struct xdrm_device *
 xdrm_device_alloc(const struct xdrm_driver *drv, void *priv)
 {

@@ -799,6 +799,7 @@ xdrm_device_register(struct xdrm_device *dev)
 	dev->os = cdev;
 	dev->minor = n - 1;
 	dev->registered = true;
+	xdrm_device_counted(true);
 	error = make_dev_alias_p(MAKEDEV_CHECKNAME | MAKEDEV_WAITOK, &alias,
 	    cdev, "dri/card%d", dev->minor);
 	if (error == 0 && dev->gpu != NULL) {
@@ -861,6 +862,7 @@ xdrm_device_unregister(struct xdrm_device *dev)
 	destroy_dev(dev->os);
 	dev->os = dev->os_render = NULL;
 	dev->registered = false;
+	xdrm_device_counted(false);
 }
 
 static int
