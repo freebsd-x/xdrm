@@ -192,8 +192,11 @@ software on it whatever the kernel driver does.
    No program can use it yet: buffers and commands of theirs come next.
    The cursor is moved through the same index and data registers as the
    engine's context registers: both now go through one lock.
-10. **Buffers** (written, passes on the simulated card; not run on the iMac
-   yet): `drivers/radeon/xr_mem.c` says where a buffer is, `xr_gem.c` is
+10. **Buffers** (the driver's own try passes on the iMac, 2026-12-26,
+   without and with the desktop: three of 4 MB to the card and back, one
+   made to leave for another, no word wrong; 4 MB take 2.7 ms each way,
+   and 409 MB of video memory are for buffers. What programs see has only
+   run on the simulated card): `drivers/radeon/xr_mem.c` says where a buffer is, `xr_gem.c` is
    what programs see, the radeon driver's ioctls as Mesa's r600 uses them.
    Each buffer has pages of the machine's memory, which the card reaches
    through the page table (512 MB of addresses now); or it is in video
