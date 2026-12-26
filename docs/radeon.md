@@ -173,8 +173,10 @@ software on it whatever the kernel driver does.
    in 61 us, as from video memory), the card wrote both words to it and no
    other page, no access was refused, and all registers went back. The
    driver takes its pages the same way.
-9. **The engine on in the driver** (written, passes on the simulated card;
-   not run on the iMac yet): `drivers/radeon/xr_gt.c`, on the code of steps
+9. **The engine on in the driver** (runs on the iMac, 2026-12-26, without
+   and with the desktop: drawn right in 130 us each time, every "done"
+   signal's interrupt came, and an engine hung on purpose drew again after
+   17 to 18 ms): `drivers/radeon/xr_gt.c`, on the code of steps
    7 and 8. It stays on beside the desktop, above the display's part of
    video memory (from 98 MB). New: "done" signals (the card writes a number
    to memory once all before it is drawn), the interrupt that comes with
