@@ -37,6 +37,13 @@ struct Card {
     std::vector<uint32_t> strangers; // their first words
     unsigned indexed_draws = 0;      // (not drawn)
     unsigned fills = 0;              // of memory, by a program
+    // The copy engine: no firmware; a ring of its own.
+    unsigned copy_jobs = 0, copy_copies = 0, copy_resets = 0;
+    unsigned copy_unknown = 0;       // commands it doesn't know: it hangs there
+    bool copies_hang = false;
+    unsigned copy_busy_reads = 0;    // it says "busy" so many times more, with all read
+    std::vector<std::vector<uint32_t>> tiled;   // its copies between tiles and rows
+    unsigned tiled_outside = 0;      // of those, bytes outside the picture they describe
     unsigned stale = 0;              // run without the CPU's writes flushed
     unsigned loaded_running = 0;     // a program loaded while it ran
     bool flushed = true;
@@ -123,6 +130,7 @@ struct Card {
         reg[0x2024] = (((512u << 20) - 1) >> 24) << 16;
         reg[0x86d8] = kHalt;         // as the firmware leaves it
         reg[0x8010] = 0x00003828;
+        reg[0xd034] = 1;             // the copy engine: idle
         reg[0xc104] = 0x00000a0f;
         reg[0x8760] = 0x00000101;
         reg[0x8500] = 0x12345678;
@@ -307,6 +315,54 @@ struct Card {
         if (!(reg[0xc104] & (1u << 27)))
             store(reg[0xc10c] | static_cast<uint64_t>(reg[0xc110] & 0xff) << 32, copies_by_block ? rp & ~1023u : rp);
     }
+    // Tiles of 8 by 8 pixels, one after another; spread over the banks, the tiles of a row the other way round
+    // (which is not how the card has them: but they are elsewhere, and come back).
+    void copyTiled(const std::vector<uint32_t>& w) {
+        const uint64_t base = static_cast<uint64_t>(w[1]) << 8, rows = w[7] | static_cast<uint64_t>(w[8] & 0xff) << 32;
+        const uint64_t pixel = 1ull << ((w[2] >> 24) & 7), pitch = ((w[3] & 0x7ff) + 1) * 8, slice = (static_cast<uint64_t>(w[4]) + 1) * 64;
+        const uint64_t x = w[5] & 0x3fff, z = (w[5] >> 18) & 0x7ff, y = w[6] & 0x3fff, bytes = (w[0] & 0xfffff) * 4ull;
+        const bool detile = w[2] >> 31, spread = ((w[2] >> 27) & 0xf) == 4;
+        for (uint64_t i = 0; i < bytes; ++i) {
+            const uint64_t in_row = (x * pixel + i) % (pitch * pixel), row = y + (x * pixel + i) / (pitch * pixel);
+            uint64_t col = in_row / pixel, tile = col / 8;
+            if (spread) tile = pitch / 8 - 1 - tile;
+            const uint64_t in_slice = (((row / 8) * (pitch / 8) + tile) * 64 + row % 8 * 8 + col % 8) * pixel + in_row % pixel;
+            if (in_slice >= slice * pixel) { ++tiled_outside; continue; }
+            const uint64_t t = base + z * slice * pixel + in_slice, r = rows + i;
+            uint8_t* from = at((detile ? t : r) & ~3ull, false);
+            uint8_t* to = at((detile ? r : t) & ~3ull, true);
+            if (from != nullptr && to != nullptr) to[(detile ? r : t) & 3] = from[(detile ? t : r) & 3];
+        }
+    }
+    void runCopies() {
+        if (!(reg[0xd000] & 1)) return;
+        const uint32_t words = 1u << ((reg[0xd000] >> 1) & 0x1f), end = (reg[0xd00c] >> 2) & (words - 1);
+        const uint64_t base = static_cast<uint64_t>(reg[0xd004]) << 8;
+        uint32_t rp = (reg[0xd008] >> 2) & (words - 1);
+        if (rp == end) return;
+        ++copy_jobs;
+        while (rp != end) {
+            if (copies_hang) { reg[0xd034] = 0; reg[0xd008] = rp << 2; return; }
+            std::vector<uint32_t> w;
+            const auto take = [&](uint32_t n) { while (w.size() < n && rp != end) { w.push_back(fetch(base + rp * 4ull)); rp = (rp + 1) & (words - 1); } return w.size() == n; };
+            take(1);
+            const uint32_t h = w[0], sub = (h >> 20) & 0xff, count = h & 0xfffff;
+            if (h == 0xf0000000) continue;
+            if (h >> 28 == 3 && (sub == 0x00 || sub == 0x40) && take(5)) {
+                uint64_t b = w[1] | static_cast<uint64_t>(w[3] & 0xff) << 32, a = w[2] | static_cast<uint64_t>(w[4] & 0xff) << 32;
+                ++copy_copies;
+                for (uint64_t left = sub == 0 ? count * 4ull : count, n = 0; left != 0; left -= n, a += n, b += n) {
+                    n = std::min({left, 4096 - (a & 4095), 4096 - (b & 4095)});
+                    const uint8_t* x = at(a & ~3ull, false);
+                    uint8_t* y = at(b & ~3ull, true);
+                    if (x != nullptr && y != nullptr) std::memmove(y + (b & 3), x + (a & 3), n);
+                }
+            } else if (h >> 28 == 3 && sub == 0x08 && take(9)) { tiled.push_back(w); copyTiled(w); }
+            else { ++copy_unknown; reg[0xd034] = 0; reg[0xd008] = rp << 2; return; }
+        }
+        reg[0xd008] = rp << 2;
+        reg[0xd034] = 1;
+    }
     // False: it hangs there.
     bool runCommands(const std::function<uint32_t()>& next, const std::function<bool()>& more, const uint32_t& rp, bool inner) {
         uint32_t last = 0;
@@ -444,6 +500,7 @@ struct Card {
     }
     uint32_t rdAny(uint32_t r) {
         clock += 1000;
+        if (r == 0xd034 && copy_busy_reads != 0) { --copy_busy_reads; return 0; }
         return reg.count(r) ? reg[r] : 0;
     }
     void wrAny(uint32_t r, uint32_t v) {
@@ -474,6 +531,8 @@ struct Card {
             }
             reg[r] = v; return;
         case 0xc108: if (reg[0xc104] & (1u << 31)) reg[0x8700] = v; return;
+        case 0x0e60: if (v & 1u << 20) { ++copy_resets; reg[0xd008] = reg[0xd00c] = 0; reg[0xd034] = 1; } break;
+        case 0xd00c: reg[r] = v; runCopies(); return;
         case 0x8540: if (sticky && v != 0) return; break;
         default: break;
         }

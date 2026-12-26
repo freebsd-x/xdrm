@@ -286,13 +286,42 @@ software on it whatever the kernel driver does.
    made-up card follows the commands but draws only the simplest, so
    the pictures are looked at on the machine: `hwtest/radeon-gl.sh`,
    whose program's drawing is a part of that test too).
-   Known: Mesa sends copies between buffers to the card's other engine
-   ("async DMA") whenever it thinks it better, and takes it for there
-   on this generation without asking. That engine is not for programs
-   yet, so such a job is refused, and what it was to copy is missing.
-   Until it is, programs need `R600_DEBUG=nodma` (Mesa then copies
-   with the 3D engine); the tests set it. Next: that engine's jobs,
-   looked through as Linux does (`evergreen_dma_cs_parse`).
+   Mesa sends some copies to the card's other engine ("async DMA")
+   whenever it thinks it better, and takes it for there on this
+   generation without asking: that is the next step. (This one was run
+   with `R600_DEBUG=nodma`: Mesa then copies with the 3D engine.)
+13. **The copy engine for programs** (NOT yet run on the iMac): the jobs
+   Mesa sends it (`RADEON_CS_RING_DMA`) are looked through (`xr_dma.c`,
+   after Linux's `evergreen_dma_cs_parse`) and run. Only what Mesa
+   sends this generation is let through: copies between buffers, by
+   words or by bytes, and between a picture in rows and one in tiles
+   (texture uploads and read-backs). Writes of words, fills and the
+   next generation's copies are refused. Stricter than Linux for
+   pictures in tiles: Linux checks only that as many bytes as are
+   copied lie in the buffer from its start, but the engine works out
+   where a row lies from the size and layout in the command; here the
+   whole picture so described must lie in its buffer, in whole tiles,
+   and the rows copied in the picture.
+   The engine needs no firmware. Its ring (128 KB) lies in the kernel's
+   memory beside the 3D engine's jobs; it is started with the first job
+   and again after sleep. A job is run at once, and waited for with the
+   lock held: first for all the 3D engine was given before, so the two
+   engines need no order kept between them, then for the copies (no
+   interrupt). When it has not ended after a second the engine alone is
+   reset, the job fails (EIO) and counts as a hang of that program's,
+   as with the 3D engine.
+   Tests: the checker alone, with 300000 made-up commands of which all
+   that pass must lie inside their buffers; jobs on the made-up card
+   (copies, refusals, a hang, sleep, the ring's end); Mesa's scenes
+   without `nodma`, in which the kernel refuses nothing; and what
+   `hwtest/radeon-copy` asks of the machine. On the machine:
+   `hwtest/radeon-gl.sh` now runs `radeon-copy` first (each copy
+   looked at word by word, a picture into tiles and back, refusals, how
+   fast), then `radeon-gl` with Mesa using the copy engine, and once
+   more without.
+   Known: a job that copies very much (gigabytes) can take longer than
+   the second and is then taken for a hang; and the wait is with the
+   lock held, so other programs' jobs wait that long.
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with

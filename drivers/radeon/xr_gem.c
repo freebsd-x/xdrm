@@ -25,6 +25,7 @@
 #include "xr_gem.h"
 
 #include "xr_cs.h"
+#include "xr_dma.h"
 
 #include <drm/radeon_drm.h>
 
@@ -42,7 +43,11 @@
 #define AT_JOB(n)	((uint64_t)(n) * JOB_WORDS * 4)
 #define AT_CLEAN	AT_JOB(JOBS)		/* after another program */
 #define AT_CLEAN_FEW	(AT_CLEAN + XR_CS_CLEAN_MAX * 4)
-#define COMMANDS_BYTES	AT_JOB(JOBS + 1)
+/* The copy engine's ring: room for the largest job (as large as Linux lets
+ * this ring be at most is twice that). */
+#define AT_COPIES	AT_JOB(JOBS + 1)
+#define COPIES_WORDS	(2 * JOB_WORDS)
+#define COMMANDS_BYTES	AT_JOB(JOBS + 3)
 /* One that takes longer hangs. A program is refused after so many. */
 #define CG_CLKPIN_CNTL	0x0660u
 #define  MUX_TCLK_TO_XCLK	(1u << 8)
@@ -53,6 +58,7 @@
 #define RLC_GPU_CLOCK_COUNT_MSB		0x3f3cu
 #define RLC_CAPTURE_GPU_CLOCK_COUNT	0x3f40u
 #define HANG_MS		5000u
+#define COPIES_HANG_MS	1000u		/* (waited for with the lock held) */
 #define HANGS_MAX	3u
 #define REFUSED_LOGGED	20u
 
@@ -88,6 +94,7 @@ struct gpu {
 	uint32_t *commands;
 	struct xr_buf commands_buf;
 	uint32_t clean_words, clean_few_words;
+	struct xr_dma copies;		/* the copy engine */
 	/* What was so at the last job: if it still is, what that left behind
 	 * is this program's own. */
 	struct client *last;
@@ -240,6 +247,7 @@ gem_destroy(struct xdrm_device *dev)
 
 	xdrm_worker_destroy(gpu->worker);	/* (it ends what there is) */
 	xdrm_lock_lock(dev->lock);
+	xr_dma_stop(&gpu->copies);	/* (its ring is memory given back below) */
 	xr_mem_forget(&gpu->mem, &gpu->commands_buf);
 	/* What is still shown outlives the engine. */
 	LIST_FOREACH(g, &dev->gems, link)
@@ -353,6 +361,7 @@ commands_make(struct gpu *gpu)
 /* What a program handed in. */
 struct request {
 	struct drm_radeon_cs_chunk ib, relocs;
+	bool copies;			/* for the copy engine */
 };
 
 static int
@@ -395,13 +404,14 @@ request_read(const struct drm_radeon_cs *cs, struct request *q)
 	}
 	/* The layout of pictures is the one in the commands (as Mesa asks);
 	 * and there is one engine for drawing and for computing. */
+	q->copies = flags[1] == RADEON_CS_RING_DMA;
 	if (q->ib.length_dw == 0 || q->ib.length_dw > JOB_WORDS ||
 	    q->relocs.length_dw % 4 != 0 ||
 	    q->relocs.length_dw / 4 > JOB_BUFS ||
-	    (flags[0] & RADEON_CS_KEEP_TILING_FLAGS) == 0 ||
+	    (!q->copies && (flags[0] & RADEON_CS_KEEP_TILING_FLAGS) == 0) ||
 	    (flags[0] & RADEON_CS_USE_VM) != 0 ||
 	    (flags[1] != RADEON_CS_RING_GFX &&
-	    flags[1] != RADEON_CS_RING_COMPUTE))
+	    flags[1] != RADEON_CS_RING_COMPUTE && !q->copies))
 		return (EINVAL);
 	return (0);
 }
@@ -500,6 +510,56 @@ job_run(struct gpu *gpu, struct client *cl, struct job *j,
 	return (0);
 }
 
+/*
+ * A job for the copy engine, run here and now: the 3D engine has done all it
+ * was given, and nothing is given to either until this is done. So the two
+ * need no order kept between them. dev->lock is held, and not dropped.
+ */
+static int
+copies_run(struct gpu *gpu, struct client *cl, struct job *j,
+    const struct drm_radeon_cs_reloc *relocs, struct xr_cs_buf *bufs,
+    uint32_t *w, uint32_t words)
+{
+	struct xr_mem *m = &gpu->mem;
+	struct xr_cs_why why;
+	uint64_t commands;
+	uint32_t i;
+	int error;
+
+	if (!m->gt->on)
+		return (EIO);
+	xr_mem_begin(m);
+	error = xr_mem_place(m, &gpu->commands_buf, false, &commands);
+	for (i = 0; error == 0 && i < j->n; i++) {
+		bufs[i].size = j->gems[i]->size;
+		error = xr_gem_place(j->gems[i], wants_card(&relocs[i]),
+		    &bufs[i].at);
+	}
+	if (error != 0)
+		return (error);
+	if (!xr_dma_check(w, words, bufs, j->n, &turks, &why)) {
+		if (gpu->refused++ < REFUSED_LOGGED)
+			xdrm_log("radeon: a program's copies refused: %s, "
+			    "at word %u (0x%x)\n", why.what, why.word, why.value);
+		return (EINVAL);
+	}
+	if (!gpu->copies.on || gpu->copies.at != commands + AT_COPIES) {
+		xr_dma_stop(&gpu->copies);
+		gpu->copies.hw = &m->gt->hw;
+		gpu->copies.ring = gpu->commands + AT_COPIES / 4;
+		gpu->copies.at = commands + AT_COPIES;
+		gpu->copies.words = COPIES_WORDS;
+		xr_dma_start(&gpu->copies);
+	}
+	if (xr_dma_run(&gpu->copies, w, words, COPIES_HANG_MS) != 0) {
+		cl->hangs++;
+		xdrm_log("radeon: the copy engine hung on a program's copies, "
+		    "and was reset\n");
+		return (EIO);
+	}
+	return (0);
+}
+
 static int
 ioctl_cs(struct xdrm_file *f, void *data)
 {
@@ -511,6 +571,7 @@ ioctl_cs(struct xdrm_file *f, void *data)
 	struct xr_cs_buf *bufs = NULL;
 	struct job *j = NULL;
 	struct request q;
+	uint32_t *copies = NULL;
 	uint32_t i, n;
 	bool moves;
 	int error;
@@ -527,7 +588,10 @@ ioctl_cs(struct xdrm_file *f, void *data)
 	/* (One more: none is not a size.) */
 	relocs = xdrm_zalloc((n + 1) * sizeof(*relocs));
 	bufs = xdrm_zalloc((n + 1) * sizeof(*bufs));
-	if (j == NULL || relocs == NULL || bufs == NULL)
+	if (q.copies)
+		copies = xdrm_zalloc(q.ib.length_dw * sizeof(*copies));
+	if (j == NULL || relocs == NULL || bufs == NULL ||
+	    (q.copies && copies == NULL))
 		error = ENOMEM;
 	else if (n != 0)
 		error = xdrm_copyin(q.relocs.chunk_data, relocs,
@@ -553,16 +617,23 @@ ioctl_cs(struct xdrm_file *f, void *data)
 	/* Its place among the commands is free once so many are done. A move
 	 * comes after all jobs there are, and dev->lock is held for it: they
 	 * are waited for here, where it isn't. */
-	if (error == 0 && dev->gpu_queued >= JOBS)
+	if (error == 0 && dev->gpu_queued >= JOBS && !q.copies)
 		error = xdrm_gpu_wait(dev, dev->gpu_queued + 1 - JOBS, 0, true);
-	if (error == 0 && moves)
+	if (error == 0 && (moves || q.copies))
 		error = xdrm_gpu_wait(dev, dev->gpu_queued, 0, true);
-	if (error == 0)
+	if (error == 0 && q.copies)
+		error = xdrm_copyin(q.ib.chunk_data, copies,
+		    q.ib.length_dw * 4);
+	else if (error == 0)
 		error = xdrm_copyin(q.ib.chunk_data, gpu->commands +
 		    AT_JOB(dev->gpu_queued % JOBS) / 4, q.ib.length_dw * 4);
-	if (error == 0)
+	if (error == 0 && q.copies)
+		error = copies_run(gpu, cl, j, relocs, bufs, copies,
+		    q.ib.length_dw);
+	else if (error == 0)
 		error = job_run(gpu, cl, j, relocs, bufs, q.ib.length_dw);
-	if (error != 0 && j != NULL) {
+	/* (A job of copies is over; one of the 3D engine's keeps its.) */
+	if ((error != 0 || q.copies) && j != NULL) {
 		for (i = 0; i < j->n; i++)
 			xdrm_gem_put(j->gems[i]);
 		xdrm_free(j);
@@ -570,6 +641,7 @@ ioctl_cs(struct xdrm_file *f, void *data)
 	xdrm_lock_unlock(gpu->lock);
 	xdrm_free(relocs);
 	xdrm_free(bufs);
+	xdrm_free(copies);
 	return (error);
 }
 
@@ -650,11 +722,11 @@ ioctl_card_info(struct xdrm_file *f, void *data)
 	case RADEON_INFO_ACTIVE_CU_COUNT:
 		break;
 	case RADEON_INFO_RING_WORKING:
-		/* The copy engine and the video ones are not for programs. */
-		if (in == RADEON_CS_RING_GFX || in == RADEON_CS_RING_COMPUTE)
+		/* The engines for video are not there. */
+		if (in == RADEON_CS_RING_GFX || in == RADEON_CS_RING_COMPUTE ||
+		    in == RADEON_CS_RING_DMA)
 			v = on;
-		else if (in != RADEON_CS_RING_DMA && in != RADEON_CS_RING_UVD &&
-		    in != RADEON_CS_RING_VCE)
+		else if (in != RADEON_CS_RING_UVD && in != RADEON_CS_RING_VCE)
 			return (EINVAL);
 		break;
 	case RADEON_INFO_TIMESTAMP:
@@ -1016,6 +1088,7 @@ xr_gem_suspend(struct xdrm_device *dev)
 		(void)xdrm_sleep(&dev->syncobjs, dev->lock, 0, false);
 	}
 	gpu->asleep = true;
+	xr_dma_stop(&gpu->copies);
 	error = xr_mem_empty(&gpu->mem);
 	xdrm_lock_unlock(dev->lock);
 	xdrm_lock_unlock(gpu->lock);

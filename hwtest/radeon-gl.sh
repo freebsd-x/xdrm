@@ -1,10 +1,12 @@
 #!/bin/sh
-# The installed Mesa on the Radeon's 3D engine (docs/radeon.md, step 12). As
-# root, on the text console, the desktop not running.
+# The installed Mesa on the Radeon's 3D engine, and its copy engine
+# (docs/radeon.md, steps 12 and 13). As root, on the text console, the desktop
+# not running.
 #   radeon-gl.sh
 # Loads the two drivers beside this script (the core too: the installed one is
-# older) with the engine offered to programs, has radeon-gl draw with Mesa's
-# OpenGL driver through it, and loads the installed drivers again. Nothing here is installed: after a
+# older) with the engines offered to programs, has radeon-copy copy with the
+# copy engine and radeon-gl draw with Mesa's OpenGL driver through them, and
+# loads the installed drivers again. Nothing here is installed: after a
 # restart everything is as before in any case.
 # Everything goes to gl-result.txt, on the disk line by line.
 D=$(cd "$(dirname "$0")" && pwd)
@@ -16,7 +18,7 @@ for f in radeon_TURKS_pfp_bin radeon_TURKS_me_bin radeon_BTC_rlc_bin; do
 done
 [ -e /usr/local/lib/dri/r600_dri.so ] || { echo "Mesa's driver for the card" \
     "is missing: pkg install mesa-dri"; exit 1; }
-for f in xdrm.ko xdrm_radeon.ko radeon-gl; do
+for f in xdrm.ko xdrm_radeon.ko radeon-copy radeon-gl; do
 	[ -s "$D/$f" ] || { echo "$f isn't beside this script"; exit 1; }
 done
 if fuser /dev/dri/* 2>/dev/null | grep -q '[0-9]'; then
@@ -47,12 +49,19 @@ if kldload "$D/xdrm.ko" && kenv -q hw.xdrm_radeon.programs=1 &&
     kldload "$D/xdrm_radeon.ko"; then
 	sleep 1
 	dmesg | tail -n 200 | grep -E 'drmn0|xdrm' >> "$R"
+	say "== radeon-copy"
+	timeout -k 5 120 "$D/radeon-copy" 2>&1 | tee -a "$R"
+	tail -n 1 "$R" | grep -q ': PASSED$' || rc=1
 	say "== radeon-gl"
-	# No copies by the card's other engine (it is not for programs yet);
-	# and nothing kept in root's name in a home directory.
-	# (And Mesa says why, if it doesn't take the card.)
-	R600_DEBUG=nodma MESA_SHADER_CACHE_DISABLE=true LIBGL_DEBUG=verbose \
+	# Nothing kept in root's name in a home directory. (And Mesa says
+	# why, if it doesn't take the card.)
+	MESA_SHADER_CACHE_DISABLE=true LIBGL_DEBUG=verbose \
 	    EGL_LOG_LEVEL=warning timeout -k 5 180 "$D/radeon-gl" 2>&1 | tee -a "$R"
+	tail -n 1 "$R" | grep -q ': PASSED$' || rc=1
+	# And once with Mesa copying with the 3D engine, as before: to compare.
+	say "== radeon-gl, Mesa not using the copy engine"
+	R600_DEBUG=nodma MESA_SHADER_CACHE_DISABLE=true \
+	    timeout -k 5 180 "$D/radeon-gl" 2>&1 | tee -a "$R"
 	tail -n 1 "$R" | grep -q ': PASSED$' || rc=1
 	sync
 	dmesg | tail -n 60 | grep -E 'drmn0|xdrm' >> "$R"

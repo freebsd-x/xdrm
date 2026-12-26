@@ -135,8 +135,6 @@ public:
         if (access("/usr/local/lib/dri/r600_dri.so", R_OK) != 0) GTEST_SKIP() << "no Mesa with r600 here";
         setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
         setenv("RADEON_THREAD", "false", 1);   // jobs go to the kernel where they are made
-        // Mesa would send copies to the card's other engine, which is not for programs yet.
-        setenv("R600_DEBUG", "nodma", 1);
         for (unsigned k = 0; k < XR_GT_PAGES; ++k) {
             cpu.push_back(std::aligned_alloc(4096, 4096));
             real.push_back(reinterpret_cast<uint64_t>(cpu.back())); low.push_back(0x1000ull * (k + 1));
@@ -159,8 +157,11 @@ public:
     void TearDown() override {
         if (xdrm_test_device() == nullptr) return;
         EXPECT_EQ(gsim_refused(), 0u) << "the kernel refused commands of Mesa's";
+        std::printf("  the copy engine: %u jobs, %u copies between buffers, %zu between tiles and rows\n", card.copy_jobs, card.copy_copies, card.tiled.size());
         for (uint32_t h : card.strangers) std::printf("  the made-up card doesn't know 0x%08x (op 0x%02x)\n", h, (h >> 8) & 0xff);
         EXPECT_EQ(card.unknown, 0u) << "commands the made-up card doesn't know";
+        EXPECT_EQ(card.copy_unknown, 0u) << "copies its copy engine doesn't know";
+        EXPECT_EQ(card.tiled_outside, 0u) << "copies outside the picture in tiles they describe";
         xdrm_test_destroy_device();
         EXPECT_EQ(card.faults, 0u); EXPECT_EQ(card.wild, 0u); EXPECT_EQ(card.stale_table, 0u);
         for (void* p : cpu) std::free(p);

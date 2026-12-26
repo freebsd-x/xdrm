@@ -4,6 +4,8 @@
 // Copyright (c) 2026 The FreeBSD-X Project
 #include <gtest/gtest.h>
 
+#include <chrono>
+
 #include <radeon_drm.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -16,6 +18,7 @@
 #include <vector>
 
 #include "../hwtest/radeon_program.h"
+#include "../hwtest/radeon_copies.h"
 #include "../os/user/xdrm_test.h"
 #include "xr_card_sim.h"
 #include "xr_gem_sim.h"
@@ -66,6 +69,7 @@ public:
         xdrm_test_hold_workers(false);
         for (int fd : fds) if (fd >= 0) xdrm_test_close(fd);
         xdrm_test_destroy_device();
+        EXPECT_EQ(card.reg[0xd000] & 1, 0u) << "the copy engine reads its ring no more";
         // The card knows no pages but the engine's own any more.
         unsigned known = 0;
         for (uint64_t n = XR_GT_PAGES; gt.on && n <= card.reg[0x157c] - card.reg[0x155c]; ++n) known += card.entry(n) & 1;
@@ -312,7 +316,8 @@ TEST_F(RadeonRun, TellsMesaAboutTheCard) {
     // The engines: the one for drawing (and computing) works; the others are not there.
     EXPECT_EQ(ask(fd, RADEON_INFO_RING_WORKING, RADEON_CS_RING_GFX).v, 1u);
     EXPECT_EQ(ask(fd, RADEON_INFO_RING_WORKING, RADEON_CS_RING_COMPUTE).v, 1u);
-    for (uint32_t ring : {RADEON_CS_RING_DMA, RADEON_CS_RING_UVD, RADEON_CS_RING_VCE}) {
+    EXPECT_EQ(ask(fd, RADEON_INFO_RING_WORKING, RADEON_CS_RING_DMA).v, 1u) << "the copy engine";
+    for (uint32_t ring : {RADEON_CS_RING_UVD, RADEON_CS_RING_VCE}) {
         const Asked a = ask(fd, RADEON_INFO_RING_WORKING, ring);
         EXPECT_EQ(a.error, 0); EXPECT_EQ(a.v, 0u) << ring;
     }
@@ -359,6 +364,7 @@ TEST_F(RadeonRun, TellsMesaAboutTheCard) {
     EXPECT_EQ(card.reg[0x3f40], 0u);
     EXPECT_EQ(ask(fd, RADEON_INFO_READ_REG, 0x8010).error, EBUSY);
     EXPECT_EQ(ask(fd, RADEON_INFO_RING_WORKING, RADEON_CS_RING_GFX).v, 0u);
+    EXPECT_EQ(ask(fd, RADEON_INFO_RING_WORKING, RADEON_CS_RING_DMA).v, 0u);
     EXPECT_EQ(ask(fd, RADEON_INFO_DEVICE_ID).v, kHalf | 0x6740);
     gsim_wake();
     EXPECT_EQ(ask(fd, RADEON_INFO_TIMESTAMP).error, 0);
@@ -381,6 +387,143 @@ TEST_F(RadeonRunBusClock, TheBusClockInstead) {
     const int fd = program()->fd;
     EXPECT_EQ(ask(fd, RADEON_INFO_CLOCK_CRYSTAL_FREQ).v, kHalf | 10000);
     EXPECT_EQ(ask(fd, RADEON_INFO_TILING_CONFIG).v, kHalf | 0x02) << "4 banks";
+}
+
+// A job for the card's copy engine: each copy reads the first of its two buffers and writes the second.
+int copies(rp* r, std::vector<uint32_t> w, std::vector<uint32_t> bufs, uint32_t ring = RADEON_CS_RING_DMA) {
+    std::vector<drm_radeon_cs_reloc> relocs(bufs.size());
+    for (size_t i = 0; i < bufs.size(); ++i) { relocs[i].handle = r->handle[bufs[i]]; relocs[i].read_domains = relocs[i].write_domain = RADEON_GEM_DOMAIN_GTT; }
+    uint32_t flags[2] = {0, ring};
+    drm_radeon_cs_chunk chunk[3] = {};
+    chunk[0].chunk_id = RADEON_CHUNK_ID_IB; chunk[0].length_dw = static_cast<uint32_t>(w.size()); chunk[0].chunk_data = reinterpret_cast<uint64_t>(w.data());
+    chunk[1].chunk_id = RADEON_CHUNK_ID_RELOCS; chunk[1].length_dw = static_cast<uint32_t>(relocs.size() * 4); chunk[1].chunk_data = reinterpret_cast<uint64_t>(relocs.data());
+    chunk[2].chunk_id = RADEON_CHUNK_ID_FLAGS; chunk[2].length_dw = 2; chunk[2].chunk_data = reinterpret_cast<uint64_t>(flags);
+    uint64_t chunks[3];
+    for (int i = 0; i < 3; ++i) chunks[i] = reinterpret_cast<uint64_t>(&chunk[i]);
+    drm_radeon_cs cs{};
+    cs.num_chunks = 3; cs.chunks = reinterpret_cast<uint64_t>(chunks);
+    return io(r->fd, DRM_IOCTL_RADEON_CS, &cs);
+}
+std::vector<uint32_t> copy(uint32_t sub, uint32_t count, uint32_t from, uint32_t to) { return {3u << 28 | sub << 20 | count, to, from, 0, 0}; }
+
+// (RP_THINGS is what the program draws with: only read here. RP_BACK is written anew by every drawing.)
+TEST_F(RadeonRun, TheCopyEngineCopiesForPrograms) {
+    rp* r = program();
+    const uint32_t* things = r->p[RP_THINGS];
+    uint32_t* back = r->p[RP_BACK];
+    std::memset(back, 0, 16384);
+    ASSERT_EQ(copies(r, copy(0x00, 64, 16, 0x100), {RP_THINGS, RP_BACK}), 0);
+    EXPECT_EQ(card.copy_jobs, 1u); EXPECT_EQ(card.copy_copies, 1u);
+    EXPECT_EQ(back[0x3f], 0u);
+    EXPECT_EQ(std::memcmp(back + 0x40, things + 4, 256), 0);
+    EXPECT_NE(std::memcmp(back + 0x40, back + 0x80, 256), 0) << "(it isn't nothing that was copied)";
+    EXPECT_EQ(back[0x80], 0u);
+    // By bytes, from and to anywhere; and two in one job, each with its own buffers.
+    std::vector<uint32_t> two = copy(0x40, 5, 0x41, 0x1003);
+    const std::vector<uint32_t> second = copy(0x00, 1, 0x100, 0x2000);
+    two.insert(two.end(), second.begin(), second.end());
+    ASSERT_EQ(copies(r, two, {RP_THINGS, RP_BACK, RP_BACK, RP_BACK}), 0);
+    EXPECT_EQ(std::memcmp(reinterpret_cast<char*>(back) + 0x1003, reinterpret_cast<const char*>(things) + 0x41, 5), 0);
+    EXPECT_EQ(back[0x400] & 0xffffff, 0u); EXPECT_EQ(back[0x402], 0u);
+    EXPECT_EQ(back[0x800], back[0x40]);
+    EXPECT_EQ(card.copy_jobs, 2u); EXPECT_EQ(card.copy_copies, 3u); EXPECT_EQ(card.copy_resets, 1u) << "started once";
+    // Having read all is not being done: it says when it is.
+    card.copy_busy_reads = 3;
+    ASSERT_EQ(copies(r, copy(0x00, 1, 0, 0), {RP_THINGS, RP_BACK}), 0);
+    EXPECT_EQ(card.copy_busy_reads, 0u);
+    drawsRight(r);
+    // What the 3D engine was given is done before a copy: here a job that never ends, until it is ended.
+    xdrm_test_hold_workers(true);
+    never(r);
+    ASSERT_EQ(rp_run(r), 0);
+    EXPECT_EQ(gt.resets, 0u);
+    ASSERT_EQ(copies(r, copy(0x00, 1, 0, 0), {RP_THINGS, RP_BACK}), 0);
+    EXPECT_EQ(gt.resets, 1u) << "the copy waited for it";
+    xdrm_test_hold_workers(false);
+    EXPECT_EQ(card.copy_jobs, 4u);
+    EXPECT_EQ(card.copy_unknown, 0u);
+}
+
+TEST_F(RadeonRun, CopiesThatReachOutsideAreRefused) {
+    rp* r = program();
+    uint32_t* back = r->p[RP_BACK];
+    for (uint32_t i = 0; i < 4096; ++i) back[i] = 0x11110000 + i;
+    EXPECT_EQ(copies(r, copy(0x00, 2049, 0, 0), {RP_THINGS, RP_BACK}), EINVAL) << "a word past the end of what is read";
+    EXPECT_EQ(copies(r, copy(0x00, 2049, 0, 0), {RP_BACK, RP_THINGS}), EINVAL) << "and of what is written";
+    EXPECT_EQ(copies(r, {2u << 28 | 1, 0, 0, 0x12345678}, {RP_THINGS, RP_BACK}), EINVAL) << "a write of words";
+    EXPECT_EQ(copies(r, {9u << 28, 0x0e60, 1}, {RP_THINGS, RP_BACK}), EINVAL) << "a register";
+    EXPECT_EQ(copies(r, copy(0x00, 1, 0, 0), {RP_THINGS}), EINVAL) << "one buffer";
+    EXPECT_EQ(gsim_refused(), 5u);
+    EXPECT_EQ(card.copy_jobs, 0u) << "none of it reached the engine";
+    EXPECT_EQ(copies(r, copy(0x00, 1, 0, 0), {RP_THINGS, RP_BACK}, RADEON_CS_RING_UVD), EINVAL);
+    EXPECT_EQ(copies(r, {}, {RP_THINGS, RP_BACK}), EINVAL);
+    for (uint32_t i = 0; i < 4096; ++i) ASSERT_EQ(back[i], 0x11110000 + i);
+    // The largest job there is fits its ring, more than once over.
+    std::vector<uint32_t> many;
+    for (int i = 0; i < 16384 / 5; ++i) { const auto c = copy(0x00, 1, 0, 4); many.insert(many.end(), c.begin(), c.end()); }
+    while (many.size() < 16384) many.push_back(0xf0000000);
+    std::vector<uint32_t> pairs;
+    for (int i = 0; i < 16384 / 5; ++i) { pairs.push_back(RP_BACK); pairs.push_back(RP_BACK); }
+    ASSERT_EQ(copies(r, copy(0x00, 1, 0, 4), {RP_BACK, RP_BACK}), 0);      // (so that those go over the ring's end in their middle)
+    for (int i = 0; i < 9; ++i) ASSERT_EQ(copies(r, many, pairs), 0) << i;
+    EXPECT_EQ(card.copy_copies, 1 + 9u * (16384 / 5));
+    EXPECT_EQ(back[1], 0x11110000u);
+    many.push_back(0xf0000000);
+    EXPECT_EQ(copies(r, many, pairs), EINVAL) << "one word more than a job may have";
+}
+
+TEST_F(RadeonRun, ACopyEngineThatHangsIsResetAndGoesOn) {
+    rp *r = program(), *other = program();
+    const std::vector<uint32_t> one = copy(0x00, 1, 0, 8);
+    ASSERT_EQ(copies(r, one, {RP_THINGS, RP_BACK}), 0);
+    card.copies_hang = true;
+    const uint64_t from = card.clock;
+    EXPECT_EQ(copies(r, one, {RP_THINGS, RP_BACK}), EIO);
+    EXPECT_GE(card.clock - from, 1000'000'000ull); EXPECT_LT(card.clock - from, 1200'000'000ull) << "after a second";
+    EXPECT_EQ(card.copy_resets, 2u);
+    EXPECT_EQ(card.reg[0xd000] & 1, 0u) << "off";
+    card.copies_hang = false;
+    other->p[RP_BACK][2] = 0;
+    const unsigned before = card.copy_copies;
+    ASSERT_EQ(copies(other, one, {RP_THINGS, RP_BACK}), 0) << "started again";
+    EXPECT_EQ(card.copy_copies, before + 1) << "and nothing of what was in its ring before";
+    EXPECT_EQ(other->p[RP_BACK][2], other->p[RP_THINGS][0]);
+    EXPECT_EQ(card.copy_resets, 3u);
+    drawsRight(other);
+    // Whose copies hang it three times gets no more of either engine.
+    card.copies_hang = true;
+    for (int i = 0; i < 2; ++i) EXPECT_EQ(copies(r, one, {RP_THINGS, RP_BACK}), EIO);
+    card.copies_hang = false;
+    const unsigned jobs = card.copy_jobs;
+    EXPECT_EQ(copies(r, one, {RP_THINGS, RP_BACK}), EIO);
+    EXPECT_EQ(card.copy_jobs, jobs);
+    EXPECT_EQ(rp_draw(r), EIO);
+    ASSERT_EQ(copies(other, one, {RP_THINGS, RP_BACK}), 0);
+    drawsRight(other);
+}
+
+TEST_F(RadeonRun, TheCopyEngineSleepsAndWakes) {
+    rp* r = program();
+    ASSERT_EQ(copies(r, copy(0x00, 1, 12, 0), {RP_THINGS, RP_BACK}), 0);
+    ASSERT_EQ(gsim_sleep(), 0);
+    EXPECT_EQ(card.reg[0xd000] & 1, 0u) << "off before the card is";
+    card.reg[0xd004] = 0; card.reg[0xd008] = card.reg[0xd00c] = 0;      // (as a card that was off has it)
+    gsim_wake();
+    r->p[RP_BACK][1] = ~r->p[RP_THINGS][3];
+    ASSERT_EQ(copies(r, copy(0x00, 1, 12, 4), {RP_THINGS, RP_BACK}), 0);
+    EXPECT_EQ(r->p[RP_BACK][1], r->p[RP_THINGS][3]);
+    EXPECT_EQ(card.copy_resets, 3u) << "started, stopped, started";
+}
+
+// What hwtest/radeon-copy asks of the machine's card, of the made-up one.
+double seconds() { return static_cast<double>(std::chrono::steady_clock::now().time_since_epoch().count()) * 1e-9; }
+TEST_F(RadeonRun, WhatTheMachineTestCopies) {
+    rc c{};
+    c.fd = program()->fd; c.io = io; c.map = map; c.now = seconds;
+    EXPECT_EQ(rc_all(&c), 0);
+    EXPECT_EQ(gsim_refused(), 7u) << "three between buffers, two for each picture in tiles";
+    EXPECT_EQ(card.tiled.size(), 6u); EXPECT_EQ(card.tiled_outside, 0u);
+    EXPECT_EQ(card.copy_unknown, 0u);
 }
 
 }  // namespace
