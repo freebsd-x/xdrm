@@ -290,7 +290,10 @@ software on it whatever the kernel driver does.
    whenever it thinks it better, and takes it for there on this
    generation without asking: that is the next step. (This one was run
    with `R600_DEBUG=nodma`: Mesa then copies with the 3D engine.)
-13. **The copy engine for programs** (NOT yet run on the iMac): the jobs
+13. **The copy engine for programs** (passes on the iMac, 2026-12-26, on
+   the text console: its own copies right word by word, 998 MB a
+   second; Mesa's pictures right with it and without; nothing reset;
+   not yet with the desktop): the jobs
    Mesa sends it (`RADEON_CS_RING_DMA`) are looked through (`xr_dma.c`,
    after Linux's `evergreen_dma_cs_parse`) and run. Only what Mesa
    sends this generation is let through: copies between buffers, by
