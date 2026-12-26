@@ -255,7 +255,16 @@ software on it whatever the kernel driver does.
    through libdrm on the made-up card, which runs the commands and
    draws). Known: a program can still slow others by 5 s three times;
    and the mapping of a buffer that is on the card waits for all jobs.
-12. **Mesa on top** (on the made-up card; not run on the iMac yet): the
+12. **Mesa on top** (passes on the iMac, 2026-12-26, on the text console:
+   Mesa 26.2.2 says "AMD TURKS (DRM 2.50.0)", OpenGL ES 3.1; a
+   triangle, a texture, a drawn picture as a texture, depth, four
+   samples a pixel and a picture of 1024x1024 all come back right to
+   the pixel; the first drawing 0.8 ms; 500 blended pictures of
+   1024x1024 in 673 ms, 780 million pixels a second, where Mesa's
+   software drawing on this machine's processor did 1525 million; 2000
+   small triangles 347 ms, software 180 ms. Not faster than the
+   processor in these two, then: to be measured properly in step 13
+   before the desktop uses it). The
    installed Mesa's OpenGL driver for this generation (`r600`,
    unchanged) starts on the driver and draws. What it asks first is
    `DRM_RADEON_INFO` (`ioctl_card_info` in `xr_gem.c`), answered as
