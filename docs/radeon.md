@@ -120,10 +120,9 @@ software on it whatever the kernel driver does.
    63 us; halted again, its other registers and the display's read as
    before.
 
-7. **A rectangle and a triangle** (on the iMac 2026-12-26 the first drawing
-   hung the card, twice, each time freshly switched on; the try below is the
-   next): the same try goes on after the register write. It writes the 3D
-   engine's part of Linux's one-time set-up (`evergreen_gpu_init`: about 40
+7. **A rectangle and a triangle** (on the iMac 2026-12-26: it draws both):
+   the same try goes on after the register write. It writes the 3D engine's
+   part of Linux's one-time set-up (`evergreen_gpu_init`: about 40
    registers in 0x8000-0x9fff and 0x28000-0x28fff and two at 0x3f90, saved
    first and put back; nothing of the display, the memory controller or the
    bus), sends the state a drawing begins with, two small shaders, a 256x256
@@ -137,7 +136,14 @@ software on it whatever the kernel driver does.
    the reset between them left that part out, so it stayed stuck
    (0xa0007828). Now the set-up comes first, with the four registers of the
    textures' caches it lacked, and an engine that hangs, or is found hung,
-   is reset whole as Linux does (`evergreen_gpu_soft_reset`). The sequence
+   is reset whole as Linux does (`evergreen_gpu_soft_reset`). With that,
+   on a card an earlier try had left hung and with no power off between: both
+   were right to the pixel in 182 us, in tiles of 4x2 blocks (within a tile
+   of 8x8 the bits of the place are x0 x1 y0 x2 y1 y2). In rows the card
+   drew too, but not where the CPU looked: of 12288 pixels 9216 were wrong,
+   so what "rows" are to the card is open. The texture caches' two registers
+   (0x3f90, 0x9148) read 0xffff0000 as found; whether they or the rest of
+   the set-up cured the hang was not tried apart. The sequence
    and its tables follow Linux 3.8's copy with this engine
    (`r600_blit_kms.c`, `evergreen_blit_shaders.c`, MIT). Run as step 6.
 

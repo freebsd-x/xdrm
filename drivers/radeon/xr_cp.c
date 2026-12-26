@@ -28,7 +28,7 @@
  * finding each pixel's place in them (at()): tiles of 8x8 pixels in rows, and
  * within a tile first row after row (as understood, not confirmed: the Linux
  * files don't say), then in the order AMD's address library is remembered to
- * have for 32-bit pixels (not confirmed either). The report says which
+ * have for 32-bit pixels (this is the one: the iMac, 2026-12-26). The report says which
  * layout drew right; when a layout does not, the memory of one tile is logged,
  * and as every texel says where it is from, the card's order can be read off.
  *
@@ -571,7 +571,8 @@ static const struct layout layouts[] = {
  * either row after row (as understood, not confirmed), or 4 across, then 2
  * down, then those 4x2 blocks 2 across and 4 down: the bits of the place are
  * x0 x1 y0 x2 y1 y2, as AMD's address library is remembered to have it for
- * 32-bit pixels that can be shown (not in the Linux files; not confirmed).
+ * 32-bit pixels that can be shown (not in the Linux files; the iMac's card
+ * drew right in it, 2026-12-26).
  */
 static uint32_t
 at(const struct layout *l, uint32_t x, uint32_t y)
