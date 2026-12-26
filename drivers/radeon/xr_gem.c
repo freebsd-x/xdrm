@@ -278,10 +278,16 @@ jobs_done(struct gpu *gpu)
 	 * since the last look, or what one left set. The page table held, but
 	 * the picture is not what was meant. */
 	if (gt->on && (refused = xr_gart_refused_new(&gt->table, &page)) != 0 &&
-	    gt->refusals++ < REFUSED_LOGGED)
+	    gt->refusals++ < REFUSED_LOGGED) {
+		uint64_t at = 0, size = 0;
+
+		(void)xr_mem_near(&gpu->mem, (uint64_t)page << 12, &at, &size);
 		xdrm_log("radeon: the page table refused the card an access: "
-		    "status 0x%x, page 0x%x (job %u was the last given)\n",
-		    refused, page, gt->seq);
+		    "status 0x%x, page 0x%x (job %u was the last given; the "
+		    "buffer bound at or before it now: 0x%jx, of 0x%jx "
+		    "bytes)\n", refused, page, gt->seq, (uintmax_t)at,
+		    (uintmax_t)size);
+	}
 	/* It was reset: the job it hung at is the first not done then. (If
 	 * that was a move, nobody's.) */
 	if (gt->resets != gpu->resets_seen) {

@@ -71,6 +71,11 @@ struct xr_mem {
 void xr_mem_init(struct xr_mem *m, struct xr_gt *gt, uint64_t first,
     uint64_t end, uint64_t (*bus)(void *pages, size_t i));
 
+/* For the log: the bound run this address is in, or else the last that ends
+ * at or before it. False if there is neither. */
+bool xr_mem_near(const struct xr_mem *m, uint64_t addr, uint64_t *at,
+    uint64_t *size);
+
 /* What is placed from here on is wanted at the same time. */
 void xr_mem_begin(struct xr_mem *m);
 /*

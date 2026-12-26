@@ -31,6 +31,22 @@ space_init(struct xr_space *s, uint64_t start, uint64_t end)
 	s->used = 0;
 }
 
+bool
+xr_mem_near(const struct xr_mem *m, uint64_t addr, uint64_t *at,
+    uint64_t *size)
+{
+	const struct xr_run *r, *found = NULL;
+
+	TAILQ_FOREACH(r, &m->table.runs, link)
+		if (r->at <= addr)
+			found = r;
+	if (found == NULL)
+		return (false);
+	*at = found->at;
+	*size = found->size;
+	return (true);
+}
+
 /* The first gap it fits in. */
 static bool
 take(struct xr_space *s, struct xr_run *r, uint64_t size, uint64_t align)
