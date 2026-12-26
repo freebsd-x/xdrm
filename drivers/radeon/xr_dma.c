@@ -265,7 +265,9 @@ xr_dma_check(uint32_t *words, uint32_t count, const struct xr_cs_buf *bufs,
 #define  DMA_IDLE		(1u << 0)
 #define DMA_SEM_INCOMPLETE	0xd044u
 #define DMA_SEM_WAIT_FAIL	0xd048u
+#define DMA_TILING_CONFIG	0xd0b8u		/* how the card lays out tiles */
 #define DMA_MODE		0xd0bcu
+#define GB_ADDR_CONFIG		0x98f8u		/* the same, of the 3D engine */
 
 static uint32_t
 rd(const struct xr_dma *d, uint32_t reg)
@@ -302,6 +304,9 @@ xr_dma_start(struct xr_dma *d)
 	while ((1u << log2) < d->words)
 		log2++;
 	reset(d);
+	/* Tiles as the 3D engine has them (Linux: evergreen_gpu_init), or a
+	 * picture it drew comes out of this one's copies jumbled. */
+	wr(d, DMA_TILING_CONFIG, rd(d, GB_ADDR_CONFIG));
 	wr(d, DMA_SEM_INCOMPLETE, 0);
 	wr(d, DMA_SEM_WAIT_FAIL, 0);
 	/* Its read pointer is read from its register: copied nowhere, and no

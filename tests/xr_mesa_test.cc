@@ -162,6 +162,7 @@ public:
         EXPECT_EQ(card.unknown, 0u) << "commands the made-up card doesn't know";
         EXPECT_EQ(card.copy_unknown, 0u) << "copies its copy engine doesn't know";
         EXPECT_EQ(card.tiled_outside, 0u) << "copies outside the picture in tiles they describe";
+        EXPECT_EQ(card.tiled_jumbled, 0u) << "copies with tiles not laid out as the 3D engine's";
         xdrm_test_destroy_device();
         EXPECT_EQ(card.faults, 0u); EXPECT_EQ(card.wild, 0u); EXPECT_EQ(card.stale_table, 0u);
         for (void* p : cpu) std::free(p);

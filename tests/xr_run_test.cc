@@ -507,12 +507,13 @@ TEST_F(RadeonRun, TheCopyEngineSleepsAndWakes) {
     ASSERT_EQ(copies(r, copy(0x00, 1, 12, 0), {RP_THINGS, RP_BACK}), 0);
     ASSERT_EQ(gsim_sleep(), 0);
     EXPECT_EQ(card.reg[0xd000] & 1, 0u) << "off before the card is";
-    card.reg[0xd004] = 0; card.reg[0xd008] = card.reg[0xd00c] = 0;      // (as a card that was off has it)
+    card.reg[0xd004] = 0; card.reg[0xd008] = card.reg[0xd00c] = 0; card.reg[0xd0b8] = 0;      // (as a card that was off has it)
     gsim_wake();
     r->p[RP_BACK][1] = ~r->p[RP_THINGS][3];
     ASSERT_EQ(copies(r, copy(0x00, 1, 12, 4), {RP_THINGS, RP_BACK}), 0);
     EXPECT_EQ(r->p[RP_BACK][1], r->p[RP_THINGS][3]);
     EXPECT_EQ(card.copy_resets, 3u) << "started, stopped, started";
+    EXPECT_EQ(card.reg[0xd0b8], 0x02010002u) << "and told again how tiles are laid out";
 }
 
 // What hwtest/radeon-copy asks of the machine's card, of the made-up one.
@@ -523,6 +524,7 @@ TEST_F(RadeonRun, WhatTheMachineTestCopies) {
     EXPECT_EQ(rc_all(&c), 0);
     EXPECT_EQ(gsim_refused(), 7u) << "three between buffers, two for each picture in tiles";
     EXPECT_EQ(card.tiled.size(), 6u); EXPECT_EQ(card.tiled_outside, 0u);
+    EXPECT_EQ(card.tiled_jumbled, 0u) << "tiles laid out as the 3D engine's";
     EXPECT_EQ(card.copy_unknown, 0u);
 }
 

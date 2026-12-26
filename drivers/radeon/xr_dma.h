@@ -41,7 +41,8 @@ struct xr_dma {
 	bool on;
 };
 
-/* Reset and started, as Linux does (r600_dma_resume): no firmware. */
+/* Reset and started, as Linux does (r600_dma_resume): no firmware. The 3D
+ * engine is set up by then: this one is told to lay out tiles as it does. */
 void xr_dma_start(struct xr_dma *d);
 /*
  * Runs these commands, 32 fewer than the ring holds at most, and waits for

@@ -302,7 +302,11 @@ software on it whatever the kernel driver does.
    where a row lies from the size and layout in the command; here the
    whole picture so described must lie in its buffer, in whole tiles,
    and the rows copied in the picture.
-   The engine needs no firmware. Its ring (128 KB) lies in the kernel's
+   The engine needs no firmware, but must be told how the card lays
+   out tiles (`DMA_TILING_CONFIG`, as the 3D engine's `GB_ADDR_CONFIG`):
+   without that its own copies into tiles and back still agree, but a
+   picture the 3D engine drew comes out jumbled (the first run on the
+   iMac, 2026-12-26). Its ring (128 KB) lies in the kernel's
    memory beside the 3D engine's jobs; it is started with the first job
    and again after sleep. A job is run at once, and waited for with the
    lock held: first for all the 3D engine was given before, so the two

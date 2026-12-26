@@ -44,6 +44,7 @@ struct Card {
     unsigned copy_busy_reads = 0;    // it says "busy" so many times more, with all read
     std::vector<std::vector<uint32_t>> tiled;   // its copies between tiles and rows
     unsigned tiled_outside = 0;      // of those, bytes outside the picture they describe
+    unsigned tiled_jumbled = 0;      // and those done when it was not told how the 3D engine lays out tiles
     unsigned stale = 0;              // run without the CPU's writes flushed
     unsigned loaded_running = 0;     // a program loaded while it ran
     bool flushed = true;
@@ -322,6 +323,7 @@ struct Card {
         const uint64_t pixel = 1ull << ((w[2] >> 24) & 7), pitch = ((w[3] & 0x7ff) + 1) * 8, slice = (static_cast<uint64_t>(w[4]) + 1) * 64;
         const uint64_t x = w[5] & 0x3fff, z = (w[5] >> 18) & 0x7ff, y = w[6] & 0x3fff, bytes = (w[0] & 0xfffff) * 4ull;
         const bool detile = w[2] >> 31, spread = ((w[2] >> 27) & 0xf) == 4;
+        if (reg[0xd0b8] != reg[0x98f8] || reg[0x98f8] == 0) ++tiled_jumbled;
         for (uint64_t i = 0; i < bytes; ++i) {
             const uint64_t in_row = (x * pixel + i) % (pitch * pixel), row = y + (x * pixel + i) / (pitch * pixel);
             uint64_t col = in_row / pixel, tile = col / 8;
