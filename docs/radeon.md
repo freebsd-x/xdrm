@@ -357,6 +357,28 @@ software on it whatever the kernel driver does.
    `hwtest/radeon-desk` measures frames like the desktop's with Mesa's
    OpenGL on the card, to know how fast the card is at such work (not
    yet run on the machine).
+   The desktop itself, 2026-12-26, on the iMac without a screen: the
+   compositor, the shell and seven apps (each with its own Vulkan
+   device) drew on the card through Terakan, and their pictures are the
+   processor's but for rounding and what had changed meanwhile. 1373
+   jobs, none hung, none refused by the checker. What it took:
+   - Jobs of up to 32768 words (Terakan's command buffers; Mesa's
+     OpenGL sends 16384 at most). With less a full window's frame was
+     turned away, and Terakan crashed in its error message.
+   - The card keeps saying what its page table last refused, also over
+     the driver being loaded anew: the next start's own check failed on
+     it. It is told to forget at the start (bit 0 of 0x1430, taken from
+     what Linux does for context 1; the iMac's card obeys), and looked
+     at when jobs are done: logged, and counted in `gpu_status`.
+   Known: each program's start has the card read a page of a buffer
+   that was let go before (on the iMac the last page of a 4 MB one, 33
+   times in that run). The page table sends such reads to the dummy
+   page, and the pictures are right. Whether Terakan leaves the state
+   that points there or the driver's cleaning between programs should
+   take it away is not known; Linux does not look at this record.
+   Not yet: the compositor draws on a card only if the screen can show
+   the card's own frames, so on a real start it still draws by the
+   processor.
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with
