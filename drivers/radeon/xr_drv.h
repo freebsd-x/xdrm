@@ -18,6 +18,9 @@ struct xr_hw {
 	uint32_t (*rd)(void *arg, uint32_t reg);
 	void (*wr)(void *arg, uint32_t reg, uint32_t val);
 	void (*delay_us)(void *arg, unsigned us);	/* may sleep */
+	/* Write a register through the index and data pair. For a machine
+	 * where something else uses the pair too, and has a lock. Optional. */
+	void (*wr_far)(void *arg, uint32_t reg, uint32_t val);
 	/* Video memory from its start, as far as the CPU sees it (BAR 0),
 	 * mapped write-combining. */
 	void *vram;
@@ -33,6 +36,9 @@ struct xr_hw {
 	void (*console_restore)(void *arg);
 	void (*log)(void *arg, const char *line);	/* optional */
 };
+
+/* Of video memory, all the display uses is below this. */
+#define XR_VRAM_NOT_DISPLAY	0x6200000u
 
 /*
  * Build the device around the screen the firmware lit; nothing is written

@@ -172,8 +172,24 @@ software on it whatever the kernel driver does.
    the iMac: the processor ran a ring in the machine's memory (one command
    in 61 us, as from video memory), the card wrote both words to it and no
    other page, no access was refused, and all registers went back. The
-   driver will take its pages the same way. After it: commands from
-   programs, interrupts.
+   driver takes its pages the same way.
+9. **The engine on in the driver** (written, passes on the simulated card;
+   not run on the iMac yet): `drivers/radeon/xr_gt.c`, on the code of steps
+   7 and 8. It stays on beside the desktop, above the display's part of
+   video memory (from 98 MB). New: "done" signals (the card writes a number
+   to memory once all before it is drawn), the interrupt that comes with
+   one, and the recovery of an engine that hangs. The interrupts need a
+   third program of AMD's, for the "RLC"; without it, or if none comes, the
+   driver looks at the number instead. The three programs are FreeBSD's
+   packages `gpu-firmware-radeon-kmod-turks` and `-btc`; without them there
+   is no 3D and all else is as before. Off unless asked for: tunable
+   `hw.xdrm_radeon.gt=1`, or `sysctl dev.drmn.0.gpu=1` (on, and tested: the
+   rectangle and the triangle), `=2` (hung on purpose as well, recovered,
+   drawn again), `=0` (off). `dev.drmn.0.gpu_status` says how it went;
+   `hw.xdrm_radeon.irq=0`: no interrupts. `hwtest/radeon-gt.sh` runs it all.
+   No program can use it yet: buffers and commands of theirs come next.
+   The cursor is moved through the same index and data registers as the
+   engine's context registers: both now go through one lock.
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with

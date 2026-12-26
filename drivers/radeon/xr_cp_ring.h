@@ -57,6 +57,26 @@ bool xr_cp_word(struct xr_cp_ring *c, uint32_t *took_us);
  * it read what was put, waiting until it has. */
 void xr_cp_put_nothing(struct xr_cp_ring *c, unsigned n);
 bool xr_cp_run(struct xr_cp_ring *c, unsigned most_ms);
+/* For the driver (xr_gt.c). Commands are put, then seen by a kick; the caller
+ * sees to it that there is room. */
+void xr_cp_put_fence(struct xr_cp_ring *c, uint64_t where, uint32_t seq);
+void xr_cp_put_wait(struct xr_cp_ring *c, uint64_t where, uint32_t what);
+void xr_cp_kick(struct xr_cp_ring *c);
+uint32_t xr_cp_room(const struct xr_cp_ring *c);
+/* Halted, and nothing at work: as the firmware leaves it. */
+bool xr_cp_at_rest(const struct xr_cp_ring *c);
+/* All of the 3D engine reset, and halted. False: still not at rest. */
+bool xr_cp_reset(const struct xr_cp_ring *c);
+/* The one-time registers written, and the state a drawing context is cleared
+ * to put into the ring (not run yet). After each start. */
+void xr_cp_set_up(struct xr_cp_ring *c);
+/* The try's rectangle and triangle, in c->mem (at c->base for the card), of
+ * which XR_CP_TRY_BYTES are used: prepared, put, looked at. */
+#define XR_CP_TRY_BYTES		(2u << 20)
+void xr_cp_try_prepare(struct xr_cp_ring *c);
+void xr_cp_try_put(struct xr_cp_ring *c, bool triangle);
+bool xr_cp_try_right(const struct xr_cp_ring *c);
+
 /* Halts it and puts the kept registers back. False if one of them does not
  * read as it was, or it would not halt. */
 bool xr_cp_stop(struct xr_cp_ring *c);

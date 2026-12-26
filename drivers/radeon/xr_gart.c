@@ -93,7 +93,7 @@
  * (R600_PTE_*, RADEON_GART_PAGE_*, RADEON_WB_*), evergreend.h, nid.h.
  */
 #include "xr_gart.h"
-#include "xr_cp_ring.h"
+#include "xr_gart_table.h"
 
 #ifdef _KERNEL
 #include <sys/param.h>
@@ -181,9 +181,8 @@
 #define CP_RB_RPTR		0x8700u
 #define PACKET3_NOP_ALL		(0xc0001000u | (0x3fffu << 16))
 
-#define RANGE_BYTES		(16ull << 20)
-#define ENTRIES			((unsigned)(RANGE_BYTES / XR_GART_PAGE))
-#define TABLE_ROOM		(64u << 10)	/* the table is half of it */
+#define ENTRIES			((unsigned)(XR_GART_RANGE / XR_GART_PAGE))
+#define TABLE_ROOM		XR_GART_TABLE_ROOM	/* the table is half of it */
 #define AT_UNMAPPED		(32u << 10)	/* named to the aperture; unused */
 #define ADDRESS_BITS		40		/* the card's, and the bus's for it */
 
@@ -208,25 +207,11 @@ static const uint32_t kept[] = {
 	VM_CONTEXT0_CNTL
 };
 #define KEPT	(sizeof(kept) / sizeof(kept[0]))
+_Static_assert(KEPT == XR_GART_KEPT, "xr_gart_table.h has another number");
 #define TLBS	7u				/* the first of them */
 
-struct gart {
-	const struct xr_engine_hw *hw;
-	const struct xr_gart_pages *pages;
-	volatile uint64_t *table;	/* in video memory */
-	uint64_t table_at;		/* its address, as the card counts */
-	uint64_t first, last;		/* the range, as the card counts */
-	uint32_t was[KEPT];
-	bool begun;			/* something of the table's registers written */
-	/* The system aperture was never set: the try sets it, to these. */
-	bool sets_sys, sys_begun;
-	uint32_t sys_to[3], sys_was[3];
-	struct xr_cp_ring cp;
-	bool cp_begun;
-};
-
 static void
-say(const struct gart *g, const char *fmt, uint64_t a, uint64_t b)
+say(const struct xr_gart *g, const char *fmt, uint64_t a, uint64_t b)
 {
 	char line[160];
 
@@ -237,13 +222,13 @@ say(const struct gart *g, const char *fmt, uint64_t a, uint64_t b)
 	g->hw->log(g->hw->arg, line);
 }
 
-static uint32_t rd(const struct gart *g, uint32_t r) { return (g->hw->rd(g->hw->arg, r)); }
-static void wr(const struct gart *g, uint32_t r, uint32_t v) { g->hw->wr(g->hw->arg, r, v); }
-static void wait_us(const struct gart *g, unsigned us) { g->hw->delay_us(g->hw->arg, us); }
+static uint32_t rd(const struct xr_gart *g, uint32_t r) { return (g->hw->rd(g->hw->arg, r)); }
+static void wr(const struct xr_gart *g, uint32_t r, uint32_t v) { g->hw->wr(g->hw->arg, r, v); }
+static void wait_us(const struct xr_gart *g, unsigned us) { g->hw->delay_us(g->hw->arg, us); }
 
 /* Write a register, and log what it was, and what it is now. */
 static void
-set(const struct gart *g, uint32_t reg, uint32_t val)
+set(const struct xr_gart *g, uint32_t reg, uint32_t val)
 {
 	char line[160];
 	uint32_t was = rd(g, reg);
@@ -257,7 +242,7 @@ set(const struct gart *g, uint32_t reg, uint32_t val)
 }
 
 static volatile uint32_t *
-page(const struct gart *g, unsigned k)
+page(const struct xr_gart *g, unsigned k)
 {
 
 	return ((volatile uint32_t *)g->pages->cpu[k]);
@@ -268,7 +253,7 @@ static uint32_t still(unsigned k, uint32_t i) { return (0x77000000u | k << 12 | 
 
 /* What the card says of accesses it refused. */
 static void
-faults(const struct gart *g, struct xr_gart_report *rep, const char *when)
+faults(const struct xr_gart *g, struct xr_gart_report *rep, const char *when)
 {
 	uint32_t status = rd(g, VM_CONTEXT0_PROTECTION_FAULT_STATUS);
 	uint32_t addr = rd(g, VM_CONTEXT0_PROTECTION_FAULT_ADDR);
@@ -294,7 +279,7 @@ faults(const struct gart *g, struct xr_gart_report *rep, const char *when)
 /* The card is to forget what it remembers of the table
  * (evergreen_pcie_gart_tlb_flush). False if it says it could not. */
 static bool
-flush(const struct gart *g)
+flush(const struct xr_gart *g)
 {
 	uint32_t i, answer = 0;
 
@@ -317,17 +302,25 @@ flush(const struct gart *g)
 	return (true);
 }
 
+/* What the try's pages hold before it. */
+static void
+mark_pages(struct xr_gart *g)
+{
+	uint32_t i, k;
+
+	for (k = 0; k < g->pages->count; k++)
+		for (i = 0; i < XR_GART_PAGE / 4; i++)
+			page(g, k)[i] = k >= PAGE_RING && k < PAGE_NOTES ?
+			    PACKET3_NOP_ALL : still(k, i);
+}
+
 /* The table: every entry the dummy page's, then the pages given. */
-static bool
-build(struct gart *g)
+bool
+xr_gart_fill(struct xr_gart *g)
 {
 	const struct xr_gart_pages *p = g->pages;
 	uint32_t i, k;
 
-	for (k = 0; k < p->count; k++)
-		for (i = 0; i < XR_GART_PAGE / 4; i++)
-			page(g, k)[i] = k >= PAGE_RING && k < PAGE_NOTES ?
-			    PACKET3_NOP_ALL : still(k, i);
 	for (i = 0; i < ENTRIES; i++)
 		g->table[i] = p->bus[PAGE_DUMMY] | PTE_DUMMY;
 	for (k = PAGE_RING; k < p->count; k++)
@@ -352,7 +345,7 @@ static const uint32_t sys_regs[3] = { MC_VM_SYSTEM_APERTURE_LOW_ADDR,
 
 /* The system aperture as it was found. Only with every L1 TLB off. */
 static bool
-aperture_back(struct gart *g)
+aperture_back(struct xr_gart *g)
 {
 	unsigned i;
 	bool ok = true;
@@ -381,7 +374,7 @@ aperture_back(struct gart *g)
 /* evergreen_mc_program's three, for a card not on AGP, and no more of it:
  * before any L1 TLB is on. */
 static bool
-aperture(struct gart *g)
+aperture(struct xr_gart *g)
 {
 	unsigned i;
 
@@ -402,8 +395,8 @@ aperture(struct gart *g)
 }
 
 /* evergreen_pcie_gart_enable, for a Turks. */
-static bool
-enable(struct gart *g)
+bool
+xr_gart_on(struct xr_gart *g)
 {
 	unsigned i;
 
@@ -438,7 +431,7 @@ enable(struct gart *g)
 
 /* The pages the card had no reason to write. */
 static bool
-others_kept(const struct gart *g)
+others_kept(const struct xr_gart *g)
 {
 	uint32_t i, k, wrong = 0, fk = 0, fi = 0;
 
@@ -461,26 +454,23 @@ others_kept(const struct gart *g)
 }
 
 /*
- * The processor halted and its registers back; then the table off as
- * evergreen_pcie_gart_disable has it, the card told to forget it, and the
- * registers of it as they were. Last, and only once every L1 TLB reads as
- * off, the system aperture, if the try had set it.
+ * The table off as evergreen_pcie_gart_disable has it, the card told to
+ * forget it, and the registers of it as they were. Last, and only once every
+ * L1 TLB reads as off, the system aperture, if it was set here.
  */
-static void
-stop(struct gart *g, struct xr_gart_report *rep)
+bool
+xr_gart_off(struct xr_gart *g)
 {
 	unsigned i;
+	bool ok = true;
 
-	rep->restored = true;
-	if (g->cp_begun && !xr_cp_stop(&g->cp))
-		rep->restored = false;
 	if (!g->begun) {
 		say(g, "the table was never on", 0, 0);
-		if (g->sys_begun && !aperture_back(g))
-			rep->restored = false;
-		return;
+		if (g->sys_begun)
+			ok = aperture_back(g);
+		g->sys_begun = false;
+		return (ok);
 	}
-	faults(g, rep, "at the end");
 	wr(g, VM_CONTEXT0_CNTL, 0);
 	wr(g, VM_CONTEXT1_CNTL, 0);
 	wr(g, VM_L2_CNTL, L2_OFF);
@@ -496,87 +486,190 @@ stop(struct gart *g, struct xr_gart_report *rep)
 			say(g, "register 0x%llx reads 0x%llx,", kept[i],
 			    rd(g, kept[i]));
 			say(g, "  not 0x%llx as before", g->was[i], 0);
-			rep->restored = false;
+			ok = false;
 		}
 	if (((rd(g, VM_CONTEXT0_CNTL) | rd(g, VM_CONTEXT1_CNTL)) &
 	    ENABLE_CONTEXT) != 0) {
 		say(g, "the table would not go off: 0x%llx, 0x%llx",
 		    rd(g, VM_CONTEXT0_CNTL), rd(g, VM_CONTEXT1_CNTL));
-		rep->restored = false;
+		ok = false;
 	}
 	if (g->sys_begun && !aperture_back(g))
+		ok = false;
+	g->begun = g->sys_begun = false;
+	return (ok);
+}
+
+/* The processor halted and its registers back; then the table off. */
+static void
+stop(struct xr_gart *g, struct xr_cp_ring *c, bool cp_begun,
+    struct xr_gart_report *rep)
+{
+	const bool begun = g->begun;
+
+	rep->restored = !cp_begun || xr_cp_stop(c);
+	if (begun)
+		faults(g, rep, "at the end");
+	if (!xr_gart_off(g))
 		rep->restored = false;
-	say(g, rep->restored ? "the table is off; all registers are as they were" :
-	    "the table is off, but registers are NOT as they were", 0, 0);
+	if (begun)
+		say(g, rep->restored ?
+		    "the table is off; all registers are as they were" :
+		    "the table is off, but registers are NOT as they were", 0,
+		    0);
+}
+
+/*
+ * Whether the card can have the table: only reads, and says why not. Fills g,
+ * and keeps the registers xr_gart_off() puts back.
+ */
+bool
+xr_gart_check(struct xr_gart *g, const struct xr_engine_hw *hw,
+    const struct xr_gart_pages *pages)
+{
+	uint64_t vram_first, vram_last, used_last, sys_first, sys_last;
+	uint32_t i, loc, tlbs_on = 0;
+
+	memset(g, 0, sizeof(*g));
+	g->hw = hw;
+	g->pages = pages;
+	/* Checks: only reads. */
+	loc = rd(g, MC_VM_FB_LOCATION);
+	vram_first = (uint64_t)(loc & 0xffff) << 24;
+	vram_last = (((uint64_t)(loc >> 16) + 1) << 24) - 1;
+	if (rd(g, CONFIG_MEMSIZE) == 0 || rd(g, CONFIG_MEMSIZE) == ~0u ||
+	    vram_last <= vram_first) {
+		say(g, "the card is off or was never set up", 0, 0);
+		return (false);
+	}
+	if (((rd(g, VM_CONTEXT0_CNTL) | rd(g, VM_CONTEXT1_CNTL)) &
+	    ENABLE_CONTEXT) != 0) {
+		say(g, "the card's page table is on (0x%llx, 0x%llx): something"
+		    " else drives it", rd(g, VM_CONTEXT0_CNTL),
+		    rd(g, VM_CONTEXT1_CNTL));
+		return (false);
+	}
+	if (pages == NULL || pages->cpu == NULL || pages->bus == NULL ||
+	    pages->count < XR_GART_PAGES_MIN ||
+	    pages->count > XR_GART_PAGES_MAX) {
+		say(g, "%llu pages of memory given: %llu at least",
+		    pages != NULL ? pages->count : 0, XR_GART_PAGES_MIN);
+		return (false);
+	}
+	for (i = 0; i < pages->count; i++)
+		if (pages->cpu[i] == NULL || (pages->bus[i] & 0xfff) != 0 ||
+		    (pages->bus[i] >> ADDRESS_BITS) != 0) {
+			say(g, "page %llu is at 0x%llx: not one the card can be"
+			    " given", i, pages->bus[i]);
+			return (false);
+		}
+	if (hw->scratch_size < TABLE_ROOM || (hw->scratch & 0xffff) != 0 ||
+	    hw->scratch + hw->scratch_size > hw->vram_size ||
+	    vram_first + hw->scratch + hw->scratch_size - 1 > vram_last) {
+		say(g, "no room for the table in video memory", 0, 0);
+		return (false);
+	}
+	g->first = vram_last + 1;
+	g->last = g->first + XR_GART_RANGE - 1;
+	if ((g->last >> ADDRESS_BITS) != 0) {
+		say(g, "no room for the table's range after video memory, which"
+		    " ends at 0x%llx", vram_last, 0);
+		return (false);
+	}
+	/* The system aperture, as found: addresses in it will be taken as they
+	 * are, those outside go through the table. All of the video memory the
+	 * card has must be in it, or the screen would lose its picture; and
+	 * the table's range must not be. One never set, the try sets. */
+	used_last = vram_first + ((uint64_t)rd(g, CONFIG_MEMSIZE) << 20) - 1;
+	if (used_last > vram_last)
+		used_last = vram_last;
+	sys_first = (uint64_t)rd(g, MC_VM_SYSTEM_APERTURE_LOW_ADDR) << 12;
+	sys_last = ((uint64_t)rd(g, MC_VM_SYSTEM_APERTURE_HIGH_ADDR) << 12) |
+	    0xfff;
+	say(g, "video memory is 0x%llx to 0x%llx as the card counts;",
+	    vram_first, used_last);
+	say(g, "  the system aperture as found: 0x%llx to 0x%llx", sys_first,
+	    sys_last);
+	for (i = 0; i < TLBS; i++)
+		if ((rd(g, kept[i]) & ENABLE_L1_TLB) != 0)
+			tlbs_on++;
+	if (rd(g, MC_VM_SYSTEM_APERTURE_LOW_ADDR) == 0 &&
+	    rd(g, MC_VM_SYSTEM_APERTURE_HIGH_ADDR) == 0) {
+		if (tlbs_on != 0) {
+			say(g, "the system aperture was never set, but %llu of"
+			    " the L1 TLBs are on: not as any firmware known",
+			    tlbs_on, 0);
+			return (false);
+		}
+		g->sets_sys = true;
+		g->sys_to[0] = (uint32_t)(vram_first >> 12);
+		g->sys_to[1] = (uint32_t)(used_last >> 12);
+		g->sys_to[2] = (uint32_t)((vram_first + hw->scratch +
+		    AT_UNMAPPED) >> 12);
+		for (i = 0; i < 3; i++)
+			g->sys_was[i] = rd(g, sys_regs[i]);
+	} else if (sys_first > vram_first || sys_last < used_last ||
+	    sys_last >= g->first) {
+		say(g, "the system aperture is not video memory and no more:"
+		    " with the table on,", 0, 0);
+		say(g, "  the screen could lose its picture, or the table's"
+		    " range at 0x%llx would not go through it", g->first, 0);
+		say(g, "  (its registers 0x2034, 0x2038, 0x203c read 0x%llx,"
+		    " 0x%llx", rd(g, MC_VM_SYSTEM_APERTURE_LOW_ADDR),
+		    rd(g, MC_VM_SYSTEM_APERTURE_HIGH_ADDR));
+		say(g, "  and 0x%llx; Linux writes them before it turns the"
+		    " table on, this try does not)",
+		    rd(g, MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR), 0);
+		return (false);
+	}
+	for (i = 0; i < KEPT; i++) {
+		g->was[i] = rd(g, kept[i]);
+		say(g, "  as found: register 0x%llx reads 0x%llx", kept[i],
+		    g->was[i]);
+	}
+	g->table = (volatile uint64_t *)(void *)((uint8_t *)hw->vram +
+	    hw->scratch);
+	g->table_at = vram_first + hw->scratch;
+	return (true);
+}
+
+/* What the card says of accesses it refused: 0 if none. */
+uint32_t
+xr_gart_refused(const struct xr_gart *g, uint32_t *page_no)
+{
+
+	*page_no = rd(g, VM_CONTEXT0_PROTECTION_FAULT_ADDR);
+	return (rd(g, VM_CONTEXT0_PROTECTION_FAULT_STATUS));
 }
 
 int
 xr_gart_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
     const struct xr_gart_pages *pages, struct xr_gart_report *rep)
 {
-	struct gart g;
-	struct xr_cp_ring *c = &g.cp;
+	struct xr_gart g;
+	struct xr_cp_ring cp, *c = &cp;
+	bool cp_begun = false;
 	volatile uint32_t *notes;
-	uint64_t vram_first, vram_last, used_last, sys_first, sys_last;
-	uint32_t i, loc, us, copy = 0, scratch = 0, tlbs_on = 0;
+	uint32_t i, us, copy = 0, scratch = 0;
 	bool looked = false;
 
 	memset(rep, 0, sizeof(*rep));
 	memset(&g, 0, sizeof(g));
+	memset(&cp, 0, sizeof(cp));
 	g.hw = hw;
-	g.pages = pages;
 	c->hw = hw;
 	rep->reached = XR_GART_CHECKS;
 
 	/* Checks: only reads. */
-	loc = rd(&g, MC_VM_FB_LOCATION);
-	vram_first = (uint64_t)(loc & 0xffff) << 24;
-	vram_last = (((uint64_t)(loc >> 16) + 1) << 24) - 1;
-	if (rd(&g, CONFIG_MEMSIZE) == 0 || rd(&g, CONFIG_MEMSIZE) == ~0u ||
-	    vram_last <= vram_first) {
-		say(&g, "the card is off or was never set up", 0, 0);
-		return (ENODEV);
-	}
 	if (!xr_cp_fw_ok(fw)) {
 		say(&g, "the processor's programs aren't the two files they"
 		    " should be (%llu and %llu bytes)",
 		    fw != NULL ? fw->pfp_size : 0, fw != NULL ? fw->me_size : 0);
 		return (ENODEV);
 	}
-	if (((rd(&g, VM_CONTEXT0_CNTL) | rd(&g, VM_CONTEXT1_CNTL)) &
-	    ENABLE_CONTEXT) != 0) {
-		say(&g, "the card's page table is on (0x%llx, 0x%llx): something"
-		    " else drives it", rd(&g, VM_CONTEXT0_CNTL),
-		    rd(&g, VM_CONTEXT1_CNTL));
+	if (!xr_gart_check(&g, hw, pages))
 		return (ENODEV);
-	}
-	if (pages == NULL || pages->cpu == NULL || pages->bus == NULL ||
-	    pages->count < XR_GART_PAGES_MIN ||
-	    pages->count > XR_GART_PAGES_MAX) {
-		say(&g, "%llu pages of memory given: %llu at least",
-		    pages != NULL ? pages->count : 0, XR_GART_PAGES_MIN);
-		return (ENODEV);
-	}
-	for (i = 0; i < pages->count; i++)
-		if (pages->cpu[i] == NULL || (pages->bus[i] & 0xfff) != 0 ||
-		    (pages->bus[i] >> ADDRESS_BITS) != 0) {
-			say(&g, "page %llu is at 0x%llx: not one the card can be"
-			    " given", i, pages->bus[i]);
-			return (ENODEV);
-		}
-	if (hw->scratch_size < TABLE_ROOM || (hw->scratch & 0xffff) != 0 ||
-	    hw->scratch + hw->scratch_size > hw->vram_size ||
-	    vram_first + hw->scratch + hw->scratch_size - 1 > vram_last) {
-		say(&g, "no room for the table in video memory", 0, 0);
-		return (ENODEV);
-	}
-	g.first = vram_last + 1;
-	g.last = g.first + RANGE_BYTES - 1;
-	if ((g.last >> ADDRESS_BITS) != 0) {
-		say(&g, "no room for the table's range after video memory, which"
-		    " ends at 0x%llx", vram_last, 0);
-		return (ENODEV);
-	}
+	rep->set_aperture = g.sets_sys;
 	/*
 	 * As the firmware leaves the 3D engine: halted, and nothing at work
 	 * (as xr_cp_try has it).
@@ -589,64 +682,10 @@ xr_gart_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 		    " on first", rd(&g, CP_ME_CNTL), rd(&g, GRBM_STATUS));
 		return (ENODEV);
 	}
-	/* The system aperture, as found: addresses in it will be taken as they
-	 * are, those outside go through the table. All of the video memory the
-	 * card has must be in it, or the screen would lose its picture; and
-	 * the table's range must not be. One never set, the try sets. */
-	used_last = vram_first + ((uint64_t)rd(&g, CONFIG_MEMSIZE) << 20) - 1;
-	if (used_last > vram_last)
-		used_last = vram_last;
-	sys_first = (uint64_t)rd(&g, MC_VM_SYSTEM_APERTURE_LOW_ADDR) << 12;
-	sys_last = ((uint64_t)rd(&g, MC_VM_SYSTEM_APERTURE_HIGH_ADDR) << 12) |
-	    0xfff;
-	say(&g, "video memory is 0x%llx to 0x%llx as the card counts;",
-	    vram_first, used_last);
-	say(&g, "  the system aperture as found: 0x%llx to 0x%llx", sys_first,
-	    sys_last);
-	for (i = 0; i < TLBS; i++)
-		if ((rd(&g, kept[i]) & ENABLE_L1_TLB) != 0)
-			tlbs_on++;
-	if (rd(&g, MC_VM_SYSTEM_APERTURE_LOW_ADDR) == 0 &&
-	    rd(&g, MC_VM_SYSTEM_APERTURE_HIGH_ADDR) == 0) {
-		if (tlbs_on != 0) {
-			say(&g, "the system aperture was never set, but %llu of"
-			    " the L1 TLBs are on: not as any firmware known",
-			    tlbs_on, 0);
-			return (ENODEV);
-		}
-		g.sets_sys = rep->set_aperture = true;
-		g.sys_to[0] = (uint32_t)(vram_first >> 12);
-		g.sys_to[1] = (uint32_t)(used_last >> 12);
-		g.sys_to[2] = (uint32_t)((vram_first + hw->scratch +
-		    AT_UNMAPPED) >> 12);
-		for (i = 0; i < 3; i++)
-			g.sys_was[i] = rd(&g, sys_regs[i]);
-	} else if (sys_first > vram_first || sys_last < used_last ||
-	    sys_last >= g.first) {
-		say(&g, "the system aperture is not video memory and no more:"
-		    " with the table on,", 0, 0);
-		say(&g, "  the screen could lose its picture, or the table's"
-		    " range at 0x%llx would not go through it", g.first, 0);
-		say(&g, "  (its registers 0x2034, 0x2038, 0x203c read 0x%llx,"
-		    " 0x%llx", rd(&g, MC_VM_SYSTEM_APERTURE_LOW_ADDR),
-		    rd(&g, MC_VM_SYSTEM_APERTURE_HIGH_ADDR));
-		say(&g, "  and 0x%llx; Linux writes them before it turns the"
-		    " table on, this try does not)",
-		    rd(&g, MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR), 0);
-		return (ENODEV);
-	}
-	for (i = 0; i < KEPT; i++) {
-		g.was[i] = rd(&g, kept[i]);
-		say(&g, "  as found: register 0x%llx reads 0x%llx", kept[i],
-		    g.was[i]);
-	}
 	xr_cp_keep(c);
 	faults(&g, NULL, "checks passed; as found");
 	say(&g, "  processor control 0x%llx, card status 0x%llx",
 	    rd(&g, CP_ME_CNTL), rd(&g, GRBM_STATUS));
-	g.table = (volatile uint64_t *)(void *)((uint8_t *)hw->vram +
-	    hw->scratch);
-	g.table_at = vram_first + hw->scratch;
 	for (i = 0; i < XR_CP_RING_PAGES; i++)
 		c->ring[i] = page(&g, PAGE_RING + i);
 	c->ring_at = g.first + (uint64_t)PAGE_RING * XR_GART_PAGE;
@@ -657,18 +696,19 @@ xr_gart_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 
 	/* The table, in video memory; and what the pages hold before. */
 	rep->reached = XR_GART_TABLE;
-	if (!build(&g))
+	mark_pages(&g);
+	if (!xr_gart_fill(&g))
 		goto failed;
 
 	rep->reached = XR_GART_ENABLE;
-	if (!enable(&g))
+	if (!xr_gart_on(&g))
 		goto failed;
 	say(&g, "the table is on: 0x%llx to 0x%llx go through it", g.first,
 	    g.last);
 
 	/* The card reads through it: the processor's ring is behind it. */
 	rep->reached = XR_GART_RING;
-	g.cp_begun = true;
+	cp_begun = true;
 	xr_cp_load(c, fw);
 	say(&g, "the ring is at 0x%llx for the card; its first page is the"
 	    " machine's 0x%llx", c->ring_at, pages->bus[PAGE_RING]);
@@ -718,7 +758,7 @@ xr_gart_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 	    " register, but NOT its read pointer", 0, 0);
 
 	rep->reached = XR_GART_DONE;
-	stop(&g, rep);
+	stop(&g, c, cp_begun, rep);
 	return (rep->restored ? 0 : EIO);
 failed:
 	say(&g, "failed: status 0x%llx, processor control 0x%llx",
@@ -727,6 +767,6 @@ failed:
 	    (XR_CP_RING_WORDS - 1), c->wptr);
 	if (!looked)
 		rep->others_kept = g.begun ? others_kept(&g) : true;
-	stop(&g, rep);
+	stop(&g, c, cp_begun, rep);
 	return (EIO);
 }

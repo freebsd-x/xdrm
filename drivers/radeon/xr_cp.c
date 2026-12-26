@@ -220,6 +220,14 @@
 #define P3_DRAW_INDEX_AUTO	0x2du		/* vertices 0, 1, 2, ... */
 #define  DI_SRC_SEL_AUTO_INDEX	2u
 #define P3_NUM_INSTANCES	0x2fu
+#define P3_WAIT_REG_MEM		0x3cu
+#define  WAIT_EQUAL		3u
+#define  WAIT_IN_MEMORY		(1u << 4)
+#define P3_EVENT_WRITE_EOP	0x47u		/* once all before is done */
+#define  CACHE_FLUSH_AND_INV_EVENT_TS 0x14u
+#define  EVENT_INDEX_EOP	(5u << 8)
+#define  EOP_INTERRUPT		(2u << 24)	/* after the write */
+#define  EOP_DATA_32		(1u << 29)
 #define P3_SURFACE_SYNC		0x43u		/* caches and memory agree */
 #define  CB0_DEST_BASE_ENA	(1u << 6)
 #define  TC_ACTION_ENA		(1u << 23)	/* textures */
@@ -365,6 +373,8 @@ rd(const struct xr_cp_ring *c, uint32_t r)
 
 	if (r < XR_MMIO_SIZE)
 		return (c->hw->rd(c->hw->arg, r));
+	if (c->hw->rd_far != NULL)
+		return (c->hw->rd_far(c->hw->arg, r));
 	c->hw->wr(c->hw->arg, XR_MM_INDEX, r);
 	return (c->hw->rd(c->hw->arg, XR_MM_DATA));
 }
@@ -375,6 +385,10 @@ wr(const struct xr_cp_ring *c, uint32_t r, uint32_t v)
 
 	if (r < XR_MMIO_SIZE) {
 		c->hw->wr(c->hw->arg, r, v);
+		return;
+	}
+	if (c->hw->wr_far != NULL) {
+		c->hw->wr_far(c->hw->arg, r, v);
 		return;
 	}
 	c->hw->wr(c->hw->arg, XR_MM_INDEX, r);
@@ -1397,6 +1411,118 @@ xr_cp_run(struct xr_cp_ring *c, unsigned most_ms)
 {
 
 	return (run(c, most_ms));
+}
+
+/*
+ * What the driver runs (xr_gt.c). A "done" signal, Linux's
+ * r600_fence_ring_emit: the caches the card reads through are emptied, then,
+ * once all before it is drawn and written out, it writes seq to where (as it
+ * counts addresses) and raises an interrupt.
+ */
+void
+xr_cp_put_fence(struct xr_cp_ring *c, uint64_t where, uint32_t seq)
+{
+
+	put(c, PACKET3(P3_SURFACE_SYNC, 3));
+	put(c, TC_ACTION_ENA | VC_ACTION_ENA | SH_ACTION_ENA);
+	put(c, 0xffffffff);
+	put(c, 0);
+	put(c, 10);
+	put(c, PACKET3(P3_EVENT_WRITE_EOP, 4));
+	put(c, CACHE_FLUSH_AND_INV_EVENT_TS | EVENT_INDEX_EOP);
+	put(c, (uint32_t)where & 0xfffffffcu);
+	put(c, ((uint32_t)(where >> 32) & 0xff) | EOP_DATA_32 | EOP_INTERRUPT);
+	put(c, seq);
+	put(c, 0);
+}
+
+/* It waits until the word there is what: for ever, if nobody writes it. */
+void
+xr_cp_put_wait(struct xr_cp_ring *c, uint64_t where, uint32_t what)
+{
+
+	put(c, PACKET3(P3_WAIT_REG_MEM, 5));
+	put(c, WAIT_IN_MEMORY | WAIT_EQUAL);
+	put(c, (uint32_t)where & 0xfffffffcu);
+	put(c, (uint32_t)(where >> 32) & 0xff);
+	put(c, what);
+	put(c, 0xffffffff);
+	put(c, 10);
+}
+
+void
+xr_cp_kick(struct xr_cp_ring *c)
+{
+
+	__sync_synchronize();
+	wr(c, HDP_FLUSH, 1);
+	wr(c, CP_RB_WPTR, c->wptr);
+	(void)rd(c, CP_RB_WPTR);
+}
+
+/* How many words can be put without running into those not read yet. */
+uint32_t
+xr_cp_room(const struct xr_cp_ring *c)
+{
+
+	return ((rd(c, CP_RB_RPTR) - c->wptr - 1) & (RING_WORDS - 1));
+}
+
+bool
+xr_cp_at_rest(const struct xr_cp_ring *c)
+{
+
+	return ((rd(c, CP_ME_CNTL) & (CP_ME_HALT | CP_PFP_HALT)) ==
+	    (CP_ME_HALT | CP_PFP_HALT) &&
+	    (rd(c, GRBM_STATUS) & (GUI_ACTIVE | CP_BUSY | TA_BUSY)) == 0);
+}
+
+bool
+xr_cp_reset(const struct xr_cp_ring *c)
+{
+
+	return (reset_all(c));
+}
+
+void
+xr_cp_set_up(struct xr_cp_ring *c)
+{
+
+	setup_once(c);
+	put_clear_state(c);
+}
+
+/* The two drawings of the try, in the layout the iMac's card drew right in. */
+void
+xr_cp_try_prepare(struct xr_cp_ring *c)
+{
+
+	prepare(c, &layouts[LAYOUTS - 1]);
+	wr(c, HDP_FLUSH, 1);
+	put_copy_state(c);
+}
+
+void
+xr_cp_try_put(struct xr_cp_ring *c, bool triangle)
+{
+
+	if (triangle)
+		put_drawing(c, &layouts[LAYOUTS - 1], DI_PT_TRILIST,
+		    AT_VERTICES_TRI, 0, 0, PIC, PIC);
+	else
+		put_drawing(c, &layouts[LAYOUTS - 1], DI_PT_RECTLIST,
+		    AT_VERTICES, RECT_X, RECT_Y, RECT_X + RECT_W,
+		    RECT_Y + RECT_H);
+}
+
+bool
+xr_cp_try_right(const struct xr_cp_ring *c)
+{
+	const struct layout *l = &layouts[LAYOUTS - 1];
+
+	wr(c, HDP_FLUSH, 1);
+	return (picture_is(c, l, true, "the two drawings") &&
+	    others_kept(c, l));
 }
 
 bool

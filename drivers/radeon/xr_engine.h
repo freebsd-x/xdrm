@@ -6,9 +6,14 @@
 #ifndef XR_ENGINE_H
 #define XR_ENGINE_H
 
+#ifdef _KERNEL
+#include <sys/types.h>
+#include <sys/stdint.h>
+#else
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +26,11 @@ struct xr_engine_hw {
 	void (*wr)(void *arg, uint32_t reg, uint32_t val);
 	void (*delay_us)(void *arg, unsigned us);
 	uint64_t (*now_ns)(void *arg);
+	/* Registers beyond the 128 KB that are mapped. Optional: without, they
+	 * are reached by rd and wr through the index and data pair, which is
+	 * wrong if anyone else uses that pair at the same time. */
+	uint32_t (*rd_far)(void *arg, uint32_t reg);
+	void (*wr_far)(void *arg, uint32_t reg, uint32_t val);
 	/* Called after each step, with what it found: to be kept somewhere
 	 * that outlives a machine that stops. */
 	void (*log)(void *arg, const char *line);

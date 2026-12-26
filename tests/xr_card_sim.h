@@ -79,6 +79,32 @@ struct Card {
     uint32_t stuck = 0;              // a register that takes one write and no more
     bool stuck_now = false;
     uint32_t deaf = 0;               // a register that takes no write at all
+    // Interrupts: what happened goes into a ring in memory, one message says so, and
+    // the next comes only once the card was told how far the ring was read.
+    std::vector<uint32_t> rlc;       // the program they need
+    unsigned rlc_running = 0;        // words of it loaded while it ran
+    void (*message)(void*) = nullptr;
+    void* message_arg = nullptr;
+    bool armed = true, no_message = false;
+    unsigned messages = 0, signals = 0;
+    bool no_signals = false;         // "done" signals are never written
+    bool hangs_on_draw = false;
+    void deliver() {
+        if (!armed || no_message || message == nullptr || reg[0x3e0c] == reg[0x3e08]) return;
+        armed = false;
+        ++messages;
+        message(message_arg);
+    }
+    void happened(uint32_t source) {
+        if (rlc.size() != 768 || !(reg[0x3f00] & 1) || !(reg[0x3e18] & 1) || !(reg[0x3e00] & 1)) return;
+        const uint32_t bytes = 4u << ((reg[0x3e00] >> 1) & 0x1f);
+        const uint32_t wp = reg[0x3e0c] & (bytes - 1) & ~15u;
+        const uint64_t base = static_cast<uint64_t>(reg[0x3e04]) << 8;
+        for (uint32_t i = 0; i < 4; ++i) store(base + wp + i * 4, i == 0 ? source : 0);
+        const uint32_t next = (wp + 16) & (bytes - 1);
+        reg[0x3e0c] = next | (next == reg[0x3e08] || (reg[0x3e0c] & 1) ? 1 : 0);   // full: the oldest is lost
+        deliver();
+    }
 
     Card() {
         reg[0x5428] = 512;
@@ -282,13 +308,24 @@ struct Card {
                 for (size_t i = 1; i < d.size(); ++i) ctl[d[0] + i - 1] = d[i];
             } else if (op == 0x43) {
                 if (d.size() == 4 && d[0] != 0) ++syncs; else ++unknown;
+            } else if (op == 0x47) {              // once all before is done: a number to memory, and an interrupt
+                if (d.size() != 5 || d[0] != (0x14u | 5u << 8) || (d[2] >> 29) != 1) { ++unknown; continue; }
+                if (no_signals) continue;
+                ++signals;
+                store(d[1] | static_cast<uint64_t>(d[2] & 0xff) << 32, d[3]);
+                if (((d[2] >> 24) & 3) == 2 && (reg[0xc124] & 1u << 26)) happened(181);
+            } else if (op == 0x3c) {              // wait for a word in memory
+                if (d.size() != 6 || d[0] != 0x13) { ++unknown; continue; }
+                if ((fetch(d[1] | static_cast<uint64_t>(d[2] & 0xff) << 32) & d[4]) != d[3]) {
+                    reg[0x8010] |= 1u << 31 | 1u << 29; reg[0x8700] = rp; dead = true; return;
+                }
             } else if (op == 0x2a) index_type = d[0];
             else if (op == 0x2f) instances = d[0];
             else if (op == 0x18) mode_control = d[0] == 1;
             else if (op == 0x28) context_control = d.size() == 2;
             else if (op == 0x2d) {
                 const uint32_t mode = (ctx[0x28c70] >> 8) & 0xf;
-                if ((hangs_on_linear && mode == 1) || (hangs_on_tiles && mode == 2)) {
+                if (hangs_on_draw || (hangs_on_linear && mode == 1) || (hangs_on_tiles && mode == 2)) {
                     reg[0x8010] |= 1u << 31 | 1u << 29 | 1u << 14; reg[0x8700] = rp; dead = true; return;
                 }
                 if (d.size() == 2) draw(d[0], d[1]); else ++unknown;
@@ -331,12 +368,16 @@ struct Card {
             if ((v & 0xf) == 1) { remembered = tableNow(); reg[r] = forget_fails ? 2u << 4 : 1u << 4; }
             return;
         case 0x5480: flushed = true; return;
+        case 0x3f2c: if (v == 0 && rlc.size() == 768) return; if (v == 0) rlc.clear(); reg[r] = v; return;
+        case 0x3f30: if (reg[0x3f00] & 1) ++rlc_running; if (reg[0x3f2c] == 0) rlc.clear(); rlc.push_back(v); return;
+        case 0x3e08: reg[r] = v; armed = true; deliver(); return;
+        case 0x3e00: if (v & 1u << 31) reg[0x3e0c] &= ~1u; reg[r] = v & ~(1u << 31); return;
         case 0xc154: if (!halted()) ++loaded_running; pfp.push_back(v); return;
         case 0xc160: if (!halted()) ++loaded_running; me.push_back(v); return;
         case 0xc150: case 0xc15c: case 0xc158: return;
         case 0x8020:
             if (v & 1) {
-                reset_seen = true; inited = false; reg[0x8700] = 0;
+                reset_seen = true; inited = false; reg[0x8700] = 0; reg[0xc124] = 0;
                 const bool whole = (v & 0x7f6b) == 0x7f6b;     // what fetches textures, too
                 whole_resets += whole;
                 if (!stays_hung && (whole || !(reg[0x8010] & 1u << 14))) {

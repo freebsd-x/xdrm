@@ -33,6 +33,7 @@
 #define CURSOR_DIM	64
 #define CURSOR_BYTES	(CURSOR_DIM * CURSOR_DIM * 4)
 #define OURS_END	(CURSOR_BASE + CURSORS * CURSOR_BYTES)
+_Static_assert(OURS_END <= XR_VRAM_NOT_DISPLAY, "the 3D engine's part");
 
 struct xr {
 	struct xr_hw hw;
@@ -264,6 +265,10 @@ static void
 cursor_control(struct xr *x, uint32_t val)
 {
 
+	if (x->hw.wr_far != NULL) {
+		x->hw.wr_far(x->hw.arg, XR_CUR_CONTROL(x->c), val);
+		return;
+	}
 	wr(x, XR_MM_INDEX, XR_CUR_CONTROL(x->c));
 	wr(x, XR_MM_DATA, val);
 }

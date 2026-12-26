@@ -6,16 +6,27 @@
  * Attaches to the GPU under vgapci(4), where drm-kmod's radeonkms would;
  * refuses while that is loaded. Nothing on the card is written until a
  * client turns the display on.
+ *
+ * The 3D engine is off unless asked for: hw.xdrm_radeon.gt=1 before the
+ * module is loaded, or at any time dev.drmn.0.gpu: 1 turns it on and tests
+ * it, 2 also hangs it on purpose and recovers, 0 turns it off. No program can
+ * use it yet. Its three programs of AMD's come from FreeBSD's packages
+ * gpu-firmware-radeon-kmod-turks and -btc.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/conf.h>
+#include <sys/firmware.h>
 #include <sys/kernel.h>
 #include <sys/linker.h>
+#include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
+#include <sys/mutex.h>
 #include <sys/rman.h>
+#include <sys/sx.h>
+#include <sys/sysctl.h>
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -30,11 +41,24 @@
 
 #include "backlight_if.h"
 #include "xr_drv.h"
+#include "xr_gt.h"
 #include "xr_atom.h"
 #include "xr_readout.h"
+#include "xr_regs.h"
 
 /* As much of video memory as the driver uses, and some. */
 #define VRAM_MAPPED	(128ul << 20)
+
+/* Pages of the machine's memory lent to the card. */
+struct xr_pages {
+	bus_dma_tag_t tag;
+	void *va[XR_GT_PAGES];
+	bus_dmamap_t map[XR_GT_PAGES];
+	uint64_t bus[XR_GT_PAGES];
+	unsigned count;
+};
+
+enum { FW_PFP, FW_ME, FW_RLC, FW_COUNT };
 
 struct xr_softc {
 	device_t self;
@@ -45,7 +69,27 @@ struct xr_softc {
 	void *bios;			/* a copy of the video BIOS */
 	bool sleeps;
 	struct cdev *light;		/* /dev/backlight */
+	struct mtx far_lock;		/* the index and data registers */
+
+	/* The 3D engine; under gt_lock, but for what the interrupt uses. */
+	struct xr_gt gt;
+	struct xr_pages *pages;
+	const struct firmware *fw[FW_COUNT];
+	bool master_was;		/* bus mastering, before */
+	bool gt_slept;			/* on, when the machine went to sleep */
+	bool gt_gone;			/* left in a state not to be tried again */
+	struct xr_gt_report tested;
+	int test_error;			/* -1: not tested */
+	struct resource *irq;
+	void *intr;
+	struct mtx irq_lock;
+	volatile u_int irqs;
+	u_int strays;
 };
+
+/* (Not in the softc: a sysctl may wait for it while the device goes.) */
+static struct sx gt_lock;
+SX_SYSINIT(xr_gt_lock, &gt_lock, "xr_gt");
 
 static uint32_t
 xr_rd(void *arg, uint32_t reg)
@@ -61,6 +105,40 @@ xr_wr(void *arg, uint32_t reg, uint32_t val)
 	struct xr_softc *sc = arg;
 
 	bus_write_4(sc->regs, reg, val);
+}
+
+/* Registers beyond those mapped, and the cursor's: two writes that must not
+ * mix with another's. */
+static uint32_t
+xr_rd_far(void *arg, uint32_t reg)
+{
+	struct xr_softc *sc = arg;
+	uint32_t val;
+
+	mtx_lock(&sc->far_lock);
+	bus_write_4(sc->regs, XR_MM_INDEX, reg);
+	val = bus_read_4(sc->regs, XR_MM_DATA);
+	mtx_unlock(&sc->far_lock);
+	return (val);
+}
+
+static void
+xr_wr_far(void *arg, uint32_t reg, uint32_t val)
+{
+	struct xr_softc *sc = arg;
+
+	mtx_lock(&sc->far_lock);
+	bus_write_4(sc->regs, XR_MM_INDEX, reg);
+	bus_write_4(sc->regs, XR_MM_DATA, val);
+	mtx_unlock(&sc->far_lock);
+}
+
+static uint64_t
+xr_now(void *arg)
+{
+
+	(void)arg;
+	return (xdrm_now_ns());
 }
 
 static void
@@ -163,6 +241,318 @@ read_bios(struct xr_softc *sc, size_t *size)
 	return (NULL);
 }
 
+/* ── The 3D engine ───────────────────────────────────────────────────── */
+
+static void
+page_loaded(void *arg, bus_dma_segment_t *segs, int nseg, int error)
+{
+
+	*(uint64_t *)arg = error == 0 && nseg == 1 ? segs[0].ds_addr : ~0ull;
+}
+
+static void
+pages_free(struct xr_pages *p)
+{
+	unsigned i;
+
+	for (i = 0; i < p->count; i++) {
+		bus_dmamap_unload(p->tag, p->map[i]);
+		bus_dmamem_free(p->tag, p->va[i], p->map[i]);
+	}
+	if (p->tag != NULL)
+		bus_dma_tag_destroy(p->tag);
+	free(p, M_DEVBUF);
+}
+
+/* One page each, anywhere the card's 40 bits of address reach. */
+static struct xr_pages *
+pages_alloc(device_t dev)
+{
+	struct xr_pages *p;
+	unsigned i;
+
+	p = malloc(sizeof(*p), M_DEVBUF, M_WAITOK | M_ZERO);
+	if (bus_dma_tag_create(bus_get_dma_tag(dev), PAGE_SIZE, 0,
+	    (bus_addr_t)((1ull << 40) - 1), BUS_SPACE_MAXADDR, NULL, NULL,
+	    PAGE_SIZE, 1, PAGE_SIZE, 0, NULL, NULL, &p->tag) != 0) {
+		p->tag = NULL;
+		pages_free(p);
+		return (NULL);
+	}
+	for (i = 0; i < XR_GT_PAGES; i++) {
+		if (bus_dmamem_alloc(p->tag, &p->va[i], BUS_DMA_WAITOK |
+		    BUS_DMA_ZERO, &p->map[i]) != 0)
+			break;
+		if (bus_dmamap_load(p->tag, p->map[i], p->va[i], PAGE_SIZE,
+		    page_loaded, &p->bus[i], BUS_DMA_NOWAIT) != 0 ||
+		    p->bus[i] == ~0ull) {
+			bus_dmamem_free(p->tag, p->va[i], p->map[i]);
+			break;
+		}
+		p->count++;
+	}
+	if (p->count == XR_GT_PAGES)
+		return (p);
+	pages_free(p);
+	return (NULL);
+}
+
+static unsigned
+xr_irqs(void *arg)
+{
+	struct xr_softc *sc = arg;
+
+	return (atomic_load_acq_int(&sc->irqs));
+}
+
+static void
+xr_irq_wait(void *arg, unsigned seen, unsigned us)
+{
+	struct xr_softc *sc = arg;
+
+	mtx_lock(&sc->irq_lock);
+	if (sc->irqs == seen)
+		(void)msleep_sbt(__DEVOLATILE(void *, &sc->irqs),
+		    &sc->irq_lock, 0, "xrgpu", us * SBT_1US, 0, 0);
+	mtx_unlock(&sc->irq_lock);
+}
+
+static void
+xr_intr(void *arg)
+{
+	struct xr_softc *sc = arg;
+
+	if (!xr_gt_irq(&sc->gt)) {
+		if (++sc->strays == 1000)
+			device_printf(sc->self, "interrupts for nothing\n");
+		return;
+	}
+	mtx_lock(&sc->irq_lock);
+	atomic_add_rel_int(&sc->irqs, 1);
+	wakeup(__DEVOLATILE(void *, &sc->irqs));
+	mtx_unlock(&sc->irq_lock);
+}
+
+static void
+xr_irq_free(struct xr_softc *sc)
+{
+
+	if (sc->irq == NULL)
+		return;
+	if (sc->intr != NULL)
+		bus_teardown_intr(sc->self, sc->irq, sc->intr);
+	sc->intr = NULL;
+	bus_release_resource(sc->self, SYS_RES_IRQ, 1, sc->irq);
+	sc->irq = NULL;
+	pci_release_msi(sc->self);
+}
+
+/* A message-signalled one: a line may be shared. Without, we poll. */
+static bool
+xr_irq_alloc(struct xr_softc *sc)
+{
+	int count = 1, rid = 1, on = 1;
+
+	TUNABLE_INT_FETCH("hw.xdrm_radeon.irq", &on);
+	if (on == 0 || pci_alloc_msi(sc->self, &count) != 0)
+		return (false);
+	sc->irq = bus_alloc_resource_any(sc->self, SYS_RES_IRQ, &rid,
+	    RF_ACTIVE);
+	if (sc->irq == NULL) {
+		pci_release_msi(sc->self);
+		return (false);
+	}
+	if (bus_setup_intr(sc->self, sc->irq, INTR_TYPE_MISC | INTR_MPSAFE,
+	    NULL, xr_intr, sc, &sc->intr) != 0) {
+		sc->intr = NULL;
+		xr_irq_free(sc);
+		return (false);
+	}
+	return (true);
+}
+
+static void
+xr_fw_put(struct xr_softc *sc)
+{
+	int i;
+
+	for (i = 0; i < FW_COUNT; i++) {
+		if (sc->fw[i] != NULL)
+			firmware_put(sc->fw[i], FIRMWARE_UNLOAD);
+		sc->fw[i] = NULL;
+	}
+}
+
+/* From gpu-firmware-radeon-kmod-turks and -btc; firmware(9) loads the modules
+ * if it can. */
+static bool
+xr_fw_get(struct xr_softc *sc)
+{
+	static const char *const names[FW_COUNT] = { "radeon_TURKS_pfp_bin",
+	    "radeon_TURKS_me_bin", "radeon_BTC_rlc_bin" };
+	int i;
+
+	for (i = 0; i < FW_COUNT; i++) {
+		sc->fw[i] = firmware_get(names[i]);
+		if (sc->fw[i] == NULL && i != FW_RLC) {
+			device_printf(sc->self, "no 3D: no %s (package "
+			    "gpu-firmware-radeon-kmod-turks)\n", names[i]);
+			xr_fw_put(sc);
+			return (false);
+		}
+	}
+	sc->gt.fw.pfp = sc->fw[FW_PFP]->data;
+	sc->gt.fw.pfp_size = sc->fw[FW_PFP]->datasize;
+	sc->gt.fw.me = sc->fw[FW_ME]->data;
+	sc->gt.fw.me_size = sc->fw[FW_ME]->datasize;
+	if (sc->fw[FW_RLC] != NULL) {
+		sc->gt.rlc = sc->fw[FW_RLC]->data;
+		sc->gt.rlc_size = sc->fw[FW_RLC]->datasize;
+	} else
+		device_printf(sc->self, "no %s (package gpu-firmware-radeon-"
+		    "kmod-btc): no interrupts\n", names[FW_RLC]);
+	return (true);
+}
+
+/* Whatever is left of it. The card is told to forget the pages first; if it
+ * can't be, it may write to them at any time: they are nobody else's until
+ * the machine restarts, and it is kept from memory. */
+static void
+xr_gt_off(struct xr_softc *sc)
+{
+
+	sx_assert(&gt_lock, SA_XLOCKED);
+	if (sc->pages == NULL)
+		return;
+	xr_gt_irqs(&sc->gt, false);
+	xr_irq_free(sc);
+	xr_gt_stop(&sc->gt);
+	if (sc->gt.dirty) {
+		pci_disable_busmaster(sc->self);
+		device_printf(sc->self, "the 3D engine was not left as it was "
+		    "found: %u pages are lost, and no 3D until the machine "
+		    "restarts\n", sc->pages->count);
+		sc->gt_gone = true;
+	} else {
+		if (!sc->master_was)
+			pci_disable_busmaster(sc->self);
+		pages_free(sc->pages);
+	}
+	sc->pages = NULL;
+	xr_fw_put(sc);
+}
+
+static int
+xr_gt_on(struct xr_softc *sc)
+{
+	struct xr_gt *g = &sc->gt;
+	int error;
+
+	sx_assert(&gt_lock, SA_XLOCKED);
+	if (g->on)
+		return (0);
+	xr_gt_off(sc);		/* (one that turned itself off) */
+	if (sc->gt_gone)
+		return (EIO);
+	memset(g, 0, sizeof(*g));
+	sc->test_error = -1;
+	if (!xr_fw_get(sc))
+		return (ENOENT);
+	if ((sc->pages = pages_alloc(sc->self)) == NULL) {
+		xr_fw_put(sc);
+		return (ENOMEM);
+	}
+	g->hw.arg = sc;
+	g->hw.rd = xr_rd;
+	g->hw.wr = xr_wr;
+	g->hw.rd_far = xr_rd_far;
+	g->hw.wr_far = xr_wr_far;
+	g->hw.delay_us = xr_delay;
+	g->hw.now_ns = xr_now;
+	g->hw.log = xr_log;
+	g->hw.vram = sc->map;
+	g->hw.vram_size = VRAM_MAPPED;
+	g->hw.scratch = XR_VRAM_NOT_DISPLAY;
+	g->hw.scratch_size = XR_GT_VRAM;
+	g->pages.count = XR_GT_PAGES;
+	g->pages.cpu = sc->pages->va;
+	g->pages.bus = sc->pages->bus;
+	g->irqs = xr_irqs;
+	g->irq_wait = xr_irq_wait;
+	sc->master_was = (pci_read_config(sc->self, PCIR_COMMAND, 2) &
+	    PCIM_CMD_BUSMASTEREN) != 0;
+	pci_enable_busmaster(sc->self);
+	error = xr_gt_start(g);
+	if (error != 0) {
+		xr_gt_off(sc);
+		return (error);
+	}
+	if (g->rlc != NULL && xr_irq_alloc(sc))
+		xr_gt_irqs(g, true);
+	else
+		device_printf(sc->self, "no interrupt: polling\n");
+	return (0);
+}
+
+static int
+xr_gt_try(struct xr_softc *sc, bool hang)
+{
+	int error;
+
+	if ((error = xr_gt_on(sc)) != 0)
+		return (error);
+	sc->test_error = xr_gt_test(&sc->gt, hang, &sc->tested);
+	device_printf(sc->self, "3D test%s: %s%s\n", hang ?
+	    " with a hang" : "", sc->test_error == 0 ? "PASSED" : "NOT PASSED",
+	    sc->tested.interrupts ? "" : ", without interrupts");
+	if (sc->test_error != 0)
+		xr_gt_off(sc);
+	return (sc->test_error);
+}
+
+static int
+xr_sysctl_gpu(SYSCTL_HANDLER_ARGS)
+{
+	struct xr_softc *sc = arg1;
+	int error, val;
+
+	sx_xlock(&gt_lock);
+	val = sc->gt.on;
+	sx_xunlock(&gt_lock);
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val < 0 || val > 2)
+		return (EINVAL);
+	sx_xlock(&gt_lock);
+	if (sc->dev == NULL)
+		error = ENXIO;
+	else if (val == 0)
+		xr_gt_off(sc);
+	else
+		error = xr_gt_try(sc, val == 2);
+	sx_xunlock(&gt_lock);
+	return (error);
+}
+
+static int
+xr_sysctl_gpu_status(SYSCTL_HANDLER_ARGS)
+{
+	struct xr_softc *sc = arg1;
+	const struct xr_gt *g = &sc->gt;
+	char line[200];
+
+	sx_xlock(&gt_lock);
+	snprintf(line, sizeof(line), "%s; test %s; drew in %u us; recovered "
+	    "in %u us; signals %u, interrupts %u, others %u, lost %u; resets %u",
+	    g->on ? "on" : "off", sc->test_error < 0 ? "not run" :
+	    sc->test_error == 0 ? "passed" : "NOT passed", sc->tested.draw_us,
+	    sc->tested.recover_us, g->seq, g->done_irqs, g->other_irqs,
+	    g->lost_irqs, g->resets);
+	sx_xunlock(&gt_lock);
+	return (sysctl_handle_string(oidp, line, sizeof(line), req));
+}
+
 static void
 xr_free(struct xr_softc *sc)
 {
@@ -180,6 +570,8 @@ xr_free(struct xr_softc *sc)
 		bus_release_resource(sc->self, SYS_RES_MEMORY, sc->regs_rid,
 		    sc->regs);
 	sc->regs = NULL;
+	mtx_destroy(&sc->irq_lock);
+	mtx_destroy(&sc->far_lock);
 }
 
 static int
@@ -188,13 +580,16 @@ xr_attach(device_t dev)
 	struct xr_softc *sc = device_get_softc(dev);
 	struct xr_hw hw;
 	const char *why = NULL, *native;
-	int error;
+	int error, gt = 0;
 
 	if ((native = xdrm_native_driver()) != NULL) {
 		device_printf(dev, "%s is loaded: not attaching\n", native);
 		return (EBUSY);
 	}
 	sc->self = dev;
+	sc->test_error = -1;
+	mtx_init(&sc->far_lock, "xrfar", NULL, MTX_DEF);
+	mtx_init(&sc->irq_lock, "xrgpu", NULL, MTX_DEF);
 	sc->regs_rid = PCIR_BAR(2);
 	sc->regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &sc->regs_rid,
 	    RF_ACTIVE | RF_SHAREABLE);
@@ -226,6 +621,7 @@ xr_attach(device_t dev)
 	hw.arg = sc;
 	hw.rd = xr_rd;
 	hw.wr = xr_wr;
+	hw.wr_far = xr_wr_far;
 	hw.delay_us = xr_delay;
 	hw.vram = sc->map;
 	hw.vram_size = VRAM_MAPPED;
@@ -256,6 +652,21 @@ xr_attach(device_t dev)
 	}
 	if (xdrm_brightness(sc->dev) >= 0)
 		sc->light = backlight_register("radeon_backlight", dev);
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "gpu",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0, xr_sysctl_gpu, "I",
+	    "The 3D engine: 0 off, 1 on and tested, 2 with a hang on purpose");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_status", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    xr_sysctl_gpu_status, "A", "The 3D engine");
+	TUNABLE_INT_FETCH("hw.xdrm_radeon.gt", &gt);
+	if (gt > 0) {
+		sx_xlock(&gt_lock);
+		(void)xr_gt_try(sc, false);	/* (the log says; the display
+						 * doesn't need it) */
+		sx_xunlock(&gt_lock);
+	}
 	return (0);
 fail:
 	xr_free(sc);
@@ -266,6 +677,7 @@ static int
 xr_detach(device_t dev)
 {
 	struct xr_softc *sc = device_get_softc(dev);
+	struct xdrm_device *dev_gone;
 
 	if (sc->dev != NULL) {
 		if (!xdrm_device_retire(sc->dev))
@@ -273,9 +685,13 @@ xr_detach(device_t dev)
 		if (sc->light != NULL)
 			backlight_destroy(sc->light);
 		sc->light = NULL;
-		xdrm_device_unregister(sc->dev);
-		xdrm_device_free(sc->dev);	/* the console's again */
-		sc->dev = NULL;
+		sx_xlock(&gt_lock);
+		xr_gt_off(sc);
+		dev_gone = sc->dev;
+		sc->dev = NULL;		/* no more of it */
+		sx_xunlock(&gt_lock);
+		xdrm_device_unregister(dev_gone);
+		xdrm_device_free(dev_gone);	/* the console's again */
 	}
 	xr_free(sc);
 	return (0);
@@ -286,6 +702,7 @@ static int
 xr_suspend(device_t dev)
 {
 	struct xr_softc *sc = device_get_softc(dev);
+	int error;
 
 	if (sc->dev == NULL)
 		return (0);
@@ -294,7 +711,14 @@ xr_suspend(device_t dev)
 		    "untried (hw.xdrm_radeon.sleep)\n");
 		return (EOPNOTSUPP);
 	}
-	return (xr_display_suspend(sc->dev));
+	sx_xlock(&gt_lock);
+	sc->gt_slept = sc->gt.on;
+	xr_gt_off(sc);
+	error = xr_display_suspend(sc->dev);
+	if (error != 0 && sc->gt_slept)
+		(void)xr_gt_on(sc);
+	sx_xunlock(&gt_lock);
+	return (error);
 }
 
 static int
@@ -303,8 +727,14 @@ xr_resume(device_t dev)
 	struct xr_softc *sc = device_get_softc(dev);
 
 	/* (The log says why; the rest of the machine goes on.) */
-	if (sc->dev != NULL)
-		(void)xr_display_resume(sc->dev);
+	if (sc->dev == NULL)
+		return (0);
+	(void)xr_display_resume(sc->dev);
+	sx_xlock(&gt_lock);
+	if (sc->gt_slept)
+		(void)xr_gt_on(sc);
+	sc->gt_slept = false;
+	sx_xunlock(&gt_lock);
 	return (0);
 }
 
