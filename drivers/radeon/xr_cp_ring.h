@@ -61,6 +61,13 @@ bool xr_cp_run(struct xr_cp_ring *c, unsigned most_ms);
  * sees to it that there is room. */
 void xr_cp_put_fence(struct xr_cp_ring *c, uint64_t where, uint32_t seq);
 void xr_cp_put_wait(struct xr_cp_ring *c, uint64_t where, uint32_t what);
+/* Copies memory (addresses as the card counts them, multiples of 4), after all
+ * before it is drawn; what comes after waits for it. XR_CP_COPY_WORDS. */
+void xr_cp_put_copy(struct xr_cp_ring *c, uint64_t from, uint64_t to,
+    uint64_t bytes);
+#define XR_CP_COPY_PIECE	(1u << 20)
+#define XR_CP_COPY_WORDS(bytes)	(6u * (uint32_t)(((bytes) + XR_CP_COPY_PIECE - \
+				    1) / XR_CP_COPY_PIECE) + 6u)
 void xr_cp_kick(struct xr_cp_ring *c);
 uint32_t xr_cp_room(const struct xr_cp_ring *c);
 /* Halted, and nothing at work: as the firmware leaves it. */

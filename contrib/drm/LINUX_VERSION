@@ -1,4 +1,5 @@
 b83b037f934ea2bca81cc159e11e6814bb435ac7
 Linux 7.4-rc6, include/uapi/drm
+(radeon_drm.h: from Linux 6.12.)
 Local change: drm_mode.h replaces <linux/bits.h>/<linux/const.h> with two macro definitions on non-Linux.
 Processed like Linux headers_install.sh (__user/__force/__iomem removed).

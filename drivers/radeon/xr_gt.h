@@ -22,9 +22,13 @@ extern "C" {
 #define XR_GT_IH_PAGES		16u
 #define XR_GT_PAGES		(1u + XR_CP_RING_PAGES + 1 + XR_GT_IH_PAGES)
 
+/* Addresses that go through the page table: the machine's memory the card can
+ * reach at a time. The first XR_GT_PAGES pages of them are the engine's. */
+#define XR_GT_RANGE		(512ull << 20)
+
 /* Of video memory (hw.scratch, hw.scratch_size): the table, then room for the
  * test's pictures. */
-#define XR_GT_VRAM		(XR_GART_TABLE_ROOM + XR_CP_TRY_BYTES)
+#define XR_GT_VRAM		(XR_GART_ROOM(XR_GT_RANGE) + XR_CP_TRY_BYTES)
 
 #define XR_GT_SAVED		32u		/* (xr_gt.c checks it) */
 
@@ -87,6 +91,7 @@ bool xr_gt_irq(struct xr_gt *gt);
 int xr_gt_room(struct xr_gt *gt, uint32_t words);
 /* A "done" signal after what was put, and all of it run. */
 uint32_t xr_gt_fence(struct xr_gt *gt);
+bool xr_gt_done(const struct xr_gt *gt, uint32_t seq);
 /* 0 once it is done; ETIMEDOUT: it hangs, or is that slow. */
 int xr_gt_wait(struct xr_gt *gt, uint32_t seq, unsigned ms);
 /* It hangs: reset it and start it again; what was asked of it is lost and

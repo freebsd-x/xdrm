@@ -3,7 +3,8 @@
 #   radeon-gt.sh           on the text console, the desktop not running: loads
 #                          the driver beside this script in place of the one
 #                          that is loaded, then turns the engine on, draws,
-#                          hangs it on purpose, recovers, turns it off.
+#                          hangs it on purpose, recovers, moves buffers to the
+#                          card and back, turns it off.
 #   radeon-gt.sh desktop   the same with the desktop running (from Terminal),
 #                          after the first has passed. Loads nothing.
 # The driver here isn't installed: after a restart the old one is back.
@@ -43,7 +44,7 @@ step() {
 	dmesg | tail -n 200 | grep drmn0 >> "$R"	# (some of the step before, too)
 	say "$(sysctl -n dev.drmn.0.gpu_status)"
 }
-step 1; [ $rc = 0 ] && step 2; [ $rc = 0 ] && step 1
+step 1; [ $rc = 0 ] && step 2; [ $rc = 0 ] && step 1; [ $rc = 0 ] && step 3
 step 0
 if [ $rc = 0 ]; then say "PASSED"; else say "NOT PASSED"; fi
 echo "Details: $R"

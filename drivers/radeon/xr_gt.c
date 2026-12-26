@@ -178,8 +178,8 @@ xr_gt_fence(struct xr_gt *g)
 	return (g->seq);
 }
 
-static bool
-is_done(const struct xr_gt *g, uint32_t seq)
+bool
+xr_gt_done(const struct xr_gt *g, uint32_t seq)
 {
 
 	return ((int32_t)(*note(g, NOTES_DONE) - seq) >= 0);
@@ -195,7 +195,7 @@ xr_gt_wait(struct xr_gt *g, uint32_t seq, unsigned ms)
 
 	for (;;) {
 		seen = sleeps ? g->irqs(g->hw.arg) : 0;
-		if (is_done(g, seq))
+		if (xr_gt_done(g, seq))
 			return (0);
 		if (g->hw.now_ns(g->hw.arg) - t0 > ms * 1000000ull)
 			return (ETIMEDOUT);
@@ -417,7 +417,7 @@ xr_gt_start(struct xr_gt *g)
 		    " they should be", 0, 0);
 		return (ENODEV);
 	}
-	if (!xr_gart_check(&g->table, &g->hw, &g->pages))
+	if (!xr_gart_check(&g->table, &g->hw, &g->pages, XR_GT_RANGE))
 		return (ENODEV);
 	memset(c, 0, sizeof(*c));
 	c->hw = &g->hw;
@@ -427,8 +427,8 @@ xr_gt_start(struct xr_gt *g)
 	}
 	xr_cp_keep(c);
 	c->mem = (volatile uint32_t *)(void *)((uint8_t *)g->hw.vram +
-	    g->hw.scratch + XR_GART_TABLE_ROOM);
-	c->base = g->table.table_at + XR_GART_TABLE_ROOM;
+	    g->hw.scratch + XR_GART_ROOM(XR_GT_RANGE));
+	c->base = g->table.table_at + XR_GART_ROOM(XR_GT_RANGE);
 	for (i = 0; i < XR_CP_RING_PAGES; i++)
 		c->ring[i] = (volatile uint32_t *)g->pages.cpu[PAGE_RING + i];
 	c->ring_at = card_at(g, PAGE_RING, 0);
@@ -462,7 +462,7 @@ xr_gt_stop(struct xr_gt *g)
 	if (!g->on)
 		return;
 	/* (Nothing was asked of a table that never came on.) */
-	if (g->table.begun && !is_done(g, g->seq) &&
+	if (g->table.begun && !xr_gt_done(g, g->seq) &&
 	    xr_gt_wait(g, g->seq, SETTLE_MS) != 0 && !xr_cp_reset(&g->cp))
 		g->dirty = true;
 	ok = irqs_off(g);

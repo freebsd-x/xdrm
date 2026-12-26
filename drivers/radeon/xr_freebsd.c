@@ -42,6 +42,7 @@
 #include "backlight_if.h"
 #include "xr_drv.h"
 #include "xr_gt.h"
+#include "xr_gem.h"
 #include "xr_atom.h"
 #include "xr_readout.h"
 #include "xr_regs.h"
@@ -88,6 +89,8 @@ struct xr_softc {
 };
 
 /* (Not in the softc: a sysctl may wait for it while the device goes.) */
+#define BUFFERS_TRY	(4u << 20)	/* bytes, of three */
+
 static struct sx gt_lock;
 SX_SYSINIT(xr_gt_lock, &gt_lock, "xr_gt");
 
@@ -510,6 +513,62 @@ xr_gt_try(struct xr_softc *sc, bool hang)
 	return (sc->test_error);
 }
 
+/* Video memory for buffers: from after the engine's own to the end, less a bit
+ * the firmware may use. False: none. */
+static bool
+xr_vram_for_buffers(struct xr_softc *sc, uint64_t *first, uint64_t *end)
+{
+	const uint32_t loc = xr_rd(sc, 0x2024);	/* MC_VM_FB_LOCATION */
+	const uint64_t size = ((uint64_t)(loc >> 16) + 1 - (loc & 0xffff)) << 24;
+
+	*first = XR_VRAM_NOT_DISPLAY + XR_GT_VRAM;
+	*end = size - (1 << 20);
+	return (loc >> 16 >= (loc & 0xffff) && size > *first + (32 << 20));
+}
+
+static uint64_t
+xr_page_bus(void *pages, size_t i)
+{
+
+	return (xdrm_mem_paddr(pages, i));
+}
+
+/* Buffers to the card and back, the engine being on. */
+static int
+xr_buffers_try(struct xr_softc *sc)
+{
+	struct xdrm_mem *mem[3] = { NULL, NULL, NULL };
+	struct xr_mem_report r;
+	struct xr_mem *m;
+	void *kva[3];
+	uint64_t first, end;
+	int error = 0, i;
+
+	if (!xr_vram_for_buffers(sc, &first, &end))
+		return (ENXIO);
+	m = malloc(sizeof(*m), M_DEVBUF, M_WAITOK | M_ZERO);
+	memset(&r, 0, sizeof(r));
+	for (i = 0; i < 3; i++)
+		if ((mem[i] = xdrm_mem_alloc(BUFFERS_TRY, false,
+		    &kva[i])) == NULL)
+			error = ENOMEM;
+	if (error == 0) {
+		xr_mem_init(m, &sc->gt, first, end, xr_page_bus);
+		error = xr_mem_test(m, (void *const *)mem,
+		    (uint32_t *const *)kva, BUFFERS_TRY, &r);
+	}
+	device_printf(sc->self, "buffers, %u MB of video memory for them: %s "
+	    "(%d); %u KB to the card in %u us, back in %u us; %u words "
+	    "wrong\n", (unsigned)((end - first) >> 20), error == 0 ? "PASSED" :
+	    "NOT PASSED", error, BUFFERS_TRY >> 10, r.in_us, r.out_us, r.wrong);
+	/* An engine that is lost may still write to them: they are kept. */
+	if (sc->gt.on)
+		for (i = 0; i < 3; i++)
+			xdrm_mem_free(mem[i]);
+	free(m, M_DEVBUF);
+	return (error);
+}
+
 static int
 xr_sysctl_gpu(SYSCTL_HANDLER_ARGS)
 {
@@ -522,15 +581,19 @@ xr_sysctl_gpu(SYSCTL_HANDLER_ARGS)
 	error = sysctl_handle_int(oidp, &val, 0, req);
 	if (error != 0 || req->newptr == NULL)
 		return (error);
-	if (val < 0 || val > 2)
+	if (val < 0 || val > 3)
 		return (EINVAL);
 	sx_xlock(&gt_lock);
 	if (sc->dev == NULL)
 		error = ENXIO;
+	else if (sc->dev->gpu != NULL)
+		error = EBUSY;		/* it is the programs' */
 	else if (val == 0)
 		xr_gt_off(sc);
 	else
 		error = xr_gt_try(sc, val == 2);
+	if (error == 0 && val == 3)
+		error = xr_buffers_try(sc);
 	sx_xunlock(&gt_lock);
 	return (error);
 }
@@ -580,7 +643,8 @@ xr_attach(device_t dev)
 	struct xr_softc *sc = device_get_softc(dev);
 	struct xr_hw hw;
 	const char *why = NULL, *native;
-	int error, gt = 0;
+	uint64_t first, end;
+	int error, gt = 0, programs = 0;
 
 	if ((native = xdrm_native_driver()) != NULL) {
 		device_printf(dev, "%s is loaded: not attaching\n", native);
@@ -644,10 +708,23 @@ xr_attach(device_t dev)
 	snprintf(sc->dev->busid, sizeof(sc->dev->busid), "pci:%04x:%02x:%02x.%u",
 	    pci_get_domain(dev), pci_get_bus(dev), pci_get_slot(dev),
 	    pci_get_function(dev));
+	/* Not for use yet: programs would find an engine that takes no
+	 * commands. (Known before anyone can open the device.) */
+	TUNABLE_INT_FETCH("hw.xdrm_radeon.programs", &programs);
+	if (programs > 0) {
+		sx_xlock(&gt_lock);
+		if (xr_gt_try(sc, false) == 0 &&
+		    xr_vram_for_buffers(sc, &first, &end))
+			(void)xr_gem_attach(sc->dev, &sc->gt, first, end, 40);
+		sx_xunlock(&gt_lock);
+	}
 	error = xdrm_device_register(sc->dev);
 	if (error != 0) {
 		xdrm_device_free(sc->dev);
 		sc->dev = NULL;
+		sx_xlock(&gt_lock);
+		xr_gt_off(sc);
+		sx_xunlock(&gt_lock);
 		goto fail;
 	}
 	if (xdrm_brightness(sc->dev) >= 0)
@@ -655,13 +732,14 @@ xr_attach(device_t dev)
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "gpu",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0, xr_sysctl_gpu, "I",
-	    "The 3D engine: 0 off, 1 on and tested, 2 with a hang on purpose");
+	    "The 3D engine: 0 off, 1 on and tested, 2 with a hang on purpose, "
+	    "3 with buffers moved");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_status", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    xr_sysctl_gpu_status, "A", "The 3D engine");
 	TUNABLE_INT_FETCH("hw.xdrm_radeon.gt", &gt);
-	if (gt > 0) {
+	if (gt > 0 && !sc->gt.on) {
 		sx_xlock(&gt_lock);
 		(void)xr_gt_try(sc, false);	/* (the log says; the display
 						 * doesn't need it) */
@@ -686,6 +764,8 @@ xr_detach(device_t dev)
 			backlight_destroy(sc->light);
 		sc->light = NULL;
 		sx_xlock(&gt_lock);
+		/* (No files are open: only what is shown may be placed.) */
+		(void)xr_gem_suspend(sc->dev);
 		xr_gt_off(sc);
 		dev_gone = sc->dev;
 		sc->dev = NULL;		/* no more of it */
@@ -713,10 +793,13 @@ xr_suspend(device_t dev)
 	}
 	sx_xlock(&gt_lock);
 	sc->gt_slept = sc->gt.on;
+	if (xr_gem_suspend(sc->dev) != 0)
+		device_printf(dev, "the 3D engine is lost, and pictures with "
+		    "it\n");
 	xr_gt_off(sc);
 	error = xr_display_suspend(sc->dev);
-	if (error != 0 && sc->gt_slept)
-		(void)xr_gt_on(sc);
+	if (error != 0 && sc->gt_slept && xr_gt_on(sc) == 0)
+		xr_gem_resume(sc->dev);
 	sx_xunlock(&gt_lock);
 	return (error);
 }
@@ -731,8 +814,8 @@ xr_resume(device_t dev)
 		return (0);
 	(void)xr_display_resume(sc->dev);
 	sx_xlock(&gt_lock);
-	if (sc->gt_slept)
-		(void)xr_gt_on(sc);
+	if (sc->gt_slept && xr_gt_on(sc) == 0)
+		xr_gem_resume(sc->dev);
 	sc->gt_slept = false;
 	sx_xunlock(&gt_lock);
 	return (0);

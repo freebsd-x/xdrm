@@ -22,10 +22,21 @@ xdrm_gem_put(struct xdrm_gem *g)
 {
 	if (g == NULL || --g->refcount > 0)
 		return;
+	if (g->gpu_priv != NULL && g->dev->gpu != NULL)
+		g->dev->gpu->gem_free(g);
 	LIST_REMOVE(g, link);
 	g->dev->gem_bytes -= g->size;
 	xdrm_mem_free(g->mem);
 	xdrm_free(g);
+}
+
+/* Its pages are to be what it holds, from now on. */
+bool
+xdrm_gem_home(struct xdrm_gem *g)
+{
+	const struct xdrm_gpu *gpu = g->dev->gpu;
+
+	return (gpu == NULL || gpu->gem_home == NULL || gpu->gem_home(g) == 0);
 }
 
 struct xdrm_mem *
@@ -175,7 +186,7 @@ xdrm_gem_lookup_mmap(struct xdrm_file *f, uint64_t offset, size_t size)
 		g = f->handles[i];
 		if (g == NULL || g->mmap_offset == 0 || g->mmap_offset != offset)
 			continue;
-		if (size > g->size)
+		if (size > g->size || !xdrm_gem_home(g))
 			return (NULL);
 		xdrm_gem_get(g);
 		return (g);

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -76,6 +77,10 @@ struct Card {
     bool copies_by_block = false;    // it copies its read pointer out only every 4 KB of ring
     bool forget_fails = false;       // told to forget the table, it says it could not
     uint64_t valid_bit = 1ull << 0, readable_bit = 1ull << 5, writeable_bit = 1ull << 6;   // of an entry
+    std::function<uint64_t(uint64_t)> lowToReal;   // but for some, which go by another
+    bool lose_copies = false;        // it doesn't do them
+    bool pointers = false;           // a page's address on the bus is the test's own pointer to it
+    unsigned copies = 0, hang_copies = 0;   // memory copied; so many of those hang it first
     uint32_t stuck = 0;              // a register that takes one write and no more
     bool stuck_now = false;
     uint32_t deaf = 0;               // a register that takes no write at all
@@ -159,6 +164,15 @@ struct Card {
         return t;
     }
     uint64_t entry(uint64_t n) { uint64_t e; std::memcpy(&e, &mem[(static_cast<uint64_t>(reg[0x153c]) << 12) - first + n * 8], 8); return e; }
+    // The table's registers, and the entry of this page, are what the card last looked at.
+    bool asRemembered(uint64_t page) {
+        size_t i = 0;
+        for (uint32_t r : {0x1410u, 0x153cu, 0x155cu, 0x157cu}) for (int k = 0; k < 4; ++k, ++i)
+            if (i >= remembered.size() || remembered[i] != static_cast<uint8_t>(reg[r] >> (8 * k))) return false;
+        if (page < reg[0x155c] || page > reg[0x157c]) return true;
+        const uint64_t n = page - reg[0x155c], e = entry(n);
+        return 16 + n * 8 + 8 <= remembered.size() && std::memcmp(&remembered[16 + n * 8], &e, 8) == 0;
+    }
     // An access the table refuses is noted, and goes to the page the card was
     // given for that. (Assumed: what the real card does then isn't in Linux's files.)
     uint8_t* refused(uint64_t gpu, uint32_t why) {
@@ -172,13 +186,17 @@ struct Card {
     uint8_t* at(uint64_t gpu, bool write) {
         if (gpu >= first && gpu + 4 <= first + mem.size()) return &mem[gpu - first];
         if (!tableOn()) { ++wild; return nullptr; }
-        if (tableNow() != remembered) ++stale_table;
         const uint64_t page = gpu >> 12;
+        if (!asRemembered(page)) ++stale_table;
         if (page < reg[0x155c] || page > reg[0x157c]) return refused(gpu, 1u << 0);
         const uint64_t e = entry(page - reg[0x155c]);
         if (!(e & valid_bit) || !(e & 2)) return refused(gpu, 1u << 3);  // valid; and a page of the machine's
         if (!(e & (write ? writeable_bit : readable_bit))) return refused(gpu, write ? 1u << 5 : 1u << 4);
         if (write && table_reads_only) return nullptr;
+        if (pointers) {
+            const uint64_t page_at = e & ~0xfffull;
+            return reinterpret_cast<uint8_t*>(lowToReal ? lowToReal(page_at) : page_at) + (gpu & 0xffc);
+        }
         const auto p = sys.find(e & 0xfffffff000ull);
         if ((e >> 40) != 0 || p == sys.end()) { ++wild; return nullptr; }
         return p->second.data() + (gpu & 0xffc);
@@ -314,6 +332,18 @@ struct Card {
                 ++signals;
                 store(d[1] | static_cast<uint64_t>(d[2] & 0xff) << 32, d[3]);
                 if (((d[2] >> 24) & 3) == 2 && (reg[0xc124] & 1u << 26)) happened(181);
+            } else if (op == 0x41) {              // copy memory
+                if (d.size() != 5 || (d[1] & 0x7fffff00) || (d[3] & ~0xffu) || (d[4] >> 21) || d[4] % 4) { ++unknown; continue; }
+                if (hang_copies != 0) { --hang_copies; reg[0x8010] |= 1u << 31 | 1u << 29; reg[0x8700] = rp; dead = true; return; }
+                ++copies;
+                if (lose_copies) continue;
+                uint64_t a = d[0] | static_cast<uint64_t>(d[1] & 0xff) << 32, b = d[2] | static_cast<uint64_t>(d[3]) << 32;
+                for (uint64_t left = d[4], n = 0; left != 0; left -= n, a += n, b += n) {
+                    n = std::min({left, 4096 - (a & 4095), 4096 - (b & 4095)});
+                    const uint8_t* x = at(a, false);
+                    uint8_t* y = at(b, true);
+                    if (x != nullptr && y != nullptr) std::memmove(y, x, n);
+                }
             } else if (op == 0x3c) {              // wait for a word in memory
                 if (d.size() != 6 || d[0] != 0x13) { ++unknown; continue; }
                 if ((fetch(d[1] | static_cast<uint64_t>(d[2] & 0xff) << 32) & d[4]) != d[3]) {

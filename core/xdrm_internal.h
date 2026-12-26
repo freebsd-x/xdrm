@@ -80,6 +80,7 @@ void xdrm_fb_file_release(struct xdrm_file *f);
 int xdrm_gem_handle_create(struct xdrm_file *f, struct xdrm_gem *g,
     uint32_t *handle);
 void xdrm_gem_file_release(struct xdrm_file *f);
+bool xdrm_gem_home(struct xdrm_gem *g);	/* before the CPU reaches it */
 
 /* xdrm_sync.c */
 void xdrm_syncobj_file_release(struct xdrm_file *f);

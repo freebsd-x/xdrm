@@ -192,6 +192,23 @@ software on it whatever the kernel driver does.
    No program can use it yet: buffers and commands of theirs come next.
    The cursor is moved through the same index and data registers as the
    engine's context registers: both now go through one lock.
+10. **Buffers** (written, passes on the simulated card; not run on the iMac
+   yet): `drivers/radeon/xr_mem.c` says where a buffer is, `xr_gem.c` is
+   what programs see, the radeon driver's ioctls as Mesa's r600 uses them.
+   Each buffer has pages of the machine's memory, which the card reaches
+   through the page table (512 MB of addresses now); or it is in video
+   memory, copied there and back by the card itself, the longest unwanted
+   leaving first. It arrives with what its pages hold, zeros if new, so no
+   program sees what another left. One that is mapped, passed on or shown
+   stays in the machine's memory for good: nothing moves under a mapping.
+   A copy during which the engine hangs is done again after the reset.
+   Before a sleep all come home. `sysctl dev.drmn.0.gpu=3` tries it on the
+   card, for the driver alone. Programs get none of it yet: the tunable
+   `hw.xdrm_radeon.programs=1` offers it, for tests only (an `xdrm.ko` of
+   the same source is needed: the core has two new hooks), as there are no
+   commands (step 11). Known: a buffer in video memory costs the machine's
+   memory too; and waiting for the card holds the device's lock, which
+   must change before programs share it with the desktop.
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with

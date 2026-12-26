@@ -803,6 +803,10 @@ xdrm_ioctl_prime_to_fd(struct xdrm_file *f, void *data)
 	g = xdrm_gem_lookup(f, r->handle);
 	if (g == NULL)
 		return (ENOENT);
+	if (!xdrm_gem_home(g)) {
+		xdrm_gem_put(g);
+		return (EIO);
+	}
 	f->dev->nexports++;
 	error = xdrm_fd_create(&buf_type, g, (r->flags & DRM_RDWR) != 0,
 	    (r->flags & DRM_CLOEXEC) != 0, &r->fd);

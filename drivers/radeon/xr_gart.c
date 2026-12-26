@@ -181,9 +181,7 @@
 #define CP_RB_RPTR		0x8700u
 #define PACKET3_NOP_ALL		(0xc0001000u | (0x3fffu << 16))
 
-#define ENTRIES			((unsigned)(XR_GART_RANGE / XR_GART_PAGE))
-#define TABLE_ROOM		XR_GART_TABLE_ROOM	/* the table is half of it */
-#define AT_UNMAPPED		(32u << 10)	/* named to the aperture; unused */
+#define TRY_RANGE		(16ull << 20)	/* what the try maps */
 #define ADDRESS_BITS		40		/* the card's, and the bus's for it */
 
 /* Which of the given pages is what. */
@@ -321,7 +319,7 @@ xr_gart_fill(struct xr_gart *g)
 	const struct xr_gart_pages *p = g->pages;
 	uint32_t i, k;
 
-	for (i = 0; i < ENTRIES; i++)
+	for (i = 0; i < g->entries; i++)
 		g->table[i] = p->bus[PAGE_DUMMY] | PTE_DUMMY;
 	for (k = PAGE_RING; k < p->count; k++)
 		g->table[k] = p->bus[k] | PTE_PAGE;
@@ -329,12 +327,12 @@ xr_gart_fill(struct xr_gart *g)
 	if (g->table[0] != (p->bus[PAGE_DUMMY] | PTE_DUMMY) ||
 	    g->table[PAGE_RING] != (p->bus[PAGE_RING] | PTE_PAGE) ||
 	    g->table[p->count - 1] != (p->bus[p->count - 1] | PTE_PAGE) ||
-	    g->table[ENTRIES - 1] != (p->bus[PAGE_DUMMY] | PTE_DUMMY)) {
+	    g->table[g->entries - 1] != (p->bus[PAGE_DUMMY] | PTE_DUMMY)) {
 		say(g, "video memory does not keep the table written to it", 0,
 		    0);
 		return (false);
 	}
-	say(g, "the table: %llu entries at 0x%llx;", ENTRIES, g->table_at);
+	say(g, "the table: %llu entries at 0x%llx;", g->entries, g->table_at);
 	say(g, "  entry 0, the dummy page's: 0x%llx; entry 1: 0x%llx",
 	    g->table[0], g->table[PAGE_RING]);
 	return (true);
@@ -525,7 +523,7 @@ stop(struct xr_gart *g, struct xr_cp_ring *c, bool cp_begun,
  */
 bool
 xr_gart_check(struct xr_gart *g, const struct xr_engine_hw *hw,
-    const struct xr_gart_pages *pages)
+    const struct xr_gart_pages *pages, uint64_t range)
 {
 	uint64_t vram_first, vram_last, used_last, sys_first, sys_last;
 	uint32_t i, loc, tlbs_on = 0;
@@ -533,6 +531,7 @@ xr_gart_check(struct xr_gart *g, const struct xr_engine_hw *hw,
 	memset(g, 0, sizeof(*g));
 	g->hw = hw;
 	g->pages = pages;
+	g->entries = (uint32_t)(range / XR_GART_PAGE);
 	/* Checks: only reads. */
 	loc = rd(g, MC_VM_FB_LOCATION);
 	vram_first = (uint64_t)(loc & 0xffff) << 24;
@@ -563,14 +562,14 @@ xr_gart_check(struct xr_gart *g, const struct xr_engine_hw *hw,
 			    " given", i, pages->bus[i]);
 			return (false);
 		}
-	if (hw->scratch_size < TABLE_ROOM || (hw->scratch & 0xffff) != 0 ||
+	if (hw->scratch_size < XR_GART_ROOM(range) || (hw->scratch & 0xffff) != 0 ||
 	    hw->scratch + hw->scratch_size > hw->vram_size ||
 	    vram_first + hw->scratch + hw->scratch_size - 1 > vram_last) {
 		say(g, "no room for the table in video memory", 0, 0);
 		return (false);
 	}
 	g->first = vram_last + 1;
-	g->last = g->first + XR_GART_RANGE - 1;
+	g->last = g->first + range - 1;
 	if ((g->last >> ADDRESS_BITS) != 0) {
 		say(g, "no room for the table's range after video memory, which"
 		    " ends at 0x%llx", vram_last, 0);
@@ -605,7 +604,7 @@ xr_gart_check(struct xr_gart *g, const struct xr_engine_hw *hw,
 		g->sys_to[0] = (uint32_t)(vram_first >> 12);
 		g->sys_to[1] = (uint32_t)(used_last >> 12);
 		g->sys_to[2] = (uint32_t)((vram_first + hw->scratch +
-		    AT_UNMAPPED) >> 12);
+		    range / XR_GART_PAGE * 8) >> 12);
 		for (i = 0; i < 3; i++)
 			g->sys_was[i] = rd(g, sys_regs[i]);
 	} else if (sys_first > vram_first || sys_last < used_last ||
@@ -631,6 +630,23 @@ xr_gart_check(struct xr_gart *g, const struct xr_engine_hw *hw,
 	    hw->scratch);
 	g->table_at = vram_first + hw->scratch;
 	return (true);
+}
+
+void
+xr_gart_set(struct xr_gart *g, uint32_t entry, uint64_t bus)
+{
+
+	g->table[entry] = bus != 0 ? bus | PTE_PAGE :
+	    g->pages->bus[PAGE_DUMMY] | PTE_DUMMY;
+}
+
+bool
+xr_gart_flush(struct xr_gart *g)
+{
+
+	__sync_synchronize();
+	(void)g->table[0];	/* (what was written before it is there) */
+	return (flush(g));
 }
 
 /* What the card says of accesses it refused: 0 if none. */
@@ -667,7 +683,7 @@ xr_gart_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 		    fw != NULL ? fw->pfp_size : 0, fw != NULL ? fw->me_size : 0);
 		return (ENODEV);
 	}
-	if (!xr_gart_check(&g, hw, pages))
+	if (!xr_gart_check(&g, hw, pages, TRY_RANGE))
 		return (ENODEV);
 	rep->set_aperture = g.sets_sys;
 	/*

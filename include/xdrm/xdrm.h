@@ -105,6 +105,7 @@ struct xdrm_gem {
 	uint32_t tiling, stride;	/* a note for userland (the GPU's) */
 	LIST_ENTRY(xdrm_gem) link;	/* dev->gems */
 	uint64_t last_batch;		/* that uses it */
+	void *gpu_priv;			/* the GPU driver's; gem_free frees it */
 };
 
 struct xdrm_framebuffer {
@@ -276,6 +277,14 @@ struct xdrm_gpu {
 	/* The display is to show this cached buffer: see to it that what is
 	 * drawn gets to memory (and set scanout). */
 	void (*scanout)(struct xdrm_file *f, struct xdrm_gem *g);
+	/*
+	 * Optional, for a GPU with memory of its own. gem_free: the buffer
+	 * goes, its pages next (only if it has a gpu_priv; must not drop the
+	 * lock). gem_home: from now on anyone may reach its pages with the
+	 * CPU, for as long as it lives. 0 or errno: then nobody gets to.
+	 */
+	void (*gem_free)(struct xdrm_gem *g);
+	int (*gem_home)(struct xdrm_gem *g);
 	/* The device goes: no files, lock not held. */
 	void (*destroy)(struct xdrm_device *dev);
 };

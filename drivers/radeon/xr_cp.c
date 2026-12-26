@@ -105,6 +105,9 @@
 #define  RESET_TC		(1u << 11)
 #define  RESET_TA		(1u << 12)
 #define  RESET_VC		(1u << 13)
+#define WAIT_UNTIL		0x8040u		/* what follows waits until */
+#define  WAIT_CP_DMA_IDLE	(1u << 8)
+#define  WAIT_3D_IDLE		(1u << 15)
 #define SCRATCH_REG0		0x8500u		/* seven of them, for anyone */
 #define SCRATCH_UMSK		0x8540u
 #define SCRATCH_ADDR		0x8544u
@@ -228,6 +231,8 @@
 #define  EVENT_INDEX_EOP	(5u << 8)
 #define  EOP_INTERRUPT		(2u << 24)	/* after the write */
 #define  EOP_DATA_32		(1u << 29)
+#define P3_CP_DMA		0x41u		/* copy memory */
+#define  CP_DMA_SYNC		(1u << 31)
 #define P3_SURFACE_SYNC		0x43u		/* caches and memory agree */
 #define  CB0_DEST_BASE_ENA	(1u << 6)
 #define  TC_ACTION_ENA		(1u << 23)	/* textures */
@@ -1448,6 +1453,29 @@ xr_cp_put_wait(struct xr_cp_ring *c, uint64_t where, uint32_t what)
 	put(c, what);
 	put(c, 0xffffffff);
 	put(c, 10);
+}
+
+/* Linux's r600_copy_cpdma; in pieces that are whole pages. */
+void
+xr_cp_put_copy(struct xr_cp_ring *c, uint64_t from, uint64_t to, uint64_t bytes)
+{
+	uint32_t n;
+
+	put_config(c, WAIT_UNTIL, 1);
+	put(c, WAIT_3D_IDLE);
+	for (; bytes != 0; bytes -= n, from += n, to += n) {
+		n = bytes < XR_CP_COPY_PIECE ? (uint32_t)bytes :
+		    XR_CP_COPY_PIECE;
+		put(c, PACKET3(P3_CP_DMA, 4));
+		put(c, (uint32_t)from);
+		put(c, ((uint32_t)(from >> 32) & 0xff) |
+		    (n == bytes ? CP_DMA_SYNC : 0));
+		put(c, (uint32_t)to);
+		put(c, (uint32_t)(to >> 32) & 0xff);
+		put(c, n);
+	}
+	put_config(c, WAIT_UNTIL, 1);
+	put(c, WAIT_CP_DMA_IDLE);
 }
 
 void

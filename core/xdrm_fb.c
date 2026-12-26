@@ -137,6 +137,12 @@ xdrm_fb_create(struct xdrm_file *f, const struct drm_mode_fb_cmd2 *r,
 			return (error);
 		}
 	}
+	/* (The display's drivers read its pages.) */
+	if (!xdrm_gem_home(fb->gem[0])) {
+		xdrm_gem_put(fb->gem[0]);
+		xdrm_free(fb);
+		return (EIO);
+	}
 	/* A cursor's: there is no other time to wait. (Lets go of the lock.) */
 	error = !internal ? 0 : xdrm_gpu_wait(dev, fb->gem[0]->last_batch, 0,
 	    true);
