@@ -376,9 +376,15 @@ software on it whatever the kernel driver does.
    page, and the pictures are right. Whether Terakan leaves the state
    that points there or the driver's cleaning between programs should
    take it away is not known; Linux does not look at this record.
-   Not yet: the compositor draws on a card only if the screen can show
-   the card's own frames, so on a real start it still draws by the
-   processor.
+   On the screen, the same evening: the display side takes Terakan's
+   frames as they are (the buffers are the driver's own, passed as file
+   descriptors), so the compositor showed them without a copy. The
+   shell and seven apps looked right to the person at the machine; no
+   errors, hangs or resets.
+   Not yet: measured against drawing by the processor; what happens to
+   the desktop when the card stops; and the 3D engine is still off
+   unless asked for (`hw.xdrm_radeon.programs=1`), and Terakan not
+   installed.
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with
