@@ -212,8 +212,13 @@ software on it whatever the kernel driver does.
    commands (step 11). Known: a buffer in video memory costs the machine's
    memory too; and a move waits for the card with the device's lock held
    (step 11 has what programs asked for done first, without it).
-11. **Commands from programs** (on the simulated card only so far; for
-   the iMac there is `hwtest/radeon-draw.sh`): the card has one address
+11. **Commands from programs** (passes on the iMac, 2026-12-26, on the
+   text console with `hwtest/radeon-draw.sh`: two programs draw a
+   rectangle and a triangle through the ioctls, 16612 pixels each and
+   none wrong, in 0.7 ms; four kinds of commands that reach outside are
+   refused; 500 small jobs run at 62 000 a second; a job that hangs is
+   ended after 5.0 s and both programs draw right after the reset. Not
+   yet run with the desktop on the same driver): the card has one address
    space for everybody, so `drivers/radeon/xr_cs.c` looks through every
    command before the card gets it. What is let through is what Linux
    lets through (its `evergreen_cs.c`, MIT), as Mesa counts on that; an
