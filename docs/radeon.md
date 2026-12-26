@@ -329,6 +329,34 @@ software on it whatever the kernel driver does.
    Known: a job that copies very much (gigabytes) can take longer than
    the second and is then taken for a hang; and the wait is with the
    lock held, so other programs' jobs wait that long.
+14. **Vulkan on top** (a first picture passes on the iMac, 2026-12-26, on
+   the text console): the desktop's compositor draws with Vulkan, and
+   Mesa has no Vulkan driver for this generation. Terakan, a Vulkan
+   driver for it kept in a fork of Mesa (gitlab.freedesktop.org,
+   Triang3l/mesa, branch Terakan; commit 34540c2 of 2026-12-21), talks
+   to the kernel with the same radeon calls Mesa's OpenGL driver does,
+   and all of those ours answers. Built unchanged beside the installed
+   Mesa (`-Dvulkan-drivers=amd_terascale`, nothing else), it takes the
+   card ("AMD Radeon HD 6700M Series", Vulkan 1.0) and draws what
+   `hwtest/radeon-vk` asks: a rectangle and a texture blended over the
+   clear colour, copied back, every pixel right; a frame in 0.8 ms. The
+   kernel refuses none of its commands; nothing was reset.
+   Of what the compositor asks of the device, external memory as file
+   descriptors, dedicated allocation and dma-bufs are there; the DRM
+   format modifiers and the foreign queue family, with which its frames
+   reach the screen without a copy, are not.
+   Tests: with `XR_TERAKAN_ICD` naming the built driver's ICD file the
+   Mesa test runs `radeon-vk` through it on the made-up card. On the
+   machine: `hwtest/radeon-vk.sh`.
+   Known: Terakan says itself it is not conformant, for testing only.
+   It reports Vulkan 1.0; the compositor asks for 1.3 when it starts,
+   and what of that it uses is not yet tried on it. Its error messages
+   crash where it should print them (its `terakan_instance_logv` reads
+   its arguments twice, and frees what it didn't allocate): seen when it
+   could not stat() the device file.
+   `hwtest/radeon-desk` measures frames like the desktop's with Mesa's
+   OpenGL on the card, to know how fast the card is at such work (not
+   yet run on the machine).
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with
