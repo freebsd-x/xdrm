@@ -443,6 +443,14 @@ xr_gt_start(struct xr_gt *g)
 	g->on = true;
 	if (!xr_gart_fill(&g->table) || !xr_gart_on(&g->table))
 		goto failed;
+	/* What it refused when it was on before is not this time's. */
+	{
+		uint32_t page, old = xr_gart_refused_new(&g->table, &page);
+
+		if (old != 0)
+			say(g, "the page table had refused an access before "
+			    "now: status 0x%llx, page 0x%llx", old, page);
+	}
 	xr_cp_load(c, &g->fw);
 	if (!begin(g))
 		goto failed;
@@ -575,7 +583,7 @@ xr_gt_test(struct xr_gt *g, bool hang, struct xr_gt_report *rep)
 		    " right" : "after %llu us it ran again, but drew WRONG",
 		    rep->recover_us, 0);
 	}
-	rep->refused = xr_gart_refused(&g->table, &page_no);
+	rep->refused = xr_gart_refused_new(&g->table, &page_no);
 	if (rep->refused != 0)
 		say(g, "the page table refused an access: status 0x%llx, page"
 		    " 0x%llx", rep->refused, page_no);

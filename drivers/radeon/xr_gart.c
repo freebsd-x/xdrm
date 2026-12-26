@@ -129,6 +129,9 @@
 #define  RESPONSE_TYPE(x)	(((x) >> 4) & 0xfu)
 /* Which access was refused, and where. Context 1's are in Linux's headers;
  * context 0's are taken to be the four bytes before each: not confirmed. */
+/* (Bit 0 has it forget what it refused: Linux does that for context 1, at
+ * 0x1434: evergreen_irq_process. For context 0 it is taken to be the same.) */
+#define VM_CONTEXT0_CNTL2	0x1430u
 #define VM_CONTEXT0_PROTECTION_FAULT_STATUS 0x14d8u
 #define VM_CONTEXT1_PROTECTION_FAULT_STATUS 0x14dcu
 #define VM_CONTEXT0_PROTECTION_FAULT_ADDR 0x14f8u
@@ -656,6 +659,24 @@ xr_gart_refused(const struct xr_gart *g, uint32_t *page_no)
 
 	*page_no = rd(g, VM_CONTEXT0_PROTECTION_FAULT_ADDR);
 	return (rd(g, VM_CONTEXT0_PROTECTION_FAULT_STATUS));
+}
+
+uint32_t
+xr_gart_refused_new(struct xr_gart *g, uint32_t *page_no)
+{
+	const uint32_t status = xr_gart_refused(g, page_no);
+	uint32_t cntl2;
+
+	if (status == 0 || (status == g->told_status &&
+	    *page_no == g->told_page))
+		return (0);
+	cntl2 = rd(g, VM_CONTEXT0_CNTL2);
+	wr(g, VM_CONTEXT0_CNTL2, cntl2 | 1);
+	wr(g, VM_CONTEXT0_CNTL2, cntl2 & ~1u);
+	/* (Forgotten: the same again is news. Not: it is not.) */
+	g->told_status = rd(g, VM_CONTEXT0_PROTECTION_FAULT_STATUS);
+	g->told_page = g->told_status != 0 ? *page_no : 0;
+	return (status);
 }
 
 int

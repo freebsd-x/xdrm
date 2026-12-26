@@ -389,6 +389,38 @@ TEST_F(RadeonRunBusClock, TheBusClockInstead) {
     EXPECT_EQ(ask(fd, RADEON_INFO_TILING_CONFIG).v, kHalf | 0x02) << "4 banks";
 }
 
+// What the page table refused the card. The card keeps saying it until told to forget, also when the
+// driver is loaded anew: on the iMac one left from an earlier run failed the next start.
+struct RadeonRunOldRefusal : RadeonRun { RadeonRunOldRefusal() { card.reg[0x14d8] = 0x8014; card.reg[0x14f8] = 0x21e50; } };
+struct RadeonRunOldRefusalKept : RadeonRunOldRefusal { RadeonRunOldRefusalKept() { card.fault_sticks = true; } };
+
+TEST_F(RadeonRunOldRefusal, IsForgottenAtTheStart) {
+    EXPECT_EQ(card.reg[0x14d8], 0u);
+    rp* r = program();
+    drawsRight(r);
+    EXPECT_EQ(gt.refusals, 0u);
+    // One while programs run is told of, once.
+    card.reg[0x14d8] = 0x10; card.reg[0x14f8] = 0x20123;
+    drawsRight(r);
+    EXPECT_EQ(gt.refusals, 1u);
+    drawsRight(r);
+    EXPECT_EQ(gt.refusals, 1u);
+    card.reg[0x14d8] = 0x10; card.reg[0x14f8] = 0x20123;      // the same again is another
+    drawsRight(r);
+    EXPECT_EQ(gt.refusals, 2u);
+}
+
+TEST_F(RadeonRunOldRefusalKept, OrKnownForOldWhenTheCardWillNotForget) {
+    EXPECT_EQ(card.reg[0x14d8], 0x8014u);
+    rp* r = program();
+    drawsRight(r);
+    EXPECT_EQ(gt.refusals, 0u) << "it is not this time's";
+    card.reg[0x14d8] = 0x10; card.reg[0x14f8] = 0x20123;
+    drawsRight(r);
+    drawsRight(r);
+    EXPECT_EQ(gt.refusals, 1u) << "a new one is told of, once";
+}
+
 // A job for the card's copy engine: each copy reads the first of its two buffers and writes the second.
 int copies(rp* r, std::vector<uint32_t> w, std::vector<uint32_t> bufs, uint32_t ring = RADEON_CS_RING_DMA) {
     std::vector<drm_radeon_cs_reloc> relocs(bufs.size());

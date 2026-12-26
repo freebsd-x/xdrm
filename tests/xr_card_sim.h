@@ -41,6 +41,7 @@ struct Card {
     unsigned copy_jobs = 0, copy_copies = 0, copy_resets = 0;
     unsigned copy_unknown = 0;       // commands it doesn't know: it hangs there
     bool copies_hang = false;
+    bool fault_sticks = false;       // what the page table refused is not forgotten when told to
     unsigned copy_busy_reads = 0;    // it says "busy" so many times more, with all read
     std::vector<std::vector<uint32_t>> tiled;   // its copies between tiles and rows
     unsigned tiled_outside = 0;      // of those, bytes outside the picture they describe
@@ -538,6 +539,7 @@ struct Card {
             }
             reg[r] = v; return;
         case 0xc108: if (reg[0xc104] & (1u << 31)) reg[0x8700] = v; return;
+        case 0x1430: if (v & 1) { if (!fault_sticks) reg[0x14d8] = reg[0x14f8] = 0; } return;   // forget what was refused
         case 0x0e60: if (v & 1u << 20) { ++copy_resets; reg[0xd008] = reg[0xd00c] = 0; reg[0xd034] = 1; } break;
         case 0xd00c: reg[r] = v; runCopies(); return;
         case 0x8540: if (sticky && v != 0) return; break;

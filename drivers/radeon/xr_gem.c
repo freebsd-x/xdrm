@@ -269,11 +269,19 @@ gem_destroy(struct xdrm_device *dev)
 static void
 jobs_done(struct gpu *gpu)
 {
-	const struct xr_gt *gt = gpu->mem.gt;
+	struct xr_gt *gt = gpu->mem.gt;
 	struct buffer *p;
 	struct job *j;
-	uint32_t i;
+	uint32_t i, page, refused;
 
+	/* The card was kept from memory that is not there for it: by a job
+	 * since the last look, or what one left set. The page table held, but
+	 * the picture is not what was meant. */
+	if (gt->on && (refused = xr_gart_refused_new(&gt->table, &page)) != 0 &&
+	    gt->refusals++ < REFUSED_LOGGED)
+		xdrm_log("radeon: the page table refused the card an access: "
+		    "status 0x%x, page 0x%x (job %u was the last given)\n",
+		    refused, page, gt->seq);
 	/* It was reset: the job it hung at is the first not done then. (If
 	 * that was a move, nobody's.) */
 	if (gt->resets != gpu->resets_seen) {

@@ -34,6 +34,7 @@ struct xr_gart {
 	/* The system aperture was never set: it is, to these. */
 	bool sets_sys, sys_begun;
 	uint32_t sys_to[3], sys_was[3];
+	uint32_t told_status, told_page;	/* xr_gart_refused_new()'s */
 };
 
 /* Whether the card can have it, for so many bytes of addresses. Writes nothing; says why not in the log. hw
@@ -52,6 +53,13 @@ void xr_gart_set(struct xr_gart *g, uint32_t entry, uint64_t bus);
 bool xr_gart_flush(struct xr_gart *g);
 /* What it says of the last access it refused; 0 if there was none. */
 uint32_t xr_gart_refused(const struct xr_gart *g, uint32_t *page_no);
+/*
+ * The same, of one not told of before; 0 if there is no new one. The card
+ * keeps what it says until told to forget it, also over the driver being
+ * loaded anew: it is told to, and should it not, what it said is remembered
+ * and the same again is nothing new.
+ */
+uint32_t xr_gart_refused_new(struct xr_gart *g, uint32_t *page_no);
 
 #ifdef __cplusplus
 }

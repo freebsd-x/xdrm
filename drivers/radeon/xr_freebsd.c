@@ -621,15 +621,16 @@ xr_sysctl_gpu_status(SYSCTL_HANDLER_ARGS)
 {
 	struct xr_softc *sc = arg1;
 	const struct xr_gt *g = &sc->gt;
-	char line[200];
+	char line[240];
 
 	sx_xlock(&gt_lock);
 	snprintf(line, sizeof(line), "%s; test %s; drew in %u us; recovered "
-	    "in %u us; signals %u, interrupts %u, others %u, lost %u; resets %u",
+	    "in %u us; signals %u, interrupts %u, others %u, lost %u; resets %u; "
+	    "accesses refused %u",
 	    g->on ? "on" : "off", sc->test_error < 0 ? "not run" :
 	    sc->test_error == 0 ? "passed" : "NOT passed", sc->tested.draw_us,
 	    sc->tested.recover_us, g->seq, g->done_irqs, g->other_irqs,
-	    g->lost_irqs, g->resets);
+	    g->lost_irqs, g->resets, g->refusals);
 	sx_xunlock(&gt_lock);
 	return (sysctl_handle_string(oidp, line, sizeof(line), req));
 }
