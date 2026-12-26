@@ -38,6 +38,7 @@ struct xr_atom {
 	uint16_t vendor, device;	/* it says it is for */
 	uint16_t cmds, datas;		/* the lists of tables */
 	uint16_t fw_flags;
+	uint16_t ref_clock;		/* the engine's reference, in 10 kHz */
 	uint8_t min_brightness;		/* of 255; 0 if not said */
 	char name[64];
 };

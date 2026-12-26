@@ -253,9 +253,37 @@ software on it whatever the kernel driver does.
    400 000 randomly damaged drawings whose patched commands another
    reader goes through), `tests/xr_run_test.cc` (programs drawing
    through libdrm on the made-up card, which runs the commands and
-   draws). Known: no `RADEON_INFO` yet, without which Mesa doesn't start
-   (step 12); a program can still slow others by 5 s three times; and
-   the mapping of a buffer that is on the card waits for all jobs.
+   draws). Known: a program can still slow others by 5 s three times;
+   and the mapping of a buffer that is on the card waits for all jobs.
+12. **Mesa on top** (on the made-up card; not run on the iMac yet): the
+   installed Mesa's OpenGL driver for this generation (`r600`,
+   unchanged) starts on the driver and draws. What it asks first is
+   `DRM_RADEON_INFO` (`ioctl_card_info` in `xr_gem.c`), answered as
+   Linux does for a Turks: the PCI number, 2 backends, 4 tile pipes,
+   the tiling word (banks from `MC_ARB_RAMCFG`), the engine's counter
+   and the clock it runs on, which engines work, a few status
+   registers, how much memory is in use. The clock is the firmware's
+   reference clock (FirmwareInfo, offset 82) as the card's pins have it
+   (`CG_CLKPIN_CNTL`; Linux's `rv770_get_xclk`): Mesa 26 divides by it
+   at start, so without one the engine is not offered. What is not for
+   this card or not known here is EINVAL (a second address space, the
+   engine's speed, the temperature, video decoding), which Mesa takes
+   for "no": it then uses the buffers-by-number way of step 11.
+   `tests/xr_mesa_test.cc` loads Mesa into the test, on the made-up
+   card: a triangle, textures of all shapes with smaller copies, depth
+   and stencil, blending, four samples a pixel, queries, results fed
+   back, uniform blocks, reading back, a compute shader writing a
+   picture. The kernel refuses none of what Mesa sends for these (the
+   made-up card follows the commands but draws only the simplest, so
+   the pictures are looked at on the machine: `hwtest/radeon-gl.sh`,
+   whose program's drawing is a part of that test too).
+   Known: Mesa sends copies between buffers to the card's other engine
+   ("async DMA") whenever it thinks it better, and takes it for there
+   on this generation without asking. That engine is not for programs
+   yet, so such a job is refused, and what it was to copy is missing.
+   Until it is, programs need `R600_DEBUG=nodma` (Mesa then copies
+   with the 3D engine); the tests set it. Next: that engine's jobs,
+   looked through as Linux does (`evergreen_dma_cs_parse`).
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with

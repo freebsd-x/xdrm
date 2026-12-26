@@ -44,6 +44,14 @@
 #define AT_CLEAN_FEW	(AT_CLEAN + XR_CS_CLEAN_MAX * 4)
 #define COMMANDS_BYTES	AT_JOB(JOBS + 1)
 /* One that takes longer hangs. A program is refused after so many. */
+#define CG_CLKPIN_CNTL	0x0660u
+#define  MUX_TCLK_TO_XCLK	(1u << 8)
+#define  XTALIN_DIVIDE		(1u << 9)
+#define TCLK		1000u		/* the bus's 100 MHz by 10, in 10 kHz */
+#define MC_ARB_RAMCFG	0x2760u		/* its low 2 bits: the banks */
+#define RLC_GPU_CLOCK_COUNT_LSB		0x3f38u
+#define RLC_GPU_CLOCK_COUNT_MSB		0x3f3cu
+#define RLC_CAPTURE_GPU_CLOCK_COUNT	0x3f40u
 #define HANG_MS		5000u
 #define HANGS_MAX	3u
 #define REFUSED_LOGGED	20u
@@ -88,6 +96,9 @@ struct gpu {
 	unsigned resets_seen;		/* jobs_done()'s */
 	uint64_t first, end;		/* of video memory, for buffers */
 	unsigned bus_bits;
+	uint32_t device;		/* its PCI number */
+	uint32_t xclk;			/* its counter's clock, in 10 kHz */
+	uint32_t tiling;		/* RADEON_INFO_TILING_CONFIG's word */
 };
 
 struct buffer {
@@ -128,6 +139,13 @@ part_of(struct xdrm_gem *g)
 	p->domain = RADEON_GEM_DOMAIN_GTT;
 	g->gpu_priv = p;
 	return (p);
+}
+
+unsigned
+xr_gem_refused(struct xdrm_device *dev)
+{
+
+	return (gpu_of(dev)->refused);
 }
 
 struct xr_buf *
@@ -568,6 +586,113 @@ ioctl_info(struct xdrm_file *f, void *data)
 	return (0);
 }
 
+/* Registers a program may read (Linux: evergreen_get_allowed_info_register):
+ * what the engine is busy with, for a load meter. */
+static bool
+info_register(uint32_t reg)
+{
+
+	return (reg == 0x8010 || reg == 0x8014 || reg == 0x8018 ||
+	    reg == 0x0e50 || reg == 0x0ec4 || reg == 0xd034);
+}
+
+/*
+ * What Mesa asks about the card, answered as Linux's radeon_info_ioctl does
+ * for a Turks. What is not for this card, or not known here (the engine's
+ * speed, the temperature, a second address space, video decoding), is EINVAL, which Mesa
+ * takes for "no".
+ */
+static int
+ioctl_card_info(struct xdrm_file *f, void *data)
+{
+	const struct drm_radeon_info *r = data;
+	struct gpu *gpu = gpu_of(xdrm_file_device(f));
+	const struct xr_mem *m = &gpu->mem;
+	const struct xr_engine_hw *hw = &m->gt->hw;
+	const bool on = m->gt->on && !gpu->asleep;
+	uint64_t v = 0;
+	uint32_t in = 0;
+	size_t size = sizeof(uint32_t);
+	int error;
+
+	if (r->request == RADEON_INFO_RING_WORKING ||
+	    r->request == RADEON_INFO_READ_REG) {
+		error = xdrm_copyin(r->value, &in, sizeof(in));
+		if (error != 0)
+			return (error);
+	}
+	switch (r->request) {
+	case RADEON_INFO_DEVICE_ID:
+		v = gpu->device;
+		break;
+	case RADEON_INFO_ACCEL_WORKING:
+	case RADEON_INFO_ACCEL_WORKING2:
+		v = m->gt->on;
+		break;
+	case RADEON_INFO_TILING_CONFIG:
+		v = gpu->tiling;
+		break;
+	case RADEON_INFO_CLOCK_CRYSTAL_FREQ:	/* kHz */
+		v = gpu->xclk * 10;
+		break;
+	case RADEON_INFO_NUM_BACKENDS:
+		v = turks.backends;
+		break;
+	case RADEON_INFO_NUM_TILE_PIPES:
+	case RADEON_INFO_MAX_PIPES:
+		v = turks.pipes;
+		break;
+	case RADEON_INFO_MAX_SE:
+	case RADEON_INFO_FUSION_GART_WORKING:
+		v = 1;
+		break;
+	case RADEON_INFO_BACKEND_MAP:		/* (Linux keeps none for it) */
+	case RADEON_INFO_ACTIVE_CU_COUNT:
+		break;
+	case RADEON_INFO_RING_WORKING:
+		/* The copy engine and the video ones are not for programs. */
+		if (in == RADEON_CS_RING_GFX || in == RADEON_CS_RING_COMPUTE)
+			v = on;
+		else if (in != RADEON_CS_RING_DMA && in != RADEON_CS_RING_UVD &&
+		    in != RADEON_CS_RING_VCE)
+			return (EINVAL);
+		break;
+	case RADEON_INFO_TIMESTAMP:
+		if (!on)
+			return (EBUSY);
+		size = sizeof(uint64_t);
+		hw->wr(hw->arg, RLC_CAPTURE_GPU_CLOCK_COUNT, 1);
+		v = hw->rd(hw->arg, RLC_GPU_CLOCK_COUNT_LSB);
+		v |= (uint64_t)hw->rd(hw->arg, RLC_GPU_CLOCK_COUNT_MSB) << 32;
+		break;
+	case RADEON_INFO_NUM_BYTES_MOVED:
+		size = sizeof(uint64_t);
+		v = m->moved_in + m->moved_out;
+		break;
+	case RADEON_INFO_VRAM_USAGE:
+		size = sizeof(uint64_t);
+		v = m->vram.used;
+		break;
+	case RADEON_INFO_GTT_USAGE:
+		size = sizeof(uint64_t);
+		v = m->table.used;
+		break;
+	case RADEON_INFO_GPU_RESET_COUNTER:
+		v = m->gt->resets;
+		break;
+	case RADEON_INFO_READ_REG:
+		if (!info_register(in))
+			return (EINVAL);
+		if (!on)
+			return (EBUSY);
+		v = hw->rd(hw->arg, in);
+		break;
+	default:
+		return (EINVAL);
+	}
+	return (xdrm_copyout(&v, r->value, size));
+}
+
 static int
 ioctl_create(struct xdrm_file *f, void *data)
 {
@@ -795,6 +920,7 @@ ioctl_userptr(struct xdrm_file *f, void *data)
 #define IOCTL(c, f) { DRM_IOCTL_RADEON_##c, XDRM_IOCTL_RENDER, f, "RADEON_" #c }
 
 static const struct xdrm_ioctl_desc gem_ioctls[] = {
+	IOCTL(INFO, ioctl_card_info),
 	IOCTL(GEM_INFO, ioctl_info),
 	IOCTL(GEM_CREATE, ioctl_create),
 	IOCTL(GEM_MMAP, ioctl_mmap),
@@ -831,9 +957,19 @@ page_bus(void *pages, size_t i)
 
 int
 xr_gem_attach(struct xdrm_device *dev, struct xr_gt *gt, uint64_t first,
-    uint64_t end, unsigned bus_bits)
+    uint64_t end, unsigned bus_bits, const struct xr_gem_card *card)
 {
-	struct gpu *gpu = xdrm_zalloc(sizeof(*gpu));
+	struct gpu *gpu;
+	uint32_t banks, pins, xclk;
+
+	/* The clock its counter runs on (Linux: rv770_get_xclk). Mesa
+	 * divides by it. */
+	pins = gt->hw.rd(gt->hw.arg, CG_CLKPIN_CNTL);
+	xclk = (pins & MUX_TCLK_TO_XCLK) != 0 ? TCLK :
+	    (pins & XTALIN_DIVIDE) != 0 ? card->ref_clock / 4 : card->ref_clock;
+	if (xclk == 0)
+		return (EINVAL);
+	gpu = xdrm_zalloc(sizeof(*gpu));
 
 	if (gpu == NULL)
 		return (ENOMEM);
@@ -851,6 +987,12 @@ xr_gem_attach(struct xdrm_device *dev, struct xr_gt *gt, uint64_t first,
 	gpu->first = first;
 	gpu->end = end;
 	gpu->bus_bits = bus_bits;
+	gpu->device = card->device;
+	gpu->xclk = xclk;
+	/* As Linux makes it (evergreen_gpu_init): 4 tile pipes; 4, 8 or 16
+	 * banks, which the memory says; group size and row size 0. */
+	banks = gt->hw.rd(gt->hw.arg, MC_ARB_RAMCFG) & 3;
+	gpu->tiling = 2 | (banks < 2 ? banks : 2) << 4;
 	xr_mem_init(&gpu->mem, gt, first, end, page_bus);
 	gpu->mem.bus_bits = bus_bits;
 	dev->gpu_priv = gpu;

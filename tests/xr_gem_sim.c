@@ -12,7 +12,17 @@ int
 gsim_attach(struct xr_gt *gt, uint64_t first, uint64_t end)
 {
 
-	return (xr_gem_attach(xdrm_test_device(), gt, first, end, 48));
+
+	return (gsim_attach_clock(gt, first, end, 2700));
+}
+
+int
+gsim_attach_clock(struct xr_gt *gt, uint64_t first, uint64_t end,
+    uint32_t ref_clock)
+{
+	const struct xr_gem_card card = { 0x6740, ref_clock };
+
+	return (xr_gem_attach(xdrm_test_device(), gt, first, end, 48, &card));
 }
 
 /* As a program's commands would have it. The buffer's number, or 0. */
@@ -68,4 +78,11 @@ gsim_mem(void)
 {
 
 	return (xr_gem_mem(xdrm_test_device()));
+}
+
+unsigned
+gsim_refused(void)
+{
+
+	return (xr_gem_refused(xdrm_test_device()));
 }

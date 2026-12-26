@@ -41,6 +41,8 @@ public:
     std::vector<int> fds;
     std::vector<std::unique_ptr<rp>> programs;
 
+    // 8 banks of memory, and the reference clock divided by four.
+    RadeonRun() { card.reg[0x2760] = 1; card.reg[0x660] = 1u << 9; }
     void SetUp() override {
         for (unsigned k = 0; k < XR_GT_PAGES; ++k) {
             cpu.push_back(std::aligned_alloc(4096, 4096));
@@ -280,6 +282,105 @@ TEST_F(RadeonRun, AnEngineThatIsLostEndsAll) {
     EXPECT_EQ(rp_run(r), EIO);
     // (The made-up card stopped in the midst of it all.)
     card.unknown = 0;
+}
+
+// What Mesa asks about the card before it draws.
+struct Asked { int error; uint64_t v; };
+Asked ask(int fd, uint32_t what, uint64_t in = 0xaaaaaaaa00000000ull) {
+    drm_radeon_info i{};
+    uint64_t v = in;
+    i.request = what;
+    i.value = reinterpret_cast<uint64_t>(&v);
+    const int error = io(fd, DRM_IOCTL_RADEON_INFO, &i);
+    return {error, v};
+}
+constexpr uint64_t kHalf = 0xaaaaaaaa00000000ull;   // (four bytes are written, no more)
+
+TEST_F(RadeonRun, TellsMesaAboutTheCard) {
+    rp* r = program();
+    const int fd = r->fd;
+    EXPECT_EQ(ask(fd, RADEON_INFO_DEVICE_ID).v, kHalf | 0x6740);
+    EXPECT_EQ(ask(fd, RADEON_INFO_ACCEL_WORKING2).v, kHalf | 1);
+    EXPECT_EQ(ask(fd, RADEON_INFO_TILING_CONFIG).v, kHalf | 0x12) << "4 tile pipes, 8 banks";
+    EXPECT_EQ(ask(fd, RADEON_INFO_CLOCK_CRYSTAL_FREQ).v, kHalf | 6750) << "27 MHz by four, in kHz";
+    EXPECT_EQ(ask(fd, RADEON_INFO_NUM_BACKENDS).v, kHalf | 2);
+    EXPECT_EQ(ask(fd, RADEON_INFO_NUM_TILE_PIPES).v, kHalf | 4);
+    EXPECT_EQ(ask(fd, RADEON_INFO_MAX_PIPES).v, kHalf | 4);
+    EXPECT_EQ(ask(fd, RADEON_INFO_MAX_SE).v, kHalf | 1);
+    EXPECT_EQ(ask(fd, RADEON_INFO_BACKEND_MAP).v, kHalf);
+    EXPECT_EQ(ask(fd, RADEON_INFO_GPU_RESET_COUNTER).v, kHalf);
+    // The engines: the one for drawing (and computing) works; the others are not there.
+    EXPECT_EQ(ask(fd, RADEON_INFO_RING_WORKING, RADEON_CS_RING_GFX).v, 1u);
+    EXPECT_EQ(ask(fd, RADEON_INFO_RING_WORKING, RADEON_CS_RING_COMPUTE).v, 1u);
+    for (uint32_t ring : {RADEON_CS_RING_DMA, RADEON_CS_RING_UVD, RADEON_CS_RING_VCE}) {
+        const Asked a = ask(fd, RADEON_INFO_RING_WORKING, ring);
+        EXPECT_EQ(a.error, 0); EXPECT_EQ(a.v, 0u) << ring;
+    }
+    EXPECT_EQ(ask(fd, RADEON_INFO_RING_WORKING, 9).error, EINVAL);
+    // Its counter, of 64 bits, caught at that moment.
+    card.reg[0x3f38] = 0x1234; card.reg[0x3f3c] = 5; card.reg[0x3f40] = 0;
+    EXPECT_EQ(ask(fd, RADEON_INFO_TIMESTAMP).v, 0x500001234ull);
+    EXPECT_EQ(card.reg[0x3f40], 1u);
+    // The few registers that say what it is busy with, and no other.
+    EXPECT_EQ(ask(fd, RADEON_INFO_READ_REG, 0x8010).v, card.reg[0x8010]);
+    card.reg[0xd034] = 0x77;
+    EXPECT_EQ(ask(fd, RADEON_INFO_READ_REG, 0xd034).v, 0x77u);
+    for (uint32_t reg : {0x8700u, 0x8011u, 0x3f38u, 0x153cu, 0u}) {
+        const Asked a = ask(fd, RADEON_INFO_READ_REG, reg);
+        EXPECT_EQ(a.error, EINVAL) << reg; EXPECT_EQ(a.v, reg) << "nothing came back";
+    }
+    // What isn't for this card, or isn't known: no.
+    for (uint32_t what : {uint32_t(RADEON_INFO_VA_START), uint32_t(RADEON_INFO_IB_VM_MAX_SIZE), uint32_t(RADEON_INFO_MAX_SH_PER_SE),
+                          uint32_t(RADEON_INFO_SI_TILE_MODE_ARRAY), uint32_t(RADEON_INFO_MAX_SCLK), uint32_t(RADEON_INFO_CURRENT_GPU_TEMP),
+                          uint32_t(RADEON_INFO_WANT_HYPERZ), uint32_t(RADEON_INFO_CRTC_FROM_ID), 0x27u, ~0u}) {
+        const Asked a = ask(fd, what);
+        EXPECT_EQ(a.error, EINVAL) << what; EXPECT_EQ(a.v, kHalf) << what;
+    }
+    drm_radeon_info nowhere{};
+    nowhere.request = RADEON_INFO_DEVICE_ID;   // (its address: none)
+    EXPECT_EQ(io(fd, DRM_IOCTL_RADEON_INFO, &nowhere), EFAULT);
+    nowhere.request = RADEON_INFO_READ_REG;
+    EXPECT_EQ(io(fd, DRM_IOCTL_RADEON_INFO, &nowhere), EFAULT);
+
+    // How much is in use, and has gone to the card.
+    EXPECT_EQ(ask(fd, RADEON_INFO_NUM_BYTES_MOVED, ~0ull).v, 0u);
+    const uint64_t on_card = ask(fd, RADEON_INFO_VRAM_USAGE, ~0ull).v, by_table = ask(fd, RADEON_INFO_GTT_USAGE, ~0ull).v;
+    drawsRight(r);
+    EXPECT_EQ(ask(fd, RADEON_INFO_NUM_BYTES_MOVED, ~0ull).v, uint64_t(RP_PIC_BYTES));
+    EXPECT_EQ(ask(fd, RADEON_INFO_VRAM_USAGE, ~0ull).v, on_card + gsim_mem()->vram.used - on_card);
+    EXPECT_GE(ask(fd, RADEON_INFO_VRAM_USAGE, ~0ull).v, on_card + RP_PIC_BYTES);
+    EXPECT_EQ(ask(fd, RADEON_INFO_GTT_USAGE, ~0ull).v, gsim_mem()->table.used);
+    EXPECT_GT(gsim_mem()->table.used, by_table);
+
+    // Asleep, its registers are left alone; what is known anyway is still said.
+    ASSERT_EQ(gsim_sleep(), 0);
+    card.reg[0x3f40] = 0;
+    EXPECT_EQ(ask(fd, RADEON_INFO_TIMESTAMP).error, EBUSY);
+    EXPECT_EQ(card.reg[0x3f40], 0u);
+    EXPECT_EQ(ask(fd, RADEON_INFO_READ_REG, 0x8010).error, EBUSY);
+    EXPECT_EQ(ask(fd, RADEON_INFO_RING_WORKING, RADEON_CS_RING_GFX).v, 0u);
+    EXPECT_EQ(ask(fd, RADEON_INFO_DEVICE_ID).v, kHalf | 0x6740);
+    gsim_wake();
+    EXPECT_EQ(ask(fd, RADEON_INFO_TIMESTAMP).error, 0);
+}
+
+// The clock Mesa divides by: as the firmware and the card's pins say.
+struct RadeonRunPlainClock : RadeonRun { RadeonRunPlainClock() { card.reg[0x2760] = 3; card.reg[0x660] = 0; } };
+struct RadeonRunBusClock : RadeonRun { RadeonRunBusClock() { card.reg[0x2760] = 0; card.reg[0x660] = 1u << 8 | 1u << 9; } };
+
+TEST_F(RadeonRunPlainClock, TheReferenceClockAsItIs) {
+    const int fd = program()->fd;
+    EXPECT_EQ(ask(fd, RADEON_INFO_CLOCK_CRYSTAL_FREQ).v, kHalf | 27000);
+    EXPECT_EQ(ask(fd, RADEON_INFO_TILING_CONFIG).v, kHalf | 0x22) << "16 banks at most";
+    // Without one, Mesa would divide by nothing: it is not offered.
+    EXPECT_EQ(gsim_attach_clock(&gt, kScratch + XR_GT_VRAM, kScratch + XR_GT_VRAM + 8 * kMB, 0), EINVAL);
+    EXPECT_EQ(ask(fd, RADEON_INFO_CLOCK_CRYSTAL_FREQ).v, kHalf | 27000);
+}
+
+TEST_F(RadeonRunBusClock, TheBusClockInstead) {
+    const int fd = program()->fd;
+    EXPECT_EQ(ask(fd, RADEON_INFO_CLOCK_CRYSTAL_FREQ).v, kHalf | 10000);
+    EXPECT_EQ(ask(fd, RADEON_INFO_TILING_CONFIG).v, kHalf | 0x02) << "4 banks";
 }
 
 }  // namespace

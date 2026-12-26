@@ -116,6 +116,7 @@ xr_atom_open(struct xr_atom *a, const void *rom, size_t len, const char **why)
 		return (false);
 	}
 	a->fw_flags = u16(a, (size_t)fw.at + 80);
+	a->ref_clock = fw.len >= 84 ? u16(a, (size_t)fw.at + 82) : 0;
 	if (fw.major == 2 && fw.minor >= 2)
 		a->min_brightness = u8(a, (size_t)fw.at + 45);
 	return (true);

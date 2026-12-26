@@ -140,8 +140,15 @@ close(int fd)
 
 	if (fd >= 0 && fd < MAX_FDS) {
 		if (files[fd] != NULL) {
-			xdrm_file_close(files[fd]);
+			struct xdrm_file *f = files[fd];
+			int i;
+
+			/* (Closed with the last of its descriptors.) */
 			files[fd] = NULL;
+			for (i = 0; i < MAX_FDS && files[i] != f; i++)
+				;
+			if (i == MAX_FDS)
+				xdrm_file_close(f);
 		}
 		t = others[fd].type;
 		others[fd].type = NULL;
@@ -149,6 +156,49 @@ close(int fd)
 			t->close(others[fd].obj);
 	}
 	return (real_close(fd));
+}
+
+/* Another descriptor for a file of the device's, as Mesa's loader makes. */
+static int
+dup_ours(int fd)
+{
+	int to = null_fd();
+
+	if (to >= 0)
+		files[to] = files[fd];
+	else
+		errno = EMFILE;
+	return (to);
+}
+
+int
+dup(int fd)
+{
+	static int (*real)(int);
+
+	if (fd >= 0 && fd < MAX_FDS && files[fd] != NULL)
+		return (dup_ours(fd));
+	if (real == NULL)
+		real = (int (*)(int))dlsym(RTLD_NEXT, "dup");
+	return (real(fd));
+}
+
+int
+fcntl(int fd, int cmd, ...)
+{
+	static int (*real)(int, int, ...);
+	va_list ap;
+	long arg;
+
+	va_start(ap, cmd);
+	arg = va_arg(ap, long);
+	va_end(ap);
+	if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && fd >= 0 &&
+	    fd < MAX_FDS && files[fd] != NULL)
+		return (dup_ours(fd));
+	if (real == NULL)
+		real = (int (*)(int, int, ...))dlsym(RTLD_NEXT, "fcntl");
+	return (real(fd, cmd, arg));
 }
 
 off_t

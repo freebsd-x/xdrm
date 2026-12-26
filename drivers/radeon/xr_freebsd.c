@@ -244,6 +244,24 @@ read_bios(struct xr_softc *sc, size_t *size)
 	return (NULL);
 }
 
+/* What Mesa is told of the card. Its video BIOS is read for it, if it has
+ * not been. */
+static struct xr_gem_card
+card_for_mesa(struct xr_softc *sc)
+{
+	struct xr_gem_card card = { pci_get_device(sc->self), 0 };
+	struct xr_atom a;
+	const char *why;
+	size_t size = 128 << 10;
+	void *bios = sc->bios != NULL ? sc->bios : read_bios(sc, &size);
+
+	if (bios != NULL && xr_atom_open(&a, bios, size, &why))
+		card.ref_clock = a.ref_clock;
+	if (bios != sc->bios)
+		free(bios, M_DEVBUF);
+	return (card);
+}
+
 /* ── The 3D engine ───────────────────────────────────────────────────── */
 
 static void
@@ -642,6 +660,7 @@ xr_attach(device_t dev)
 {
 	struct xr_softc *sc = device_get_softc(dev);
 	struct xr_hw hw;
+	struct xr_gem_card card;
 	const char *why = NULL, *native;
 	uint64_t first, end;
 	int error, gt = 0, programs = 0;
@@ -715,10 +734,11 @@ xr_attach(device_t dev)
 		sx_xlock(&gt_lock);
 		/* (Without the interrupt, who waits for a program's commands
 		 * would keep a processor busy.) */
-		if (xr_gt_try(sc, false) == 0 && sc->gt.irq_on &&
-		    xr_vram_for_buffers(sc, &first, &end))
-			(void)xr_gem_attach(sc->dev, &sc->gt, first, end, 40);
-		else
+		card = card_for_mesa(sc);
+		if (xr_gt_try(sc, false) != 0 || !sc->gt.irq_on ||
+		    !xr_vram_for_buffers(sc, &first, &end) ||
+		    xr_gem_attach(sc->dev, &sc->gt, first, end, 40,
+		    &card) != 0)
 			device_printf(dev, "the 3D engine is not offered to "
 			    "programs\n");
 		sx_xunlock(&gt_lock);

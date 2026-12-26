@@ -70,3 +70,23 @@ c++ -std=c++17 $S $(pkg-config --cflags gtest) -I"$X/drivers/radeon" -o "$O/xr_e
 cc -std=c11 $S -Wall -Wextra -Werror -c "$X/drivers/intel/xi_vbt.c" -o "$O/xi_vbt.o"
 c++ -std=c++17 $S $(pkg-config --cflags gtest) -o "$O/xi_vbt_test" "$X/tests/xi_vbt_test.cc" "$O/xi_vbt.o" $(pkg-config --libs gtest_main) -lpthread
 "$O/xi_vbt_test" "$@"
+# The installed Mesa's driver for the Radeon, on it and the made-up card
+# (docs/radeon.md, step 12). Mesa is loaded into the test, so no sanitizers:
+# what it needs is built once more without them.
+if pkg-config --exists egl glesv2 && [ -e /usr/local/lib/dri/r600_dri.so ]; then
+	M="$O/mesa"
+	mkdir -p "$M"
+	mobjs=""
+	for f in "$X"/core/*.c "$X"/drivers/fb/xdrm_fbdrv.c "$X"/drivers/radeon/xr_readout.c "$X"/drivers/radeon/xr_atom.c "$X"/drivers/radeon/xr_exec.c "$X"/drivers/radeon/xr_wake.c "$X"/drivers/radeon/xr_drv.c "$X"/drivers/radeon/xr_cp.c "$X"/drivers/radeon/xr_gart.c "$X"/drivers/radeon/xr_gt.c "$X"/drivers/radeon/xr_mem.c "$X"/drivers/radeon/xr_cs.c "$X"/drivers/radeon/xr_gem.c "$X"/tests/xr_sim.c "$X"/tests/xr_gem_sim.c "$X"/os/user/xdrm_user.c "$X"/tests/xdrm_harness.c; do
+		o="$M/$(basename "$f" .c).o"
+		cc -std=c11 -D_DEFAULT_SOURCE -O2 -g -Wall -Werror -I"$X/include" -I"$X/contrib" -I"$X/os/user" -I"$X/core" -c "$f" -o "$o"
+		mobjs="$mobjs $o"
+	done
+	# (The program that is run on the machine, as a part of the test.)
+	cc -O1 -g -Wall -Dmain=radeon_gl_main $(pkg-config --cflags egl glesv2) -c "$X/hwtest/radeon-gl.c" -o "$M/radeon-gl.o"
+	c++ -std=c++17 -O1 -g -Wall $(pkg-config --cflags libdrm gtest egl glesv2) -I"$X/drivers/radeon" -c "$X/tests/xr_mesa_test.cc" -o "$M/xr_mesa_test.o"
+	c++ -rdynamic -o "$M/xr_mesa_test" "$M/xr_mesa_test.o" "$M/radeon-gl.o" $mobjs $(pkg-config --libs libdrm gtest_main egl glesv2) -lpthread
+	"$M/xr_mesa_test" "$@"
+else
+	echo "xr_mesa_test: no Mesa with r600 here, not run"
+fi
