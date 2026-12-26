@@ -35,6 +35,10 @@ struct xr_space {
 	TAILQ_HEAD(xr_runs, xr_run) runs;	/* in order */
 	uint64_t start, end, used;
 	uint32_t freed;			/* how many runs were given back */
+	/* The last given back, for the log: [freed % XR_MEM_GONE] is next. */
+#define XR_MEM_GONE	64u
+	struct { uint64_t at, size; uint32_t seq; } gone[XR_MEM_GONE];
+	const uint32_t *seq;		/* the last job given, or NULL */
 };
 
 struct xr_buf {
@@ -75,6 +79,10 @@ void xr_mem_init(struct xr_mem *m, struct xr_gt *gt, uint64_t first,
  * at or before it. False if there is neither. */
 bool xr_mem_near(const struct xr_mem *m, uint64_t addr, uint64_t *at,
     uint64_t *size);
+/* And the run last given back that it was in, with the last job given
+ * then. */
+bool xr_mem_was(const struct xr_mem *m, uint64_t addr, uint64_t *at,
+    uint64_t *size, uint32_t *seq);
 
 /* What is placed from here on is wanted at the same time. */
 void xr_mem_begin(struct xr_mem *m);

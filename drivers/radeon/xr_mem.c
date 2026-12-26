@@ -47,6 +47,26 @@ xr_mem_near(const struct xr_mem *m, uint64_t addr, uint64_t *at,
 	return (true);
 }
 
+bool
+xr_mem_was(const struct xr_mem *m, uint64_t addr, uint64_t *at,
+    uint64_t *size, uint32_t *seq)
+{
+	const struct xr_space *s = &m->table;
+	uint32_t i, k;
+
+	for (i = 0; i < XR_MEM_GONE && i < s->freed; i++) {
+		k = (s->freed - 1 - i) % XR_MEM_GONE;
+		if (addr >= s->gone[k].at &&
+		    addr - s->gone[k].at < s->gone[k].size) {
+			*at = s->gone[k].at;
+			*size = s->gone[k].size;
+			*seq = s->gone[k].seq;
+			return (true);
+		}
+	}
+	return (false);
+}
+
 /* The first gap it fits in. */
 static bool
 take(struct xr_space *s, struct xr_run *r, uint64_t size, uint64_t align)
@@ -81,6 +101,9 @@ give_back(struct xr_space *s, struct xr_run *r)
 		return;
 	TAILQ_REMOVE(&s->runs, r, link);
 	s->used -= r->size;
+	s->gone[s->freed % XR_MEM_GONE].at = r->at;
+	s->gone[s->freed % XR_MEM_GONE].size = r->size;
+	s->gone[s->freed % XR_MEM_GONE].seq = s->seq != NULL ? *s->seq : 0;
 	s->freed++;
 	r->size = 0;
 }
@@ -98,6 +121,7 @@ xr_mem_init(struct xr_mem *m, struct xr_gt *gt, uint64_t first, uint64_t end,
 	space_init(&m->table, gt->table.first + (uint64_t)XR_GT_PAGES * PAGE,
 	    gt->table.last + 1);
 	space_init(&m->vram, vram + first, vram + end);
+	m->table.seq = &gt->seq;
 	TAILQ_INIT(&m->bufs);
 }
 

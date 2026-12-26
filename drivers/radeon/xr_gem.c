@@ -35,19 +35,21 @@
 #define ALIGN_MAX	(1ull << 20)
 
 /* Jobs asked for and not done, at most; the commands of one, in words (Mesa's
- * are 16384 at most). */
+ * are 16384 at most, Terakan's 32768: with less, its larger frames were
+ * turned away). Those for the copy engine are Mesa's only. */
 #define JOBS		16u
-#define JOB_WORDS	16384u
+#define JOB_WORDS	32768u
+#define COPY_JOB_WORDS	16384u
 #define JOB_BUFS	8192u
 /* Where in the kernel's own memory for commands. */
 #define AT_JOB(n)	((uint64_t)(n) * JOB_WORDS * 4)
 #define AT_CLEAN	AT_JOB(JOBS)		/* after another program */
 #define AT_CLEAN_FEW	(AT_CLEAN + XR_CS_CLEAN_MAX * 4)
-/* The copy engine's ring: room for the largest job (as large as Linux lets
- * this ring be at most is twice that). */
+/* The copy engine's ring: room for its largest job twice over (as large as
+ * Linux lets this ring be at most). */
 #define AT_COPIES	AT_JOB(JOBS + 1)
-#define COPIES_WORDS	(2 * JOB_WORDS)
-#define COMMANDS_BYTES	AT_JOB(JOBS + 3)
+#define COPIES_WORDS	(2 * COPY_JOB_WORDS)
+#define COMMANDS_BYTES	AT_JOB(JOBS + 2)
 /* One that takes longer hangs. A program is refused after so many. */
 #define CG_CLKPIN_CNTL	0x0660u
 #define  MUX_TCLK_TO_XCLK	(1u << 8)
@@ -279,14 +281,19 @@ jobs_done(struct gpu *gpu)
 	 * the picture is not what was meant. */
 	if (gt->on && (refused = xr_gart_refused_new(&gt->table, &page)) != 0 &&
 	    gt->refusals++ < REFUSED_LOGGED) {
-		uint64_t at = 0, size = 0;
+		uint64_t at = 0, size = 0, was = 0, was_size = 0;
+		uint32_t was_seq = 0;
 
 		(void)xr_mem_near(&gpu->mem, (uint64_t)page << 12, &at, &size);
+		(void)xr_mem_was(&gpu->mem, (uint64_t)page << 12, &was,
+		    &was_size, &was_seq);
 		xdrm_log("radeon: the page table refused the card an access: "
 		    "status 0x%x, page 0x%x (job %u was the last given; the "
 		    "buffer bound at or before it now: 0x%jx, of 0x%jx "
-		    "bytes)\n", refused, page, gt->seq, (uintmax_t)at,
-		    (uintmax_t)size);
+		    "bytes; the last let go there: 0x%jx, of 0x%jx bytes, "
+		    "after job %u)\n", refused, page, gt->seq, (uintmax_t)at,
+		    (uintmax_t)size, (uintmax_t)was, (uintmax_t)was_size,
+		    was_seq);
 	}
 	/* It was reset: the job it hung at is the first not done then. (If
 	 * that was a move, nobody's.) */
@@ -419,7 +426,18 @@ request_read(const struct drm_radeon_cs *cs, struct request *q)
 	/* The layout of pictures is the one in the commands (as Mesa asks);
 	 * and there is one engine for drawing and for computing. */
 	q->copies = flags[1] == RADEON_CS_RING_DMA;
-	if (q->ib.length_dw == 0 || q->ib.length_dw > JOB_WORDS ||
+	if (q->ib.length_dw > (q->copies ? COPY_JOB_WORDS : JOB_WORDS)) {
+		/* (Nothing a checked program does: said once.) */
+		static bool said;
+
+		if (!said)
+			xdrm_log("radeon: a job of %u words is more than the "
+			    "%u taken\n", q->ib.length_dw, q->copies ?
+			    COPY_JOB_WORDS : JOB_WORDS);
+		said = true;
+		return (EINVAL);
+	}
+	if (q->ib.length_dw == 0 ||
 	    q->relocs.length_dw % 4 != 0 ||
 	    q->relocs.length_dw / 4 > JOB_BUFS ||
 	    (!q->copies && (flags[0] & RADEON_CS_KEEP_TILING_FLAGS) == 0) ||

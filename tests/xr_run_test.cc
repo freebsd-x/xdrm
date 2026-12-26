@@ -159,10 +159,10 @@ TEST_F(RadeonRun, RefusesWhatReachesOutside) {
         drm_radeon_cs x{}; x.num_chunks = 3; x.chunks = reinterpret_cast<uint64_t>(at);
         return io(r->fd, DRM_IOCTL_RADEON_CS, &x);
     };
-    EXPECT_EQ(job(RADEON_CHUNK_ID_IB, 16384, {1, 0}), 0);
+    EXPECT_EQ(job(RADEON_CHUNK_ID_IB, 32768, {1, 0}), 0);       // Terakan's largest
     EXPECT_EQ(job(RADEON_CHUNK_ID_IB, 5, {1, 1}), 0);
     EXPECT_EQ(job(RADEON_CHUNK_ID_IB, 5, {1}), 0);
-    EXPECT_EQ(job(RADEON_CHUNK_ID_IB, 16385, {1, 0}), EINVAL);
+    EXPECT_EQ(job(RADEON_CHUNK_ID_IB, 32769, {1, 0}), EINVAL);
     EXPECT_EQ(job(RADEON_CHUNK_ID_IB, 5, {0, 0}), EINVAL);              // the buffers' layout
     EXPECT_EQ(job(RADEON_CHUNK_ID_IB, 5, {3, 0}), EINVAL);              // an address space
     EXPECT_EQ(job(RADEON_CHUNK_ID_IB, 5, {1, 2}), EINVAL);              // the copy engine
