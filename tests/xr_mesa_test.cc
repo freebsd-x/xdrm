@@ -34,6 +34,7 @@
 extern "C" int xdrm_test_is_ours(int fd);
 // hwtest/radeon-gl.c, the program that is run on the machine.
 extern "C" int radeon_gl_main(int argc, char** argv);
+extern "C" int radeon_desk_main(int argc, char** argv);
 
 namespace {
 constexpr char kNode[] = "/dev/dri/renderD128", kCard[] = "/dev/dri/card0";
@@ -467,6 +468,20 @@ TEST_F(RadeonCard, WhatTheMachineTestDraws) {
     EXPECT_NE(said.find("TURKS"), std::string::npos) << said.substr(0, 200);
     EXPECT_NE(said.find("no error of OpenGL's: ok"), std::string::npos);
     EXPECT_GT(card.indirect, ran + 20);
+}
+
+// And the one that measures frames like the desktop's (hwtest/radeon-desk.c), a frame of each.
+TEST_F(RadeonCard, WhatTheMachineTestMeasures) {
+    char name[] = "radeon-desk", any[] = "any", frames[] = "1";
+    char* args[] = {name, any, frames, nullptr};
+    const unsigned ran = card.indirect;
+    testing::internal::CaptureStdout();
+    (void)radeon_desk_main(3, args);
+    const std::string said = testing::internal::GetCapturedStdout();
+    EXPECT_NE(said.find("TURKS"), std::string::npos) << said.substr(0, 200);
+    EXPECT_NE(said.find("and that part read back"), std::string::npos) << said;
+    EXPECT_EQ(said.find("an error of OpenGL's"), std::string::npos);
+    EXPECT_GT(card.indirect, ran + 14);
 }
 
 }  // namespace

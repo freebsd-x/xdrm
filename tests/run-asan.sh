@@ -88,8 +88,9 @@ if pkg-config --exists egl glesv2 && [ -e /usr/local/lib/dri/r600_dri.so ]; then
 	done
 	# (The program that is run on the machine, as a part of the test.)
 	cc -O1 -g -Wall -Dmain=radeon_gl_main $(pkg-config --cflags egl glesv2) -c "$X/hwtest/radeon-gl.c" -o "$M/radeon-gl.o"
+	cc -O1 -g -Wall -Dmain=radeon_desk_main $(pkg-config --cflags egl glesv2) -c "$X/hwtest/radeon-desk.c" -o "$M/radeon-desk.o"
 	c++ -std=c++17 -O1 -g -Wall $(pkg-config --cflags libdrm gtest egl glesv2) -I"$X/drivers/radeon" -c "$X/tests/xr_mesa_test.cc" -o "$M/xr_mesa_test.o"
-	c++ -rdynamic -o "$M/xr_mesa_test" "$M/xr_mesa_test.o" "$M/radeon-gl.o" $mobjs $(pkg-config --libs libdrm gtest_main egl glesv2) -lpthread
+	c++ -rdynamic -o "$M/xr_mesa_test" "$M/xr_mesa_test.o" "$M/radeon-gl.o" "$M/radeon-desk.o" $mobjs $(pkg-config --libs libdrm gtest_main egl glesv2) -lpthread
 	"$M/xr_mesa_test" "$@"
 else
 	echo "xr_mesa_test: no Mesa with r600 here, not run"
