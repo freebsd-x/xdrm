@@ -59,6 +59,9 @@ struct Card {
     bool needs_setup = false;        // it draws only once its tiling and export buffers are set by hand
     bool hang_without_setup = false; // and until then the state hangs it
     bool stays_hung = false;         // once hung, a reset doesn't help
+    bool hangs_on_linear = false;    // a drawing to a picture in rows hangs it, fetching
+    bool hangs_on_tiles = false;     // one to a picture in tiles does
+    unsigned whole_resets = 0;       // of all the 3D engine
     bool dead = false;               // hung
     // The machine's own memory, by the page's address on the bus; and the
     // card's page table, through which alone it reaches that.
@@ -284,6 +287,10 @@ struct Card {
             else if (op == 0x18) mode_control = d[0] == 1;
             else if (op == 0x28) context_control = d.size() == 2;
             else if (op == 0x2d) {
+                const uint32_t mode = (ctx[0x28c70] >> 8) & 0xf;
+                if ((hangs_on_linear && mode == 1) || (hangs_on_tiles && mode == 2)) {
+                    reg[0x8010] |= 1u << 31 | 1u << 29 | 1u << 14; reg[0x8700] = rp; dead = true; return;
+                }
                 if (d.size() == 2) draw(d[0], d[1]); else ++unknown;
             } else ++unknown;
         }
@@ -330,7 +337,11 @@ struct Card {
         case 0x8020:
             if (v & 1) {
                 reset_seen = true; inited = false; reg[0x8700] = 0;
-                if (!stays_hung) { dead = false; reg[0x8010] &= ~(1u << 31); }
+                const bool whole = (v & 0x7f6b) == 0x7f6b;     // what fetches textures, too
+                whole_resets += whole;
+                if (!stays_hung && (whole || !(reg[0x8010] & 1u << 14))) {
+                    dead = false; reg[0x8010] &= ~(1u << 31 | 1u << 29 | 1u << 14);
+                }
             }
             reg[r] = v; return;
         case 0xc108: if (reg[0xc104] & (1u << 31)) reg[0x8700] = v; return;

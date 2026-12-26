@@ -32,13 +32,17 @@
  * layout drew right; when a layout does not, the memory of one tile is logged,
  * and as every texel says where it is from, the card's order can be read off.
  *
- * All of this is first tried on the 3D engine as the firmware left it,
- * without what Linux's evergreen_gpu_init writes of it by hand once at start
- * (tiling and backend map, queue sizes and so on); those registers are logged
- * as found. If the state or a drawing fails or hangs, the processor is
- * started again, those registers are written as Linux would for a Turks
- * (setup_once(); each is saved first and put back at the end), and state and
- * drawings are tried a second time. The report says which attempt passed.
+ * Before that, what Linux's evergreen_gpu_init writes of the 3D engine by hand
+ * once at start for a Turks (tiling and backend map, queue sizes and so on)
+ * is written: setup_once(); each register is saved first and put back at the
+ * end. Without it the first drawing hangs the iMac's card (twice, on
+ * 2026-12-26, each time freshly switched on): the vertices or texels it asks
+ * for never come, and status 0xb2707828 says its shaders wait for them.
+ *
+ * A hung engine is reset whole, as Linux does (reset_all()); the smaller reset
+ * of a start leaves the part that fetches textures stuck, and nothing works
+ * after it. If the drawing in rows hangs, that is done and the tiles are
+ * tried; and an engine found hung is reset before the try begins.
  *
  * Registers, their order and the commands follow Linux radeon (MIT). 6.12:
  * evergreen.c (evergreen_cp_load_microcode, evergreen_cp_resume,
@@ -76,6 +80,13 @@
 
 #define GRBM_CNTL		0x8000u
 #define GRBM_STATUS		0x8010u
+#define  TA_BUSY		(1u << 14)	/* fetching textures, vertices */
+#define GRBM_STATUS_SE0		0x8014u
+#define SRBM_STATUS		0x0e50u
+#define CP_STALLED_STAT1	0x8674u
+#define CP_STALLED_STAT2	0x8678u
+#define CP_BUSY_STAT		0x867cu
+#define CP_STAT			0x8680u
 #define  CP_BUSY		(1u << 29)
 #define  CP_COHERENCY_BUSY	(1u << 28)
 #define  GUI_ACTIVE		(1u << 31)	/* the engine has work */
@@ -86,6 +97,14 @@
 #define  RESET_SH		(1u << 9)
 #define  RESET_SX		(1u << 10)
 #define  RESET_VGT		(1u << 14)
+/* The rest of the 3D engine, for one that hangs (Linux's
+ * evergreen_gpu_soft_reset): what draws pixels, and what fetches textures. */
+#define  RESET_CB		(1u << 1)
+#define  RESET_DB		(1u << 3)
+#define  RESET_SC		(1u << 6)
+#define  RESET_TC		(1u << 11)
+#define  RESET_TA		(1u << 12)
+#define  RESET_VC		(1u << 13)
 #define SCRATCH_REG0		0x8500u		/* seven of them, for anyone */
 #define SCRATCH_UMSK		0x8540u
 #define SCRATCH_ADDR		0x8544u
@@ -129,7 +148,7 @@
 #define SQ_DYN_GPR_CNTL_PS_FLUSH_REQ 0x8d8cu
 #define SQ_LDS_RESOURCE_MGMT	0x8e2cu
 
-/* Of the 3D engine, written by hand in the second attempt only (setup_once()). */
+/* Of the 3D engine, written by hand (setup_once()). */
 #define GRBM_GFX_INDEX		0x802cu		/* which of its instances are meant */
 #define  SE_INDEX(x)		((uint32_t)(x) << 16)
 #define  INSTANCE_BROADCAST_WRITES (1u << 30)
@@ -153,6 +172,11 @@
 #define GB_ADDR_CONFIG		0x98f8u
 #define  TURKS_GB_ADDR_CONFIG	0x02010002u
 #define GB_BACKEND_MAP		0x98fcu
+/* Which of the textures' caches are off: none, says Linux. */
+#define CGTS_SYS_TCC_DISABLE	0x3f90u
+#define CGTS_USER_SYS_TCC_DISABLE 0x3f94u
+#define CGTS_TCC_DISABLE	0x9148u
+#define CGTS_USER_TCC_DISABLE	0x914cu
 #define CB_PERF_CTR0_SEL_0	0x9a20u		/* eight, to 0x9a3c */
 #define SQ_ALU_CONST_BUFFER_SIZE_PS_0 0x28140u	/* to 0x281fc */
 #define VGT_VERTEX_REUSE_BLOCK_CNTL 0x28c58u
@@ -268,13 +292,14 @@ static const uint32_t kept[] = {
 _Static_assert(KEPT == XR_CP_KEPT, "xr_cp_ring.h has another number");
 
 /*
- * What the second attempt writes by hand besides (setup_once()): put back at
+ * What is written by hand besides (setup_once()): put back at
  * the end too, in this order, so that which instances are meant comes last.
  * Those from 0x28000 are a drawing context's, written by hand as Linux does.
  */
 static const struct {
 	uint32_t first, n;
 } once[] = {
+	{ CGTS_SYS_TCC_DISABLE, 2 }, { CGTS_TCC_DISABLE, 2 },
 	{ GB_ADDR_CONFIG, 1 }, { GB_BACKEND_MAP, 1 }, { TA_CNTL_AUX, 1 },
 	{ SX_DEBUG_1, 1 }, { SX_EXPORT_BUFFER_SIZES, 1 }, { PA_SC_FIFO_SIZE, 1 },
 	{ SPI_CONFIG_CNTL, 1 }, { SPI_CONFIG_CNTL_1, 1 }, { CP_PERFMON_CNTL, 1 },
@@ -291,7 +316,7 @@ static const struct {
 	{ SQ_ALU_CONST_BUFFER_SIZE_HS_0, 32 },
 	{ PA_CL_ENHANCE, 1 }, { GRBM_GFX_INDEX, 1 }
 };
-#define ONCE	(17u + 8 + 12 + 48 + 32 + 2)
+#define ONCE	(4u + 17 + 8 + 12 + 48 + 32 + 2)
 _Static_assert(ONCE == XR_CP_ONCE, "xr_cp_ring.h has another number");
 
 /* The k-th of them; 0 after the last. */
@@ -901,6 +926,48 @@ stop(struct xr_cp_ring *c, struct xr_cp_report *rep)
 	    "halted, but its registers are NOT as they were", 0, 0);
 }
 
+/* What the engine is at, for whoever reads the log. */
+static void
+show_status(const struct xr_cp_ring *c)
+{
+
+	say(c, "  engine 0x%llx, its shaders' half 0x%llx", rd(c, GRBM_STATUS),
+	    rd(c, GRBM_STATUS_SE0));
+	say(c, "  memory and bus 0x%llx, processor 0x%llx", rd(c, SRBM_STATUS),
+	    rd(c, CP_STAT));
+	say(c, "  it waits for 0x%llx, 0x%llx", rd(c, CP_STALLED_STAT1),
+	    rd(c, CP_STALLED_STAT2));
+	say(c, "  it is busy with 0x%llx", rd(c, CP_BUSY_STAT), 0);
+}
+
+/*
+ * The whole 3D engine reset, as Linux does with one that hangs
+ * (evergreen_gpu_soft_reset_gfx). Linux keeps the screen from reading its
+ * picture meanwhile; the display isn't touched here. False if the engine
+ * still isn't at rest.
+ */
+static bool
+reset_all(const struct xr_cp_ring *c)
+{
+	uint32_t status;
+
+	say(c, "resetting the whole 3D engine", 0, 0);
+	show_status(c);
+	wr(c, CP_ME_CNTL, CP_ME_HALT | CP_PFP_HALT);
+	wr(c, GRBM_SOFT_RESET, RESET_CP | RESET_CB | RESET_DB | RESET_PA |
+	    RESET_SC | RESET_SPI | RESET_SH | RESET_SX | RESET_TC | RESET_TA |
+	    RESET_VC | RESET_VGT);
+	(void)rd(c, GRBM_SOFT_RESET);
+	wait_us(c, 50);
+	wr(c, GRBM_SOFT_RESET, 0);
+	(void)rd(c, GRBM_SOFT_RESET);
+	wait_us(c, 100);
+	status = rd(c, GRBM_STATUS);
+	say(c, "after the reset:", 0, 0);
+	show_status(c);
+	return ((status & (GUI_ACTIVE | CP_BUSY | TA_BUSY)) == 0);
+}
+
 /* Start, or start again: what Linux sets of the card for it, a reset of the
  * processor and what it feeds, the ring empty, and the command that starts
  * it. */
@@ -1046,10 +1113,11 @@ backend_map(uint32_t pipes, uint32_t backends, uint32_t all_backends,
  * Left out, as not the 3D engine's (which is 0x8000-0x9fff and
  * 0x28000-0x28fff): the memory controller's loop from 0x2c14, SRBM_INT_*,
  * the PCI read request size, RLC_GFX_INDEX (0x3fc4), DMIF_ADDR_CONFIG,
- * HDP_ADDR_CONFIG, DMA_TILING_CONFIG, the UVD_* three, the four CGTS_*,
- * HDP_MISC_CNTL and HDP_HOST_PATH_CNTL. And SMX_DC_CTL0 (0xa020, the number
- * of sets, 4 for a Turks): outside the range, so left alone though it may be
- * the engine's; it is among those logged as found. What Linux reads there
+ * HDP_ADDR_CONFIG, DMA_TILING_CONFIG, the UVD_* three, HDP_MISC_CNTL and
+ * HDP_HOST_PATH_CNTL. And SMX_DC_CTL0 (0xa020, the number of sets): the
+ * iMac's firmware leaves the 4 a Turks is to have; it is among those logged
+ * as found. Two outside the range are written, as they say which of the
+ * textures' caches are on: 0x3f90 and 0x3f94. What Linux reads there
  * only for numbers it keeps (memory banks, shader pipes) is not read.
  */
 static void
@@ -1061,7 +1129,7 @@ setup_once(struct xr_cp_ring *c)
 	const uint32_t stack = TURKS_STACK_ENTRIES / 6;
 	uint32_t i, disabled, map, sq_config, lds;
 
-	for (i = 0; i < ONCE && once_reg(i) != 0; i++)
+	for (i = 0; !c->once_saved && i < ONCE && once_reg(i) != 0; i++)
 		c->once_was[i] = rd(c, once_reg(i));
 	c->once_saved = true;
 	say(c, "the one-time set-up of the 3D engine, as Linux's:", 0, 0);
@@ -1082,6 +1150,11 @@ setup_once(struct xr_cp_ring *c)
 	else
 		say(c, "  no backend map for backends off 0x%llx: left", disabled,
 		    0);
+
+	set(c, CGTS_SYS_TCC_DISABLE, 0);
+	set(c, CGTS_TCC_DISABLE, 0);
+	set(c, CGTS_USER_SYS_TCC_DISABLE, 0);
+	set(c, CGTS_USER_TCC_DISABLE, 0);
 
 	wr(c, CP_QUEUE_THRESHOLDS, 0x16u | (0x2bu << 8));
 	wr(c, CP_MEQ_THRESHOLDS, 0x30);
@@ -1138,17 +1211,31 @@ setup_once(struct xr_cp_ring *c)
 	wait_us(c, 50);
 }
 
+/* How much of the picture a drawing that hung had changed. */
+static void
+show_drawn(const struct xr_cp_ring *c, const struct layout *l)
+{
+	uint32_t x, y, n = 0;
+
+	wr(c, HDP_FLUSH, 1);
+	for (y = 0; y < PIC; y++)
+		for (x = 0; x < PIC; x++)
+			n += c->mem[AT_TO / 4 + at(l, x, y)] != ground(x, y);
+	say(c, "  %llu pixels of the picture had changed when it hung", n, 0);
+}
+
+enum drew { DREW, DREW_WRONG, HUNG };
+
 /*
- * What a drawing begins with, then the two drawings: in each layout until
- * one is right. False if none was, or the engine hung; the step reported is
- * then that of the layout that got furthest, or where it hung. An engine
- * that hangs is not tried in another layout.
+ * What a drawing begins with, then the two drawings: in each layout, from
+ * this one on, until one is right. If none was, or the engine hung, the step
+ * reported is that of the layout that got furthest, or where it hung.
  */
-static bool
-drawings(struct xr_cp_ring *c, struct xr_cp_report *rep)
+static enum drew
+drawings(struct xr_cp_ring *c, struct xr_cp_report *rep, uint32_t from)
 {
 	/*
-	 * What Linux would have set by hand, and one more it sets (0xa020).
+	 * What was set by hand, and one more Linux sets (0xa020).
 	 * Then, only read here, what the try of the page table (xr_gart.c)
 	 * needs to be as it expects: where video memory is, the system
 	 * aperture (first page, last page, default), and the page table's
@@ -1164,6 +1251,7 @@ drawings(struct xr_cp_ring *c, struct xr_cp_report *rep)
 	const struct layout *l;
 	uint64_t t0;
 	uint32_t i, us;
+	enum drew how = HUNG;
 	char line[160];
 
 	rep->reached = XR_CP_STATE;
@@ -1176,7 +1264,7 @@ drawings(struct xr_cp_ring *c, struct xr_cp_report *rep)
 		goto failed;
 	say(c, "it took the state a context is cleared to; status 0x%llx",
 	    rd(c, GRBM_STATUS), 0);
-	prepare(c, &layouts[0]);
+	prepare(c, &layouts[from]);
 	put_copy_state(c);
 	if (!run_to_rest(c, 200))
 		goto failed;
@@ -1184,7 +1272,7 @@ drawings(struct xr_cp_ring *c, struct xr_cp_report *rep)
 	    rd(c, GRBM_STATUS), 0);
 
 	rep->reached = XR_CP_RECT;
-	for (i = 0; i < LAYOUTS && rep->layout == XR_CP_NO_LAYOUT; i++) {
+	for (i = from; i < LAYOUTS && rep->layout == XR_CP_NO_LAYOUT; i++) {
 		l = &layouts[i];
 		prepare(c, l);
 		put_drawing(c, l, DI_PT_RECTLIST, AT_VERTICES, RECT_X, RECT_Y,
@@ -1192,6 +1280,9 @@ drawings(struct xr_cp_ring *c, struct xr_cp_report *rep)
 		t0 = hw->now_ns(hw->arg);
 		if (!run_to_rest(c, 200)) {
 			rep->reached = XR_CP_RECT;
+			say(c, "it hung at the rectangle", 0, 0);
+			tell(c, l->name);
+			show_drawn(c, l);
 			goto failed;
 		}
 		us = (uint32_t)((hw->now_ns(hw->arg) - t0) / 1000);
@@ -1207,8 +1298,11 @@ drawings(struct xr_cp_ring *c, struct xr_cp_report *rep)
 		put_drawing(c, l, DI_PT_TRILIST, AT_VERTICES_TRI, 0, 0, PIC,
 		    PIC);
 		t0 = hw->now_ns(hw->arg);
-		if (!run_to_rest(c, 200))
+		if (!run_to_rest(c, 200)) {
+			say(c, "it hung at the triangle", 0, 0);
+			tell(c, l->name);
 			goto failed;
+		}
 		us += (uint32_t)((hw->now_ns(hw->arg) - t0) / 1000);
 		wr(c, HDP_FLUSH, 1);
 		if (!picture_is(c, l, true, "the triangle") ||
@@ -1222,15 +1316,16 @@ drawings(struct xr_cp_ring *c, struct xr_cp_report *rep)
 	}
 	if (rep->layout != XR_CP_NO_LAYOUT) {
 		rep->reached = XR_CP_DONE;
-		return (true);
+		return (DREW);
 	}
 	say(c, "it drew right in no layout", 0, 0);
+	how = DREW_WRONG;
 failed:
 	say(c, "failed: status 0x%llx, processor control 0x%llx",
 	    rd(c, GRBM_STATUS), rd(c, CP_ME_CNTL));
 	say(c, "  ring read to word %llu of %llu",
 	    rd(c, CP_RB_RPTR) & (RING_WORDS - 1), c->wptr);
-	return (false);
+	return (how);
 }
 
 /*
@@ -1320,6 +1415,7 @@ xr_cp_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 	struct xr_cp_ring c;
 	uint64_t vram_first, vram_last;
 	uint32_t i, loc, us;
+	enum drew how;
 
 	memset(rep, 0, sizeof(*rep));
 	memset(&c, 0, sizeof(c));
@@ -1356,16 +1452,21 @@ xr_cp_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 	}
 	/*
 	 * As the firmware leaves it: halted, and nothing at work. A try that
-	 * was cut short leaves it running or hung, and what it then says of a
-	 * drawing says nothing; only switching the machine off clears that.
+	 * was cut short or hung leaves it otherwise, and what it then says of
+	 * a drawing says nothing: reset it first.
 	 */
 	if ((rd(&c, CP_ME_CNTL) & (CP_ME_HALT | CP_PFP_HALT)) !=
 	    (CP_ME_HALT | CP_PFP_HALT) ||
-	    (rd(&c, GRBM_STATUS) & ((1u << 31) | (1u << 29))) != 0) {
+	    (rd(&c, GRBM_STATUS) & (GUI_ACTIVE | CP_BUSY | TA_BUSY)) != 0) {
 		say(&c, "the 3D engine is not as the firmware leaves it (processor"
-		    " control 0x%llx, status 0x%llx): switch the machine off and"
-		    " on first", rd(&c, CP_ME_CNTL), rd(&c, GRBM_STATUS));
-		return (ENODEV);
+		    " control 0x%llx, status 0x%llx)", rd(&c, CP_ME_CNTL),
+		    rd(&c, GRBM_STATUS));
+		rep->was_hung = true;
+		if (!reset_all(&c)) {
+			say(&c, "it is still not at rest: switch the machine off"
+			    " and on first", 0, 0);
+			return (ENODEV);
+		}
 	}
 	xr_cp_keep(&c);
 	say(&c, "checks passed; processor control 0x%llx, card status 0x%llx",
@@ -1401,32 +1502,29 @@ xr_cp_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
 	if (!word(&c, &rep->word_us))
 		goto failed;
 
-	/* State and drawings, on the engine as it was found. */
-	say(&c, "first attempt: without the one-time set-up", 0, 0);
+	/* State and drawings: in rows, then in tiles; if the rows hung it,
+	 * the tiles after a reset. */
 	rep->attempts = 1;
-	if (drawings(&c, rep)) {
-		rep->plain_reached = XR_CP_DONE;
-		say(&c, "passed without the one-time set-up", 0, 0);
-	} else {
-		/* Again from the start, with what Linux writes by hand. */
-		rep->plain_reached = rep->reached;
-		say(&c, "starting the processor again", 0, 0);
-		if (!start(&c) || !word(&c, &us)) {
+	say(&c, "first attempt", 0, 0);
+	setup_once(&c);
+	how = drawings(&c, rep, 0);
+	rep->first_reached = rep->reached;
+	if (how == HUNG && rep->reached > XR_CP_STATE) {
+		if (!reset_all(&c) || !start(&c) || !word(&c, &us)) {
 			say(&c, "it did NOT start again after the failure: no"
 			    " second attempt", 0, 0);
 			goto failed;
 		}
 		rep->recovered = true;
-		say(&c, "second attempt: with the one-time set-up", 0, 0);
 		rep->attempts = 2;
+		say(&c, "second attempt: in tiles", 0, 0);
 		setup_once(&c);
-		if (!drawings(&c, rep)) {
-			say(&c, "failed with the one-time set-up too", 0, 0);
-			goto failed;
-		}
-		rep->with_setup = true;
-		say(&c, "passed with the one-time set-up", 0, 0);
+		how = drawings(&c, rep, 1);
 	}
+	if (how == HUNG)
+		(void)reset_all(&c);	/* (not left hung) */
+	if (how != DREW)
+		goto failed;
 
 	stop(&c, rep);
 	return (rep->restored ? 0 : EIO);

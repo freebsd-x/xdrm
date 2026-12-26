@@ -61,12 +61,11 @@ TEST(XrCp, StartsWritesARegisterAndHalts) {
     ASSERT_EQ(t.run(), 0) << t.said();
     EXPECT_EQ(t.rep.reached, XR_CP_DONE);
     EXPECT_TRUE(t.rep.restored);
-    // The first attempt passed: nothing of the one-time set-up.
     EXPECT_EQ(t.rep.attempts, 1u);
-    EXPECT_EQ(t.rep.plain_reached, XR_CP_DONE);
-    EXPECT_FALSE(t.rep.with_setup);
+    EXPECT_EQ(t.rep.first_reached, XR_CP_DONE);
     EXPECT_FALSE(t.rep.recovered);
-    EXPECT_NE(t.said().find("passed without the one-time set-up"), std::string::npos);
+    EXPECT_FALSE(t.rep.was_hung);
+    EXPECT_EQ(t.card.whole_resets, 0u);
     t.expectAllAsBefore();
     // Its programs, whole, with the files' high byte first, loaded while halted.
     ASSERT_EQ(t.card.pfp.size(), 1120u);
@@ -85,11 +84,11 @@ TEST(XrCp, StartsWritesARegisterAndHalts) {
     EXPECT_EQ(t.card.reg[0x8700], 0u);
     EXPECT_TRUE(t.restUntouched());
     // Nothing of the display, the memory controller or the copy engine: the
-    // processor's registers, and the 3D engine's few that the ring wrote.
+    // processor's registers and the 3D engine's, and two that say which of its caches are on.
     for (uint32_t r : t.card.written)
-        EXPECT_TRUE(r == 0x5480 || (r >= 0x8000 && r < 0x8800) || (r >= 0xc100 && r < 0xc200) || r == 0x8958 ||
-                    r == 0x895c || r == 0x8974 || (r >= 0x8c00 && r <= 0x8c28) || r == 0x8d8c || r == 0x8e2c)
-            << std::hex << r;
+        EXPECT_TRUE(r == 0x5480 || r == 0x3f90 || r == 0x3f94 || (r >= 0x8000 && r < 0xa000) ||
+                    (r >= 0xc100 && r < 0xc200) || (r >= 0x28000 && r < 0x29000)) << std::hex << r;
+    EXPECT_TRUE(t.card.written.count(0x9148) && t.card.written.count(0x914c) && t.card.written.count(0x3f94));
 }
 
 TEST(XrCp, DrawsARectangleAndATriangle) {
@@ -179,8 +178,6 @@ TEST(XrCp, RefusesWithoutWriting) {
     };
     { Try t; t.card.reg[0x5428] = 0; refused(t, "a card never set up"); }
     { Try t; t.card.reg[0x1410] = 1; refused(t, "the page table on"); }
-    { Try t; t.card.reg[0x86d8] = 0; refused(t, "the processor left running"); }
-    { Try t; t.card.reg[0x8010] |= 1u << 31; refused(t, "the engine left hung"); }
     { Try t; t.fw.pfp_size -= 4; refused(t, "a short program"); }
     { Try t; t.fw.me = nullptr; refused(t, "a program missing"); }
     { Try t; t.hw.scratch = kScratch + 4096; refused(t, "not on a 64 KB boundary"); }
@@ -210,12 +207,10 @@ TEST(XrCp, StopsWhereADrawingFailsAndHalts) {
         EXPECT_EQ(t.rep.reached, at) << why << "\n" << t.said();
         EXPECT_EQ(t.rep.layout, XR_CP_NO_LAYOUT) << why;
         EXPECT_TRUE(t.rep.restored) << why << "\n" << t.said();
-        // Both attempts, the processor started again between them; the same end.
-        EXPECT_EQ(t.rep.attempts, 2u) << why;
-        EXPECT_EQ(t.rep.plain_reached, at) << why;
-        EXPECT_TRUE(t.rep.recovered) << why;
-        EXPECT_FALSE(t.rep.with_setup) << why;
-        EXPECT_NE(t.said().find("failed with the one-time set-up too"), std::string::npos) << why;
+        EXPECT_EQ(t.rep.attempts, 1u) << why;            // (it never hung at a drawing)
+        EXPECT_EQ(t.rep.first_reached, at) << why;
+        EXPECT_FALSE(t.rep.recovered) << why;
+        EXPECT_EQ(t.card.reg[0x8010], 0x00003828u) << why;  // not left hung
         t.expectAllAsBefore();
         EXPECT_EQ(t.card.reg[0x86d8] & kHalt, kHalt) << why;
         EXPECT_EQ(t.card.reg[0x8500], 0x12345678u) << why;
@@ -241,7 +236,7 @@ TEST(XrCp, StopsWhereADrawingFailsAndHalts) {
         Try t;
         t.card.draws_nothing = true;
         failed(t, XR_CP_RECT, "its drawings do nothing");
-        EXPECT_EQ(t.card.draws, 6u);     // the rectangle, in each layout, in each attempt
+        EXPECT_EQ(t.card.draws, 3u);     // the rectangle, in each layout
         EXPECT_TRUE(has(t, "row after row, the rectangle: 12288 pixels wrong, the first at 16,24: 0x00551810, not 0xff294bae")) << t.said();
         EXPECT_TRUE(has(t, "tiles of rows, the rectangle: 12288 pixels wrong")) << t.said();
         EXPECT_TRUE(has(t, "tiles of blocks, the rectangle: 12288 pixels wrong")) << t.said();
@@ -259,62 +254,45 @@ TEST(XrCp, StopsWhereADrawingFailsAndHalts) {
         Try t;
         t.card.no_triangles = true;
         failed(t, XR_CP_TRIANGLE, "it draws rectangles only");
-        EXPECT_EQ(t.card.draws, 10u);    // both, twice; then a rectangle in tiles it doesn't have; all that again
+        EXPECT_EQ(t.card.draws, 5u);     // both, twice; then a rectangle in tiles it doesn't have
         EXPECT_TRUE(has(t, "row after row: it drew the rectangle")) << t.said();
         EXPECT_TRUE(has(t, "row after row, the triangle: ")) << t.said();
     }
 }
 
-TEST(XrCp, DrawsOnlyAfterTheOneTimeSetup) {
-    const auto passedSecond = [](Try& t, xr_cp_step first, const char* why) {
+TEST(XrCp, SetsUpTheEngineBeforeItDraws) {
+    const auto passed = [](Try& t, const char* why) {
         ASSERT_EQ(t.run(), 0) << why << "\n" << t.said();
         EXPECT_EQ(t.rep.reached, XR_CP_DONE) << why;
-        EXPECT_EQ(t.rep.attempts, 2u) << why;
-        EXPECT_EQ(t.rep.plain_reached, first) << why;
-        EXPECT_TRUE(t.rep.recovered) << why;
-        EXPECT_TRUE(t.rep.with_setup) << why;
+        EXPECT_EQ(t.rep.attempts, 1u) << why;
         EXPECT_EQ(t.rep.layout, XR_CP_LINEAR) << why;
         EXPECT_TRUE(t.rep.restored) << why << "\n" << t.said();
         EXPECT_EQ(t.card.unknown, 0u) << why;
         EXPECT_EQ(t.card.bad_draws, 0u) << why;
         EXPECT_TRUE(t.restUntouched()) << why;
         const std::string said = t.said();
-        EXPECT_NE(said.find("starting the processor again"), std::string::npos) << why;
-        EXPECT_NE(said.find("passed with the one-time set-up"), std::string::npos) << why;
         // What Linux has for a Turks; the backend map for two backends, both on.
-        EXPECT_NE(said.find("register 0x98f8 was 0x00000000, written 0x02010002, reads 0x02010002"), std::string::npos) << said;
-        EXPECT_NE(said.find("register 0x98fc was 0x00000000, written 0x00001100"), std::string::npos) << said;
-        EXPECT_NE(said.find("register 0x900c was 0x00000000, written 0x002f0f3f"), std::string::npos) << said;
-        EXPECT_NE(said.find("register 0x8bcc was 0x00000000, written 0x13030100"), std::string::npos) << said;
-        EXPECT_NE(said.find("register 0x8cf0 was 0x00001234, written 0x08e00420"), std::string::npos) << said;
-        EXPECT_NE(said.find("register 0x9058 was 0x00000020, written 0x00010020"), std::string::npos) << said;
-        EXPECT_NE(said.find("written 0xe4000003"), std::string::npos) << said;
-        EXPECT_NE(said.find("written 0x10101080"), std::string::npos) << said;
-        EXPECT_NE(said.find("written 0x402e005d"), std::string::npos) << said;
-        EXPECT_NE(said.find("register 0x802c was 0x40000000, written 0xc0000000"), std::string::npos) << said;
+        for (const char* line : {"register 0x98f8 was 0x00000000, written 0x02010002, reads 0x02010002",
+                                 "register 0x98fc was 0x00000000, written 0x00001100", "register 0x900c was 0x00000000, written 0x002f0f3f",
+                                 "register 0x8bcc was 0x00000000, written 0x13030100", "register 0x8cf0 was 0x00001234, written 0x08e00420",
+                                 "register 0x9058 was 0x00000020, written 0x00010020", "written 0xe4000003", "written 0x10101080",
+                                 "written 0x402e005d", "register 0x802c was 0x40000000, written 0xc0000000",
+                                 "register 0x9148 was 0x0000000c, written 0x00000000", "register 0x3f90 was 0x00000003, written 0x00000000"})
+            EXPECT_NE(said.find(line), std::string::npos) << line << "\n" << said;
         // All of it, and all else, as before: the engine's registers are the firmware's again.
         t.expectAllAsBefore();
         EXPECT_EQ(t.card.reg[0x98f8], 0u) << why;
-        EXPECT_EQ(t.card.reg[0x900c], 0u) << why;
+        EXPECT_EQ(t.card.reg[0x9148], 0xcu) << why;
         EXPECT_EQ(t.card.reg[0x802c], 0xc0000000u) << why;
-        EXPECT_EQ(t.card.reg[0x9058], 0x00000020u) << why;
         EXPECT_EQ(t.card.reg[0x8cf0], 0x00001234u) << why;
         EXPECT_EQ(t.card.reg[0x28c58], 0x0000000eu) << why;
         EXPECT_EQ(t.card.reg[0x86d8] & kHalt, kHalt) << why;
-        // Only the processor's and the 3D engine's registers: nothing of the display, the
-        // memory controller, the copy engine, video decoding or clocks.
-        for (uint32_t r : t.card.written)
-            EXPECT_TRUE(r == 0x5480 || (r >= 0x8000 && r < 0xa000) || (r >= 0xc100 && r < 0xc200) ||
-                        (r >= 0x28000 && r < 0x29000)) << std::hex << r;
         EXPECT_TRUE(t.card.written.count(0x28ffc) && t.card.written.count(0x28e94) && t.card.written.count(0x8a14)) << why;
     };
-    { Try t; t.card.needs_setup = true; passedSecond(t, XR_CP_RECT, "it draws nothing before"); EXPECT_EQ(t.card.draws, 5u);
-      // (The first attempt's ring had set these as a copy wants them.)
-      EXPECT_NE(t.said().find("register 0x8c18 was 0x14141480, written 0x10101080"), std::string::npos) << t.said(); }
-    { Try t; t.card.hang_without_setup = true; passedSecond(t, XR_CP_STATE, "it hangs before"); EXPECT_EQ(t.card.draws, 2u); }
+    { Try t; t.card.reg[0x9148] = 0xc; t.card.reg[0x3f90] = 3; t.card.needs_setup = true; passed(t, "it draws nothing without"); EXPECT_EQ(t.card.draws, 2u); }
+    { Try t; t.card.reg[0x9148] = 0xc; t.card.reg[0x3f90] = 3; t.card.hang_without_setup = true; passed(t, "it hangs without"); EXPECT_EQ(t.card.draws, 2u); }
     {   // A backend that is off: the other renders for all four pipes.
         Try t;
-        t.card.needs_setup = true;
         t.card.reg[0x98f4] = 0x00010000;
         ASSERT_EQ(t.run(), 0) << t.said();
         EXPECT_NE(t.said().find("register 0x98fc was 0x00000000, written 0x00001111"), std::string::npos) << t.said();
@@ -322,24 +300,68 @@ TEST(XrCp, DrawsOnlyAfterTheOneTimeSetup) {
     }
 }
 
-TEST(XrCp, StopsIfItDoesNotStartAgain) {
-    Try t;
-    t.card.hangs_on_state = t.card.stays_hung = true;
-    EXPECT_EQ(t.run(), EIO);
-    EXPECT_EQ(t.rep.reached, XR_CP_STATE) << t.said();
-    EXPECT_EQ(t.rep.attempts, 1u);
-    EXPECT_EQ(t.rep.plain_reached, XR_CP_STATE);
-    EXPECT_FALSE(t.rep.recovered);
-    EXPECT_FALSE(t.rep.with_setup);
-    EXPECT_NE(t.said().find("it did NOT start again after the failure: no second attempt"), std::string::npos) << t.said();
-    EXPECT_EQ(t.said().find("set up:"), std::string::npos) << t.said();
-    // Halted, and all it wrote put back; none of the one-time set-up was written.
-    EXPECT_TRUE(t.rep.restored) << t.said();
-    EXPECT_EQ(t.card.reg[0x86d8] & kHalt, kHalt);
-    t.expectAllAsBefore();
-    EXPECT_FALSE(t.card.written.count(0x98f8));
-    EXPECT_EQ(t.card.draws, 0u);
-    EXPECT_TRUE(t.restUntouched());
+TEST(XrCp, AHangInRowsIsResetAndTilesAreTried) {
+    {
+        Try t;
+        t.card.hangs_on_linear = true;
+        ASSERT_EQ(t.run(), 0) << t.said();
+        EXPECT_EQ(t.rep.attempts, 2u);
+        EXPECT_EQ(t.rep.first_reached, XR_CP_RECT);
+        EXPECT_TRUE(t.rep.recovered);
+        EXPECT_EQ(t.rep.layout, XR_CP_TILED_ROWS);
+        EXPECT_EQ(t.card.whole_resets, 1u);
+        EXPECT_NE(t.said().find("0 pixels of the picture had changed when it hung"), std::string::npos) << t.said();
+        EXPECT_NE(t.said().find("second attempt: in tiles"), std::string::npos) << t.said();
+        t.expectAllAsBefore();
+        EXPECT_TRUE(t.restUntouched());
+    }
+    {   // In both: told where, and not left hung.
+        Try t;
+        t.card.hangs_on_linear = t.card.hangs_on_tiles = true;
+        EXPECT_EQ(t.run(), EIO);
+        EXPECT_EQ(t.rep.reached, XR_CP_RECT);
+        EXPECT_EQ(t.rep.attempts, 2u);
+        EXPECT_EQ(t.card.whole_resets, 2u);
+        EXPECT_EQ(t.card.reg[0x8010], 0x00003828u);
+        EXPECT_TRUE(t.rep.restored) << t.said();
+        t.expectAllAsBefore();
+    }
+    {   // No reset helps: no second attempt; halted, and all it wrote put back.
+        Try t;
+        t.card.hangs_on_linear = t.card.stays_hung = true;
+        EXPECT_EQ(t.run(), EIO);
+        EXPECT_EQ(t.rep.reached, XR_CP_RECT) << t.said();
+        EXPECT_EQ(t.rep.attempts, 1u);
+        EXPECT_FALSE(t.rep.recovered);
+        EXPECT_NE(t.said().find("it did NOT start again after the failure: no second attempt"), std::string::npos) << t.said();
+        EXPECT_TRUE(t.rep.restored) << t.said();
+        EXPECT_EQ(t.card.reg[0x86d8] & kHalt, kHalt);
+        t.expectAllAsBefore();
+        EXPECT_TRUE(t.restUntouched());
+    }
+}
+
+TEST(XrCp, AnEngineFoundHungIsResetFirst) {
+    {   // As an earlier try left the iMac's.
+        Try t;
+        t.card.reg[0x8010] = 0xa0007828;
+        t.card.dead = true;
+        ASSERT_EQ(t.run(), 0) << t.said();
+        EXPECT_TRUE(t.rep.was_hung);
+        EXPECT_EQ(t.card.whole_resets, 1u);
+        EXPECT_EQ(t.rep.layout, XR_CP_LINEAR);
+    }
+    { Try t; t.card.reg[0x86d8] = 0; ASSERT_EQ(t.run(), 0) << t.said(); EXPECT_TRUE(t.rep.was_hung); EXPECT_EQ(t.card.loaded_running, 0u); }
+    {   // One no reset helps is left alone.
+        Try t;
+        t.card.reg[0x8010] = 0xa0007828;
+        t.card.dead = t.card.stays_hung = true;
+        EXPECT_EQ(t.run(), ENODEV);
+        EXPECT_EQ(t.rep.reached, XR_CP_CHECKS);
+        EXPECT_NE(t.said().find("switch the machine off"), std::string::npos) << t.said();
+        for (uint32_t r : t.card.written) EXPECT_TRUE(r == 0x8020 || r == 0x86d8) << std::hex << r;
+        EXPECT_TRUE(t.restUntouched());
+    }
 }
 
 }  // namespace

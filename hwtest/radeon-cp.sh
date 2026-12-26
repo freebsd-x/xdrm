@@ -5,9 +5,9 @@
 # texture into a picture of 256x256 (both in video memory the screen doesn't
 # use) and check every pixel, halt it. The result says which layout of the
 # pictures it drew right in: row after row, or one of two kinds of tiles.
-# If state or drawing fails with the 3D engine as the firmware left it, the
-# processor is started again and they are tried once more after what Linux
-# writes of the engine by hand once at start; the result says which passed.
+# If a drawing hangs the engine, all of it is reset and the tiles are tried;
+# one an earlier try left hung is reset first, so the machine need not be
+# switched off between tries unless the result says so.
 # As root, from the text console of a boot without the display driver: at
 # the boot menu, Esc,
 #	set xdrm_radeon.skip=1

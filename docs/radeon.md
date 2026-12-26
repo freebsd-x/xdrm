@@ -120,20 +120,25 @@ software on it whatever the kernel driver does.
    63 us; halted again, its other registers and the display's read as
    before.
 
-7. **A rectangle and a triangle** (written, passes on the simulated card;
-   not run on the iMac yet): the same try goes on after the register write.
-   It sends the state a drawing begins with, two small shaders, a 256x256
+7. **A rectangle and a triangle** (on the iMac 2026-12-26 the first drawing
+   hung the card, twice, each time freshly switched on; the try below is the
+   next): the same try goes on after the register write. It writes the 3D
+   engine's part of Linux's one-time set-up (`evergreen_gpu_init`: about 40
+   registers in 0x8000-0x9fff and 0x28000-0x28fff and two at 0x3f90, saved
+   first and put back; nothing of the display, the memory controller or the
+   bus), sends the state a drawing begins with, two small shaders, a 256x256
    texture and a picture to draw in (all in the scratch part of video
    memory), draws one rectangle and one triangle from the texture, and
    checks every pixel. Pictures are tried in rows first (what the CPU
-   reads), then in the card's tiles in two orders. If nothing is drawn or
-   the engine hangs, the processor is started again and the 3D engine's
-   part of Linux's one-time set-up (`evergreen_gpu_init`: about 40
-   registers in 0x8000-0x9fff and 0x28000-0x28fff, saved first and put
-   back) is written for a second attempt; nothing of the display, the
-   memory controller or the bus is written. What the run says: whether the
-   card draws without that set-up or with it, and in which layout. The
-   sequence and its tables follow Linux 3.8's copy with this engine
+   reads), then in the card's tiles in two orders. What hung was the first
+   try's order: drawings came before that set-up, and the status
+   (0xb2707828) says the part that fetches textures and vertices never
+   finished. The second attempt then had the set-up but not a fair start:
+   the reset between them left that part out, so it stayed stuck
+   (0xa0007828). Now the set-up comes first, with the four registers of the
+   textures' caches it lacked, and an engine that hangs, or is found hung,
+   is reset whole as Linux does (`evergreen_gpu_soft_reset`). The sequence
+   and its tables follow Linux 3.8's copy with this engine
    (`r600_blit_kms.c`, `evergreen_blit_shaders.c`, MIT). Run as step 6.
 
 8. **The page table** (written, passes on the simulated card; not run on

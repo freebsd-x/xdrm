@@ -22,7 +22,7 @@ extern "C" {
 
 /* How many registers xr_cp.c keeps (it checks these two numbers). */
 #define XR_CP_KEPT		30u
-#define XR_CP_ONCE		119u
+#define XR_CP_ONCE		123u
 
 struct xr_cp_ring {
 	const struct xr_engine_hw *hw;

@@ -401,22 +401,20 @@ main(int argc, char **argv)
 		    XR_CP_CHECKS || cprep.restored ? "" :
 		    "; THE PROCESSOR'S REGISTERS ARE NOT AS THEY WERE");
 		say(NULL, line);
-		if (cprep.attempts >= 1) {
-			snprintf(line, sizeof(line), "without the one-time "
-			    "set-up of the 3D engine: %s%s",
-			    cprep.plain_reached == XR_CP_DONE ? "passed" :
-			    "failed at ", cprep.plain_reached == XR_CP_DONE ?
-			    "" : cpsteps[cprep.plain_reached]);
+		if (cprep.was_hung)
+			say(NULL, "the 3D engine was found hung or running, and"
+			    " was reset first");
+		if (cprep.attempts == 2 || (cprep.attempts == 1 &&
+		    cprep.first_reached != XR_CP_DONE)) {
+			snprintf(line, sizeof(line), "the first attempt failed "
+			    "at %s", cpsteps[cprep.first_reached]);
 			say(NULL, line);
 		}
-		if (cprep.attempts == 1 && cprep.plain_reached != XR_CP_DONE)
-			say(NULL, "the processor did not start again after "
-			    "that: nothing tried with the set-up");
 		if (cprep.attempts == 2) {
-			snprintf(line, sizeof(line), "with the one-time set-up"
-			    ": %s%s", cprep.with_setup ? "passed" :
-			    "failed at ", cprep.with_setup ? "" :
-			    cpsteps[cprep.reached]);
+			snprintf(line, sizeof(line), "the second, in tiles after"
+			    " a reset: %s%s", cprep.reached == XR_CP_DONE ?
+			    "passed" : "failed at ", cprep.reached ==
+			    XR_CP_DONE ? "" : cpsteps[cprep.reached]);
 			say(NULL, line);
 		}
 		if (cprep.attempts >= 1 && cprep.reached > XR_CP_STATE) {

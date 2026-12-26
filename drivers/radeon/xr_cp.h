@@ -51,20 +51,20 @@ struct xr_cp_report {
 	enum xr_cp_layout layout;	/* the first that drew both right */
 	uint32_t draw_us;		/* the rectangle and the triangle, in it */
 	/*
-	 * State and drawings are tried on the 3D engine as it was found; if
-	 * that fails, the processor is started again and they are tried once
-	 * more after what Linux writes of the engine by hand once at start.
+	 * State and drawings are tried after what Linux writes of the 3D
+	 * engine by hand once at start. If a drawing in rows hangs it, the
+	 * whole engine is reset and they are tried once more, in tiles.
 	 * "reached" and what follows it are the last attempt's.
 	 */
+	bool was_hung;			/* found so, and reset before anything */
 	unsigned attempts;		/* 0 if it never came to them, 1, 2 */
-	enum xr_cp_step plain_reached;	/* where the first stopped; DONE: passed */
-	bool recovered;			/* after it failed, the processor started again */
-	bool with_setup;		/* the second passed */
+	enum xr_cp_step first_reached;	/* where the first stopped; DONE: passed */
+	bool recovered;			/* after it hung, reset and started again */
 };
 
 /*
  * 0 if every step passed. ENODEV: the checks found a reason not to begin, and
- * nothing was written. EIO: a step failed. Whenever it began, the processor
+ * nothing was written, but for the reset of an engine found hung. EIO: a step failed. Whenever it began, the processor
  * is left halted: its programs stay loaded, and nothing uses them.
  * Of hw, what a picture is (width, height) isn't used.
  */
