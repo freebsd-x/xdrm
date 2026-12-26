@@ -713,9 +713,14 @@ xr_attach(device_t dev)
 	TUNABLE_INT_FETCH("hw.xdrm_radeon.programs", &programs);
 	if (programs > 0) {
 		sx_xlock(&gt_lock);
-		if (xr_gt_try(sc, false) == 0 &&
+		/* (Without the interrupt, who waits for a program's commands
+		 * would keep a processor busy.) */
+		if (xr_gt_try(sc, false) == 0 && sc->gt.irq_on &&
 		    xr_vram_for_buffers(sc, &first, &end))
 			(void)xr_gem_attach(sc->dev, &sc->gt, first, end, 40);
+		else
+			device_printf(dev, "the 3D engine is not offered to "
+			    "programs\n");
 		sx_xunlock(&gt_lock);
 	}
 	error = xdrm_device_register(sc->dev);

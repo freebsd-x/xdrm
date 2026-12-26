@@ -57,6 +57,9 @@ bool xr_cp_word(struct xr_cp_ring *c, uint32_t *took_us);
  * it read what was put, waiting until it has. */
 void xr_cp_put_nothing(struct xr_cp_ring *c, unsigned n);
 bool xr_cp_run(struct xr_cp_ring *c, unsigned most_ms);
+/* Has it run the commands there: a multiple of 8 words. Six words. */
+#define XR_CP_COMMANDS_WORDS	6u
+void xr_cp_put_commands(struct xr_cp_ring *c, uint64_t where, uint32_t words);
 /* For the driver (xr_gt.c). Commands are put, then seen by a kick; the caller
  * sees to it that there is room. */
 void xr_cp_put_fence(struct xr_cp_ring *c, uint64_t where, uint32_t seq);

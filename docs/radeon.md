@@ -210,8 +210,47 @@ software on it whatever the kernel driver does.
    `hw.xdrm_radeon.programs=1` offers it, for tests only (an `xdrm.ko` of
    the same source is needed: the core has two new hooks), as there are no
    commands (step 11). Known: a buffer in video memory costs the machine's
-   memory too; and waiting for the card holds the device's lock, which
-   must change before programs share it with the desktop.
+   memory too; and a move waits for the card with the device's lock held
+   (step 11 has what programs asked for done first, without it).
+11. **Commands from programs** (on the simulated card only so far; for
+   the iMac there is `hwtest/radeon-draw.sh`): the card has one address
+   space for everybody, so `drivers/radeon/xr_cs.c` looks through every
+   command before the card gets it. What is let through is what Linux
+   lets through (its `evergreen_cs.c`, MIT), as Mesa counts on that; an
+   address is counted from the start of a buffer the program names and is
+   made the card's once what is read or written there is seen to lie in
+   the buffer. Stricter than Linux: sizes are counted in 64 bits; index
+   buffers, shaders' constants, the rings between shaders, what queries
+   and counters write and where a shader begins must lie inside their
+   buffers too; `CLEAR_STATE` and all but the plain `CONTEXT_CONTROL` are
+   refused (Mesa 24.1 doesn't send them to this card); and nothing is
+   left over from the commands before: each job is preceded by commands
+   of the kernel's that take away every picture, ring and constant
+   buffer set, and after another program's, a reset, or a buffer that
+   moved or went, all textures and vertex buffers too. Not seen, as in
+   Linux: what a shader does with pictures 8 to 11, which only shaders
+   write and whose size is one register nobody checks, and where
+   pictures with several samples a pixel keep the rest of them (only
+   where that begins). So it stops mistakes and most of what is meant to
+   harm, but is no wall like an address space of one's own.
+   `xr_gem.c` takes the jobs (`DRM_RADEON_CS`): the commands are copied
+   into memory only the kernel has (16 places of 64 KB, Mesa's largest),
+   looked through there, and run from there (`INDIRECT_BUFFER`), each
+   followed by a "done" signal. A job keeps its buffers until it is
+   done, so one that is closed meanwhile stays where the card expects
+   it. Jobs have the numbers the core has the screen wait for. A thread
+   waits for them without the device's lock; one that takes 5 s is a
+   hang: the engine is reset, everybody's jobs count as done, and a
+   program whose jobs hung it three times gets no more (EIO). Without
+   the interrupt the engine isn't offered to programs. Before a sleep
+   the jobs are run to the end, and commands that come meanwhile wait.
+   Tests: `tests/xr_cs_test.cc` (what passes and what is refused, with
+   400 000 randomly damaged drawings whose patched commands another
+   reader goes through), `tests/xr_run_test.cc` (programs drawing
+   through libdrm on the made-up card, which runs the commands and
+   draws). Known: no `RADEON_INFO` yet, without which Mesa doesn't start
+   (step 12); a program can still slow others by 5 s three times; and
+   the mapping of a buffer that is on the card waits for all jobs.
 
 Register offsets follow Linux 6.12 radeon (MIT). The timing registers are not
 in its headers; they come from amdgpu's list for DCE 6, which agrees with

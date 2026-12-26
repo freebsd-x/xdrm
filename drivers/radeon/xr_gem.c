@@ -12,9 +12,19 @@
  * what it fills or reads with the CPU; what it draws to and most textures it
  * fills by copying from another, and those are the ones for video memory.
  *
- * All of it runs under dev->lock, moves too.
+ * Commands: a program's are copied to memory only the kernel has, looked
+ * through there (xr_cs.c), and run by the engine in the order they came, each
+ * after some that take away what those before left. A "job" keeps its buffers
+ * until it is done, which a thread waits for. Jobs have numbers
+ * (dev->gpu_queued, gpu_done), by which the core has the screen wait.
+ *
+ * Locks: whoever gives the engine a job holds gpu->lock throughout, taken
+ * before dev->lock. All else, moves too, is under dev->lock, which is dropped
+ * to wait for jobs: the desktop is not to stop for a program's drawing.
  */
 #include "xr_gem.h"
+
+#include "xr_cs.h"
 
 #include <drm/radeon_drm.h>
 
@@ -23,8 +33,59 @@
 			    RADEON_GEM_DOMAIN_VRAM)
 #define ALIGN_MAX	(1ull << 20)
 
+/* Jobs asked for and not done, at most; the commands of one, in words (Mesa's
+ * are 16384 at most). */
+#define JOBS		16u
+#define JOB_WORDS	16384u
+#define JOB_BUFS	8192u
+/* Where in the kernel's own memory for commands. */
+#define AT_JOB(n)	((uint64_t)(n) * JOB_WORDS * 4)
+#define AT_CLEAN	AT_JOB(JOBS)		/* after another program */
+#define AT_CLEAN_FEW	(AT_CLEAN + XR_CS_CLEAN_MAX * 4)
+#define COMMANDS_BYTES	AT_JOB(JOBS + 1)
+/* One that takes longer hangs. A program is refused after so many. */
+#define HANG_MS		5000u
+#define HANGS_MAX	3u
+#define REFUSED_LOGGED	20u
+
+/* The only card this driver knows: a Turks (Linux: max_tile_pipes 4,
+ * max_backends 2, and what GB_ADDR_CONFIG makes 256). */
+static const struct xr_cs_card turks = { 4, 256, 2 };
+
+/* A program's open file. */
+struct client {
+	unsigned hangs;
+};
+
+struct job {
+	STAILQ_ENTRY(job) link;
+	struct client *cl;		/* NULL: gone */
+	uint64_t number;
+	uint32_t seq;			/* its "done" signal */
+	uint32_t n;
+	struct xdrm_gem *gems[];
+};
+
 struct gpu {
 	struct xr_mem mem;
+	struct xdrm_device *dev;
+	struct xdrm_lock *lock;
+	struct xdrm_worker *worker;
+	STAILQ_HEAD(, job) jobs;	/* the engine's */
+	bool waiting;			/* the thread does, without the lock */
+	bool asleep;
+	unsigned refused;
+	/* Memory for commands: made with the first job. */
+	struct xdrm_mem *commands_mem;
+	uint32_t *commands;
+	struct xr_buf commands_buf;
+	uint32_t clean_words, clean_few_words;
+	/* What was so at the last job: if it still is, what that left behind
+	 * is this program's own. */
+	struct client *last;
+	uint32_t last_freed;
+	unsigned last_resets;
+	unsigned resets_seen;		/* jobs_done()'s */
 	uint64_t first, end;		/* of video memory, for buffers */
 	unsigned bus_bits;
 };
@@ -129,8 +190,20 @@ gem_scanout(struct xdrm_file *f, struct xdrm_gem *g)
 static void
 gem_file_close(struct xdrm_file *f)
 {
+	void **priv = xdrm_file_gpu_priv(f);
+	struct gpu *gpu = gpu_of(xdrm_file_device(f));
+	struct client *cl = *priv;
+	struct job *j;
 
-	(void)f;
+	if (cl == NULL)
+		return;
+	STAILQ_FOREACH(j, &gpu->jobs, link)	/* (they are run to the end) */
+		if (j->cl == cl)
+			j->cl = NULL;
+	if (gpu->last == cl)
+		gpu->last = NULL;
+	*priv = NULL;
+	xdrm_free(cl);
 }
 
 static void
@@ -147,7 +220,9 @@ gem_destroy(struct xdrm_device *dev)
 	struct gpu *gpu = gpu_of(dev);
 	struct xdrm_gem *g;
 
+	xdrm_worker_destroy(gpu->worker);	/* (it ends what there is) */
 	xdrm_lock_lock(dev->lock);
+	xr_mem_forget(&gpu->mem, &gpu->commands_buf);
 	/* What is still shown outlives the engine. */
 	LIST_FOREACH(g, &dev->gems, link)
 		if (g->gpu_priv != NULL)
@@ -155,7 +230,329 @@ gem_destroy(struct xdrm_device *dev)
 	dev->gpu = NULL;
 	dev->gpu_priv = NULL;
 	xdrm_lock_unlock(dev->lock);
+	if (gpu->commands_mem != NULL)
+		xdrm_mem_free(gpu->commands_mem);
+	xdrm_lock_destroy(gpu->lock);
 	xdrm_free(gpu);
+}
+
+/* ── Jobs ────────────────────────────────────────────────────────────── */
+
+/* Those done let go of their buffers, and who waits for them goes on. With
+ * the engine off for good, all are. */
+static void
+jobs_done(struct gpu *gpu)
+{
+	const struct xr_gt *gt = gpu->mem.gt;
+	struct buffer *p;
+	struct job *j;
+	uint32_t i;
+
+	/* It was reset: the job it hung at is the first not done then. (If
+	 * that was a move, nobody's.) */
+	if (gt->resets != gpu->resets_seen) {
+		gpu->resets_seen = gt->resets;
+		STAILQ_FOREACH(j, &gpu->jobs, link)
+			if (j->seq == gt->hung_after + 1 && j->cl != NULL)
+				j->cl->hangs++;
+	}
+	while ((j = STAILQ_FIRST(&gpu->jobs)) != NULL && (!gt->on ||
+	    xr_gt_done(gt, j->seq))) {
+		STAILQ_REMOVE_HEAD(&gpu->jobs, link);
+		gpu->dev->gpu_done = j->number;
+		for (i = 0; i < j->n; i++) {
+			/* (Signals are counted in 32 bits: one from long ago
+			 * would look like one to come.) */
+			p = j->gems[i]->gpu_priv;
+			if (p != NULL && p->b.was_used && p->b.used == j->seq)
+				p->b.was_used = false;
+			xdrm_gem_put(j->gems[i]);
+		}
+		xdrm_free(j);
+		xdrm_wakeup(&gpu->dev->syncobjs);
+	}
+}
+
+/* The thread. */
+static void
+wait_for_jobs(void *arg)
+{
+	struct gpu *gpu = arg;
+	struct xr_gt *gt = gpu->mem.gt;
+	struct job *j;
+	uint32_t seq;
+	int error;
+
+	xdrm_lock_lock(gpu->dev->lock);
+	for (;;) {
+		jobs_done(gpu);
+		j = STAILQ_FIRST(&gpu->jobs);
+		if (j == NULL)
+			break;
+		seq = j->seq;
+		gpu->waiting = true;
+		xdrm_lock_unlock(gpu->dev->lock);
+		error = xr_gt_wait(gt, seq, HANG_MS);
+		xdrm_lock_lock(gpu->dev->lock);
+		gpu->waiting = false;
+		/* (Meanwhile someone else may have found that it hangs.) */
+		if (error == 0 || !gt->on || xr_gt_done(gt, seq))
+			continue;
+		(void)xr_gt_recover(gt);	/* (then all count as done) */
+	}
+	xdrm_wakeup(&gpu->dev->syncobjs);	/* (xr_gem_suspend()) */
+	xdrm_lock_unlock(gpu->dev->lock);
+}
+
+/* The memory for commands, and in it those that clean up. */
+static int
+commands_make(struct gpu *gpu)
+{
+	void *kva = NULL;
+	uint32_t n;
+
+	if (gpu->commands_mem != NULL)
+		return (0);
+	gpu->commands_mem = xdrm_mem_alloc(COMMANDS_BYTES, false, &kva);
+	if (gpu->commands_mem == NULL)
+		return (ENOMEM);
+	gpu->commands = kva;
+	gpu->commands_buf.size = COMMANDS_BYTES;
+	gpu->commands_buf.align = PAGE;
+	gpu->commands_buf.pages = gpu->commands_mem;
+	gpu->commands_buf.at_home = true;
+	n = xr_cs_clean(gpu->commands + AT_CLEAN / 4, true);
+	for (; n % 8 != 0; n++)
+		gpu->commands[AT_CLEAN / 4 + n] = XR_CS_FILLER;
+	gpu->clean_words = n;
+	n = xr_cs_clean(gpu->commands + AT_CLEAN_FEW / 4, false);
+	for (; n % 8 != 0; n++)
+		gpu->commands[AT_CLEAN_FEW / 4 + n] = XR_CS_FILLER;
+	gpu->clean_few_words = n;
+	return (0);
+}
+
+/* What a program handed in. */
+struct request {
+	struct drm_radeon_cs_chunk ib, relocs;
+};
+
+static int
+request_read(const struct drm_radeon_cs *cs, struct request *q)
+{
+	struct drm_radeon_cs_chunk c;
+	uint32_t flags[2] = { 0, RADEON_CS_RING_GFX };
+	uint64_t at;
+	uint32_t i;
+	int error;
+
+	memset(q, 0, sizeof(*q));
+	if (cs->num_chunks == 0 || cs->num_chunks > 8)
+		return (EINVAL);
+	for (i = 0; i < cs->num_chunks; i++) {
+		error = xdrm_copyin(cs->chunks + i * sizeof(at), &at,
+		    sizeof(at));
+		if (error == 0)
+			error = xdrm_copyin(at, &c, sizeof(c));
+		if (error != 0)
+			return (error);
+		switch (c.chunk_id) {
+		case RADEON_CHUNK_ID_IB:
+			q->ib = c;
+			break;
+		case RADEON_CHUNK_ID_RELOCS:
+			q->relocs = c;
+			break;
+		case RADEON_CHUNK_ID_FLAGS:
+			if (c.length_dw == 0)
+				return (EINVAL);
+			error = xdrm_copyin(c.chunk_data, flags,
+			    c.length_dw == 1 ? 4 : 8);
+			if (error != 0)
+				return (error);
+			break;
+		default:
+			return (EINVAL);
+		}
+	}
+	/* The layout of pictures is the one in the commands (as Mesa asks);
+	 * and there is one engine for drawing and for computing. */
+	if (q->ib.length_dw == 0 || q->ib.length_dw > JOB_WORDS ||
+	    q->relocs.length_dw % 4 != 0 ||
+	    q->relocs.length_dw / 4 > JOB_BUFS ||
+	    (flags[0] & RADEON_CS_KEEP_TILING_FLAGS) == 0 ||
+	    (flags[0] & RADEON_CS_USE_VM) != 0 ||
+	    (flags[1] != RADEON_CS_RING_GFX &&
+	    flags[1] != RADEON_CS_RING_COMPUTE))
+		return (EINVAL);
+	return (0);
+}
+
+static bool
+wants_card(const struct drm_radeon_cs_reloc *r)
+{
+
+	return (((r->write_domain != 0 ? r->write_domain : r->read_domains) &
+	    RADEON_GEM_DOMAIN_VRAM) != 0);
+}
+
+/* The job's buffers, by their handles; and whether one is to be moved. */
+static int
+job_buffers(struct xdrm_file *f, struct job *j,
+    const struct drm_radeon_cs_reloc *relocs, uint32_t n, bool *moves)
+{
+	struct buffer *p;
+	uint32_t i;
+
+	*moves = false;
+	for (i = 0; i < n; i++) {
+		if (((relocs[i].read_domains | relocs[i].write_domain) &
+		    RADEON_GEM_DOMAIN_CPU) != 0)
+			return (EINVAL);
+		j->gems[i] = xdrm_gem_lookup(f, relocs[i].handle);
+		if (j->gems[i] == NULL)
+			return (ENOENT);
+		j->n = i + 1;
+		if ((p = part_of(j->gems[i])) == NULL)
+			return (ENOMEM);
+		if (wants_card(&relocs[i]) && !p->b.at_home && !p->b.on_card)
+			*moves = true;
+	}
+	return (0);
+}
+
+/* dev->lock is held, and not dropped in here: what is placed stays so until
+ * the engine has been told. */
+static int
+job_run(struct gpu *gpu, struct client *cl, struct job *j,
+    const struct drm_radeon_cs_reloc *relocs, struct xr_cs_buf *bufs,
+    uint32_t words)
+{
+	struct xr_mem *m = &gpu->mem;
+	const uint64_t slot = AT_JOB(gpu->dev->gpu_queued % JOBS);
+	uint32_t *w = gpu->commands + slot / 4;
+	struct xr_cs_why why;
+	uint64_t commands;
+	uint32_t i, freed;
+	bool all;
+	int error;
+
+	if (!m->gt->on)
+		return (EIO);
+	xr_mem_begin(m);
+	error = xr_mem_place(m, &gpu->commands_buf, false, &commands);
+	for (i = 0; error == 0 && i < j->n; i++) {
+		bufs[i].size = j->gems[i]->size;
+		error = xr_gem_place(j->gems[i], wants_card(&relocs[i]),
+		    &bufs[i].at);
+	}
+	if (error != 0)
+		return (error);
+	if (!xr_cs_check(w, words, bufs, j->n, &turks, &why)) {
+		/* (Not every time: any program can have it do this.) */
+		if (gpu->refused++ < REFUSED_LOGGED)
+			xdrm_log("radeon: a program's commands refused: %s, "
+			    "at word %u (0x%x)\n", why.what, why.word, why.value);
+		return (EINVAL);
+	}
+	for (; words % 8 != 0; words++)
+		w[words] = XR_CS_FILLER;
+	error = xr_gt_room(m->gt, 2 * XR_CP_COMMANDS_WORDS);
+	if (error != 0)		/* (not seen: the ring is large) */
+		return (EIO);
+	freed = m->table.freed + m->vram.freed;
+	all = gpu->last != cl || gpu->last_freed != freed ||
+	    gpu->last_resets != m->gt->resets;
+	xr_cp_put_commands(&m->gt->cp, commands + (all ? AT_CLEAN :
+	    AT_CLEAN_FEW), all ? gpu->clean_words : gpu->clean_few_words);
+	xr_cp_put_commands(&m->gt->cp, commands + slot, words);
+	j->seq = xr_gt_fence(m->gt);
+	j->number = ++gpu->dev->gpu_queued;
+	j->cl = cl;
+	gpu->last = cl;
+	gpu->last_freed = freed;
+	gpu->last_resets = m->gt->resets;
+	xr_mem_used(m, &gpu->commands_buf, j->seq);
+	for (i = 0; i < j->n; i++) {
+		xr_mem_used(m, xr_gem_buf(j->gems[i]), j->seq);
+		j->gems[i]->last_batch = j->number;
+	}
+	STAILQ_INSERT_TAIL(&gpu->jobs, j, link);
+	xdrm_worker_kick(gpu->worker);
+	return (0);
+}
+
+static int
+ioctl_cs(struct xdrm_file *f, void *data)
+{
+	const struct drm_radeon_cs *cs = data;
+	struct xdrm_device *dev = xdrm_file_device(f);
+	struct gpu *gpu = gpu_of(dev);
+	struct client *cl = *xdrm_file_gpu_priv(f);
+	struct drm_radeon_cs_reloc *relocs = NULL;
+	struct xr_cs_buf *bufs = NULL;
+	struct job *j = NULL;
+	struct request q;
+	uint32_t i, n;
+	bool moves;
+	int error;
+
+	if ((error = request_read(cs, &q)) != 0)
+		return (error);
+	if (cl == NULL) {
+		if ((cl = xdrm_zalloc(sizeof(*cl))) == NULL)
+			return (ENOMEM);
+		*xdrm_file_gpu_priv(f) = cl;
+	}
+	n = q.relocs.length_dw / 4;
+	j = xdrm_zalloc(sizeof(*j) + n * sizeof(j->gems[0]));
+	/* (One more: none is not a size.) */
+	relocs = xdrm_zalloc((n + 1) * sizeof(*relocs));
+	bufs = xdrm_zalloc((n + 1) * sizeof(*bufs));
+	if (j == NULL || relocs == NULL || bufs == NULL)
+		error = ENOMEM;
+	else if (n != 0)
+		error = xdrm_copyin(q.relocs.chunk_data, relocs,
+		    n * sizeof(*relocs));
+
+	xdrm_lock_unlock(dev->lock);
+	xdrm_lock_lock(gpu->lock);
+	xdrm_lock_lock(dev->lock);
+	while (error == 0 && gpu->asleep) {
+		xdrm_lock_unlock(gpu->lock);
+		error = xdrm_sleep(&gpu->asleep, dev->lock, 0, true);
+		xdrm_lock_unlock(dev->lock);
+		xdrm_lock_lock(gpu->lock);
+		xdrm_lock_lock(dev->lock);
+	}
+	jobs_done(gpu);
+	if (error == 0 && (cl->hangs >= HANGS_MAX || !gpu->mem.gt->on))
+		error = EIO;
+	if (error == 0)
+		error = commands_make(gpu);
+	if (error == 0)
+		error = job_buffers(f, j, relocs, n, &moves);
+	/* Its place among the commands is free once so many are done. A move
+	 * comes after all jobs there are, and dev->lock is held for it: they
+	 * are waited for here, where it isn't. */
+	if (error == 0 && dev->gpu_queued >= JOBS)
+		error = xdrm_gpu_wait(dev, dev->gpu_queued + 1 - JOBS, 0, true);
+	if (error == 0 && moves)
+		error = xdrm_gpu_wait(dev, dev->gpu_queued, 0, true);
+	if (error == 0)
+		error = xdrm_copyin(q.ib.chunk_data, gpu->commands +
+		    AT_JOB(dev->gpu_queued % JOBS) / 4, q.ib.length_dw * 4);
+	if (error == 0)
+		error = job_run(gpu, cl, j, relocs, bufs, q.ib.length_dw);
+	if (error != 0 && j != NULL) {
+		for (i = 0; i < j->n; i++)
+			xdrm_gem_put(j->gems[i]);
+		xdrm_free(j);
+	}
+	xdrm_lock_unlock(gpu->lock);
+	xdrm_free(relocs);
+	xdrm_free(bufs);
+	return (error);
 }
 
 /* ── The ioctls ──────────────────────────────────────────────────────── */
@@ -217,11 +614,20 @@ ioctl_mmap(struct xdrm_file *f, void *data)
 	struct drm_radeon_gem_mmap *r = data;
 	struct xdrm_gem *g = xdrm_gem_lookup(f, r->handle);
 
+	const struct buffer *p;
+	int error = 0;
+
 	if (g == NULL)
 		return (ENOENT);
-	r->addr_ptr = xdrm_gem_mmap_offset(g);
+	/* (Its way home is after all the jobs there are: with those done, it
+	 * is short.) */
+	p = g->gpu_priv;
+	if (p != NULL && p->b.on_card)
+		error = xdrm_gpu_wait(g->dev, g->dev->gpu_queued, 0, true);
+	if (error == 0)
+		r->addr_ptr = xdrm_gem_mmap_offset(g);
 	xdrm_gem_put(g);
-	return (0);
+	return (error);
 }
 
 static uint32_t
@@ -243,9 +649,11 @@ ioctl_busy(struct xdrm_file *f, void *data)
 
 	if (g == NULL)
 		return (ENOENT);
+	jobs_done(gpu_of(g->dev));
 	p = g->gpu_priv;
 	r->domain = domain_of(g);
-	if (p != NULL && xr_mem_busy(&gpu_of(g->dev)->mem, &p->b))
+	if (g->last_batch > g->dev->gpu_done || (p != NULL &&
+	    xr_mem_busy(&gpu_of(g->dev)->mem, &p->b)))
 		error = EBUSY;
 	xdrm_gem_put(g);
 	return (error);
@@ -256,11 +664,15 @@ ioctl_busy(struct xdrm_file *f, void *data)
 static int
 wait_idle(struct xdrm_gem *g)
 {
-	struct buffer *p = g->gpu_priv;
+	struct buffer *p;
+	int error;
 
-	if (p != NULL)
+	jobs_done(gpu_of(g->dev));
+	error = xdrm_gpu_wait(g->dev, g->last_batch, 0, true);
+	p = g->gpu_priv;
+	if (error == 0 && p != NULL)
 		(void)xr_mem_wait(&gpu_of(g->dev)->mem, &p->b);
-	return (0);
+	return (error);
 }
 
 static int
@@ -393,6 +805,7 @@ static const struct xdrm_ioctl_desc gem_ioctls[] = {
 	IOCTL(GEM_GET_TILING, ioctl_get_tiling),
 	IOCTL(GEM_OP, ioctl_op),
 	IOCTL(GEM_USERPTR, ioctl_userptr),
+	IOCTL(CS, ioctl_cs),
 };
 
 static const struct xdrm_gpu xr_gpu = {
@@ -424,6 +837,17 @@ xr_gem_attach(struct xdrm_device *dev, struct xr_gt *gt, uint64_t first,
 
 	if (gpu == NULL)
 		return (ENOMEM);
+	gpu->dev = dev;
+	STAILQ_INIT(&gpu->jobs);
+	gpu->lock = xdrm_lock_create("xr gpu", true);
+	if (gpu->lock != NULL)
+		gpu->worker = xdrm_worker_create("xrgpu", wait_for_jobs, gpu);
+	if (gpu->worker == NULL) {
+		if (gpu->lock != NULL)
+			xdrm_lock_destroy(gpu->lock);
+		xdrm_free(gpu);
+		return (ENOMEM);
+	}
 	gpu->first = first;
 	gpu->end = end;
 	gpu->bus_bits = bus_bits;
@@ -437,13 +861,22 @@ xr_gem_attach(struct xdrm_device *dev, struct xr_gt *gt, uint64_t first,
 int
 xr_gem_suspend(struct xdrm_device *dev)
 {
+	struct gpu *gpu = gpu_of(dev);
 	int error;
 
 	if (dev->gpu == NULL)
 		return (0);
+	/* (With gpu->lock nobody adds a job; and then they see it sleeps.) */
+	xdrm_lock_lock(gpu->lock);
 	xdrm_lock_lock(dev->lock);
-	error = xr_mem_empty(&gpu_of(dev)->mem);
+	while (!STAILQ_EMPTY(&gpu->jobs) || gpu->waiting) {
+		xdrm_worker_kick(gpu->worker);
+		(void)xdrm_sleep(&dev->syncobjs, dev->lock, 0, false);
+	}
+	gpu->asleep = true;
+	error = xr_mem_empty(&gpu->mem);
 	xdrm_lock_unlock(dev->lock);
+	xdrm_lock_unlock(gpu->lock);
 	return (error);
 }
 
@@ -458,5 +891,9 @@ xr_gem_resume(struct xdrm_device *dev)
 	/* (Its table may have moved. Nothing is placed: xr_gem_suspend().) */
 	xr_mem_init(&gpu->mem, gpu->mem.gt, gpu->first, gpu->end, page_bus);
 	gpu->mem.bus_bits = gpu->bus_bits;
+	gpu->last = NULL;
+	gpu->resets_seen = gpu->mem.gt->resets;
+	gpu->asleep = false;
+	xdrm_wakeup(&gpu->asleep);
 	xdrm_lock_unlock(dev->lock);
 }

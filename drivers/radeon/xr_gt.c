@@ -486,6 +486,7 @@ xr_gt_recover(struct xr_gt *g)
 	if (!g->on)
 		return (EIO);
 	g->resets++;
+	g->hung_after = *note(g, NOTES_DONE);
 	say(g, "the 3D engine hangs: at \"done\" signal %llu of %llu",
 	    *note(g, NOTES_DONE), g->seq);
 	if (xr_cp_reset(&g->cp)) {

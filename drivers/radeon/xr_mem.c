@@ -65,6 +65,7 @@ give_back(struct xr_space *s, struct xr_run *r)
 		return;
 	TAILQ_REMOVE(&s->runs, r, link);
 	s->used -= r->size;
+	s->freed++;
 	r->size = 0;
 }
 

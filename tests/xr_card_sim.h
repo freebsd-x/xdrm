@@ -94,6 +94,10 @@ struct Card {
     unsigned messages = 0, signals = 0;
     bool no_signals = false;         // "done" signals are never written
     bool hangs_on_draw = false;
+    bool programs = false;           // drawings may be from and to anywhere it reaches
+    unsigned indirect = 0;           // times it ran commands that aren't in the ring
+    std::vector<std::vector<uint32_t>> ran;   // those, if asked for
+    bool keep_ran = false;
     void deliver() {
         if (!armed || no_message || message == nullptr || reg[0x3e0c] == reg[0x3e08]) return;
         armed = false;
@@ -209,7 +213,17 @@ struct Card {
     bool inScratch(uint64_t gpu, uint64_t bytes) const {
         return gpu >= first + kScratch && gpu + bytes <= first + kScratch + XR_ENGINE_SCRATCH;
     }
-    float real(uint64_t gpu) { float f; std::memcpy(&f, &mem[gpu - first], 4); return f; }
+    bool reaches(uint64_t gpu, uint64_t bytes, bool write) {
+        if (!programs) return inScratch(gpu, bytes);
+        for (uint64_t a = gpu & ~4095ull; a < gpu + bytes; a += 4096) {
+            const unsigned was = faults + wild;
+            if (at(a, write) == nullptr || faults + wild != was) return false;
+        }
+        return true;
+    }
+    uint32_t get(uint64_t gpu) { return programs ? fetch(gpu) : word(gpu); }
+    void put(uint64_t gpu, uint32_t v) { if (programs) store(gpu, v); else word(gpu) = v; }
+    float real(uint64_t gpu) { const uint32_t v = get(gpu); float f; std::memcpy(&f, &v, 4); return f; }
     // Which word of a picture a pixel is: array mode 1 is row after row, 2 is
     // tiles of 8x8.
     uint32_t place(uint32_t mode, uint32_t pitch, uint32_t x, uint32_t y) const {
@@ -225,7 +239,7 @@ struct Card {
         bool ok = count == 3 && source == 2 && instances == 1 && index_type == 0 && mode_control && context_control &&
                   (kind == 0x11 || kind == 4) && ctx[0x28238] == 0xf && ctx[0x28808] == 0x00cc0010 && sampler[0] == 0x12 &&
                   reg[0x8c00] == 0xe4000003 && reg[0x8c18] == 0x14141480 && reg[0x8c20] == 0x002a002a &&
-                  inScratch(vs, 64) && inScratch(ps, 80) && word(vs) == 4 && word(vs + 4) == 0x80800400 && word(ps) == 3 &&
+                  reaches(vs, 64, false) && reaches(ps, 80, false) && get(vs) == 4 && get(vs + 4) == 0x80800400 && get(ps) == 3 &&
                   ctx[0x28860] == 2 && ctx[0x28844] == 1 && ctx[0x2884c] == 2;
         // The picture drawn to, the texture, the vertices.
         const uint64_t to = static_cast<uint64_t>(ctx[0x28c60]) << 8, from = static_cast<uint64_t>(res[2]) << 8;
@@ -235,10 +249,10 @@ struct Card {
         const uint32_t tmode = res[1] >> 28;
         const uint64_t vb = res[0x580] | static_cast<uint64_t>(res[0x582] & 0xff) << 32;
         ok = ok && ((info >> 2) & 0x3f) == 0x1a && (mode == 1 || mode == 2) && pitch % 64 == 0 && h % 8 == 0 && w <= pitch &&
-             ctx[0x28c68] == pitch * h / 64 - 1 && inScratch(to, pitch * h * 4ull);
+             ctx[0x28c68] == pitch * h / 64 - 1 && reaches(to, pitch * h * 4ull, true);
         ok = ok && (res[0] & 7) == 1 && (res[7] & 0x3f) == 0x1a && res[7] >> 30 == 2 && (tmode == 1 || tmode == 2) &&
-             res[4] == (0u << 16 | 1u << 19 | 2u << 22 | 3u << 25) && tw <= tpitch && inScratch(from, tpitch * th * 4ull);
-        ok = ok && ((res[0x582] >> 8) & 0xff) == 16 && res[0x581] == 47 && res[0x587] >> 30 == 3 && inScratch(vb, 48);
+             res[4] == (0u << 16 | 1u << 19 | 2u << 22 | 3u << 25) && tw <= tpitch && reaches(from, tpitch * th * 4ull, false);
+        ok = ok && ((res[0x582] >> 8) & 0xff) == 16 && res[0x581] == 47 && res[0x587] >> 30 == 3 && reaches(vb, 48, false);
         if (!ok) { ++bad_draws; return; }
         if (draws_nothing || (no_triangles && kind == 4)) return;
         if (needs_setup && (reg[0x98f8] == 0 || reg[0x900c] == 0)) return;
@@ -269,7 +283,7 @@ struct Card {
                 const uint32_t tx = static_cast<uint32_t>(std::clamp(std::floor(s), 0.0, tw - 1.0));
                 const uint32_t ty = static_cast<uint32_t>(std::clamp(std::floor(t), 0.0, th - 1.0));
                 const uint32_t ox = x + (off_by_one && kind == 0x11 ? 1 : 0);
-                word(to + place(mode, pitch, ox, y) * 4ull) = word(from + place(tmode, tpitch, tx, ty) * 4ull);
+                put(to + place(mode, pitch, ox, y) * 4ull, get(from + place(tmode, tpitch, tx, ty) * 4ull));
             }
     }
     void runRing() {
@@ -284,16 +298,32 @@ struct Card {
             rp = (rp + 1) & (words - 1);
             return v;
         };
-        while (rp != wp) {
+        if (!runCommands(next, [&] { return rp != wp; }, rp, false)) return;
+        reg[0x8700] = rp;
+        // Its read pointer is copied out to memory, unless told not to.
+        if (!(reg[0xc104] & (1u << 27)))
+            store(reg[0xc10c] | static_cast<uint64_t>(reg[0xc110] & 0xff) << 32, copies_by_block ? rp & ~1023u : rp);
+    }
+    // False: it hangs there.
+    bool runCommands(const std::function<uint32_t()>& next, const std::function<bool()>& more, const uint32_t& rp, bool inner) {
+        while (more()) {
             const uint32_t h = next();
-            if (h >> 30 != 3) { ++unknown; reg[0x8700] = rp; return; }   // it hangs there
+            if (h >> 30 == 2 && inner) continue;                       // a filler
+            if (h >> 30 != 3) { ++unknown; reg[0x8700] = rp; return false; }   // it hangs there
             const uint32_t op = (h >> 8) & 0xff, n = ((h >> 16) & 0x3fff) + 1;
             std::vector<uint32_t> d;
-            for (uint32_t i = 0; i < n && rp != wp; ++i) d.push_back(next());
+            for (uint32_t i = 0; i < n && more(); ++i) d.push_back(next());
             if (op == 0x44) inited = d.size() == 6 && d[0] == 1 && d[2] == 7;
             else if (op == 0x10) continue;
             else if (!inited || d.size() != n) ++unknown;
-            else if (op == 0x68) {
+            else if (op == 0x32) {                // commands elsewhere: whole eights of words
+                if (inner || d.size() != 3 || (d[0] & 3) || d[1] > 0xff || d[2] == 0 || d[2] % 8 != 0 || (d[2] >> 20)) { ++unknown; continue; }
+                ++indirect;
+                const uint64_t from = d[0] | static_cast<uint64_t>(d[1]) << 32;
+                uint32_t at_word = 0;
+                if (keep_ran) { ran.emplace_back(); for (uint32_t i = 0; i < d[2]; ++i) ran.back().push_back(fetch(from + i * 4ull)); }
+                if (!runCommands([&] { return fetch(from + at_word++ * 4ull); }, [&] { return at_word < d[2]; }, rp, true)) return false;
+            } else if (op == 0x68) {
                 for (size_t i = 1; i < d.size() && !wont_write; ++i) {
                     const uint32_t r = 0x8000 + (d[0] + i - 1) * 4;
                     reg[r] = d[i];
@@ -303,7 +333,7 @@ struct Card {
                 }
             } else if (op == 0x4a) {              // what follows is a cleared context's state; or: that was it
                 if (hangs_on_state || (hang_without_setup && reg[0x98f8] == 0)) {
-                    reg[0x8010] |= 1u << 31; reg[0x8700] = rp; dead = true; return;
+                    reg[0x8010] |= 1u << 31; reg[0x8700] = rp; dead = true; return false;
                 }
                 if (d[0] == 2u << 28) { in_preamble = true; cleared.clear(); }
                 else if (d[0] == 3u << 28 && in_preamble) { in_preamble = false; have_cleared = true; }
@@ -318,7 +348,7 @@ struct Card {
             } else if (op == 0x12) {
                 if (have_cleared) ctx = cleared; else ++unknown;
             } else if (op == 0x6d) {
-                if (d.size() != 9 || d[0] % 8 != 0) ++unknown;
+                if (d.size() % 8 != 1 || d[0] % 8 != 0) ++unknown;
                 for (size_t i = 1; i < d.size(); ++i) res[d[0] + i - 1] = d[i];
             } else if (op == 0x6e) {
                 for (size_t i = 1; i < d.size(); ++i) sampler[d[0] + i - 1] = d[i];
@@ -328,13 +358,14 @@ struct Card {
                 if (d.size() == 4 && d[0] != 0) ++syncs; else ++unknown;
             } else if (op == 0x47) {              // once all before is done: a number to memory, and an interrupt
                 if (d.size() != 5 || d[0] != (0x14u | 5u << 8) || (d[2] >> 29) != 1) { ++unknown; continue; }
+                if (inner) { store(d[1] | static_cast<uint64_t>(d[2] & 0xff) << 32, d[3]); continue; }
                 if (no_signals) continue;
                 ++signals;
                 store(d[1] | static_cast<uint64_t>(d[2] & 0xff) << 32, d[3]);
                 if (((d[2] >> 24) & 3) == 2 && (reg[0xc124] & 1u << 26)) happened(181);
             } else if (op == 0x41) {              // copy memory
                 if (d.size() != 5 || (d[1] & 0x7fffff00) || (d[3] & ~0xffu) || (d[4] >> 21) || d[4] % 4) { ++unknown; continue; }
-                if (hang_copies != 0) { --hang_copies; reg[0x8010] |= 1u << 31 | 1u << 29; reg[0x8700] = rp; dead = true; return; }
+                if (hang_copies != 0) { --hang_copies; reg[0x8010] |= 1u << 31 | 1u << 29; reg[0x8700] = rp; dead = true; return false; }
                 ++copies;
                 if (lose_copies) continue;
                 uint64_t a = d[0] | static_cast<uint64_t>(d[1] & 0xff) << 32, b = d[2] | static_cast<uint64_t>(d[3]) << 32;
@@ -347,24 +378,25 @@ struct Card {
             } else if (op == 0x3c) {              // wait for a word in memory
                 if (d.size() != 6 || d[0] != 0x13) { ++unknown; continue; }
                 if ((fetch(d[1] | static_cast<uint64_t>(d[2] & 0xff) << 32) & d[4]) != d[3]) {
-                    reg[0x8010] |= 1u << 31 | 1u << 29; reg[0x8700] = rp; dead = true; return;
+                    reg[0x8010] |= 1u << 31 | 1u << 29; reg[0x8700] = rp; dead = true; return false;
                 }
             } else if (op == 0x2a) index_type = d[0];
             else if (op == 0x2f) instances = d[0];
+            else if (op == 0x3d && inner) {       // a word (32 bits asked for) to memory
+                if (d.size() != 4 || (d[0] & 7) || !(d[1] & 1u << 18)) ++unknown;
+                else store(d[0] | static_cast<uint64_t>(d[1] & 0xff) << 32, d[2]);
+            } else if (op == 0x46 && inner) { if (d.size() != 1) ++unknown; }
             else if (op == 0x18) mode_control = d[0] == 1;
             else if (op == 0x28) context_control = d.size() == 2;
             else if (op == 0x2d) {
                 const uint32_t mode = (ctx[0x28c70] >> 8) & 0xf;
                 if (hangs_on_draw || (hangs_on_linear && mode == 1) || (hangs_on_tiles && mode == 2)) {
-                    reg[0x8010] |= 1u << 31 | 1u << 29 | 1u << 14; reg[0x8700] = rp; dead = true; return;
+                    reg[0x8010] |= 1u << 31 | 1u << 29 | 1u << 14; reg[0x8700] = rp; dead = true; return false;
                 }
                 if (d.size() == 2) draw(d[0], d[1]); else ++unknown;
             } else ++unknown;
         }
-        reg[0x8700] = rp;
-        // Its read pointer is copied out to memory, unless told not to.
-        if (!(reg[0xc104] & (1u << 27)))
-            store(reg[0xc10c] | static_cast<uint64_t>(reg[0xc110] & 0xff) << 32, copies_by_block ? rp & ~1023u : rp);
+        return true;
     }
     // Only the first 128 KB of registers is mapped, as on the card: beyond it the CPU would
     // fault. Those above are reached through the index (0) and data (4) pair.

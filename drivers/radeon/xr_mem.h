@@ -34,6 +34,7 @@ struct xr_run {
 struct xr_space {
 	TAILQ_HEAD(xr_runs, xr_run) runs;	/* in order */
 	uint64_t start, end, used;
+	uint32_t freed;			/* how many runs were given back */
 };
 
 struct xr_buf {

@@ -55,6 +55,7 @@ struct xr_gt {
 	struct xr_cp_ring cp;
 	uint32_t seq;			/* the last "done" signal asked for */
 	unsigned resets;
+	uint32_t hung_after;		/* the last "done" signal before the last */
 	volatile bool irq_on;
 	uint32_t ih_rptr;		/* bytes; xr_gt_irq()'s */
 	volatile unsigned done_irqs, other_irqs, lost_irqs;

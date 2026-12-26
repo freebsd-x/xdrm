@@ -223,6 +223,7 @@
 #define P3_DRAW_INDEX_AUTO	0x2du		/* vertices 0, 1, 2, ... */
 #define  DI_SRC_SEL_AUTO_INDEX	2u
 #define P3_NUM_INSTANCES	0x2fu
+#define P3_INDIRECT_BUFFER	0x32u		/* run commands elsewhere */
 #define P3_WAIT_REG_MEM		0x3cu
 #define  WAIT_EQUAL		3u
 #define  WAIT_IN_MEMORY		(1u << 4)
@@ -1439,6 +1440,22 @@ xr_cp_put_fence(struct xr_cp_ring *c, uint64_t where, uint32_t seq)
 	put(c, ((uint32_t)(where >> 32) & 0xff) | EOP_DATA_32 | EOP_INTERRUPT);
 	put(c, seq);
 	put(c, 0);
+}
+
+/*
+ * It runs the commands there: a multiple of 8 words. (Linux says "DX10/11
+ * mode" before each program's.)
+ */
+void
+xr_cp_put_commands(struct xr_cp_ring *c, uint64_t where, uint32_t words)
+{
+
+	put(c, PACKET3(P3_MODE_CONTROL, 0));
+	put(c, 1);
+	put(c, PACKET3(P3_INDIRECT_BUFFER, 2));
+	put(c, (uint32_t)where & 0xfffffffcu);
+	put(c, (uint32_t)(where >> 32) & 0xff);
+	put(c, words);
 }
 
 /* It waits until the word there is what: for ever, if nobody writes it. */
