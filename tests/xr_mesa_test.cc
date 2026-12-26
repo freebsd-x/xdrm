@@ -504,6 +504,27 @@ TEST_F(RadeonCard, WhatTheMachineTestDrawsWithVulkan) {
     EXPECT_GT(card.indirect, ran + 1);
 }
 
+// A card that hangs at every drawing: the driver resets it each time and Terakan goes on,
+// with pictures that are not right, and the test program says so. (A program is refused
+// only after three hangs, which this one is too short for: then Terakan reports the device
+// lost, and the desktop starts again in software. Not tried here.)
+TEST_F(RadeonCard, VulkanOnACardThatHangsGoesOnAndSaysNotPassed) {
+    const char* icd = getenv("XR_TERAKAN_ICD");
+    if (icd == nullptr || access(icd, R_OK) != 0) GTEST_SKIP() << "no Vulkan driver for the card here (XR_TERAKAN_ICD)";
+    setenv("VK_ICD_FILENAMES", icd, 1); setenv("VK_DRIVER_FILES", icd, 1);
+    card.hangs_on_draw = true;
+    char name[] = "radeon-vk";
+    char* args[] = {name, nullptr};
+    testing::internal::CaptureStdout();
+    const int rc = radeon_vk_main(1, args);
+    const std::string said = testing::internal::GetCapturedStdout();
+    std::printf("%s", said.c_str());
+    card.hangs_on_draw = false;
+    EXPECT_NE(rc, 0);
+    EXPECT_EQ(said.find("Vulkan on the card: PASSED"), std::string::npos);
+    EXPECT_GT(gt.resets, 0u);
+}
+
 // And the one that measures frames like the desktop's (hwtest/radeon-desk.c), a frame of each.
 TEST_F(RadeonCard, WhatTheMachineTestMeasures) {
     char name[] = "radeon-desk", any[] = "any", frames[] = "1";
