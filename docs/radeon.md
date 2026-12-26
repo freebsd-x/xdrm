@@ -147,8 +147,8 @@ software on it whatever the kernel driver does.
    and its tables follow Linux 3.8's copy with this engine
    (`r600_blit_kms.c`, `evergreen_blit_shaders.c`, MIT). Run as step 6.
 
-8. **The page table** (written, passes on the simulated card; not run on
-   the iMac yet): `drivers/radeon/xr_gart.c`. The card reaches the system's
+8. **The page table** (passes on the iMac, 2026-12-26, the first time it was
+   run there): `drivers/radeon/xr_gart.c`. The card reaches the system's
    memory only through its own page table. The try builds one in the
    scratch part of video memory for 16 MB placed after video memory, turns
    it on as Linux's `evergreen_pcie_gart_enable` does, runs the command
@@ -168,7 +168,10 @@ software on it whatever the kernel driver does.
    program ends without saying the card has forgotten the pages, they are
    never given back and bus mastering is turned off. `tools/xr_engine
    pages` checks the lending alone, beside a running driver;
-   `hwtest/radeon-gart.sh` runs the whole try, with no driver loaded. The
+   `hwtest/radeon-gart.sh` runs the whole try, with no driver loaded. On
+   the iMac: the processor ran a ring in the machine's memory (one command
+   in 61 us, as from video memory), the card wrote both words to it and no
+   other page, no access was refused, and all registers went back. The
    driver will take its pages the same way. After it: commands from
    programs, interrupts.
 
