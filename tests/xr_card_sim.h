@@ -423,9 +423,10 @@ struct Card {
             } else if (op == 0x43) {
                 if (d.size() == 4 && d[0] != 0) ++syncs; else ++unknown;
             } else if (op == 0x47) {              // once all before is done: a number to memory, and an interrupt
-                // A program's: any event; a number of 32 or 64 bits, or the time.
-                if (inner && d.size() == 5 && (d[0] >> 8) == 5 && (d[2] >> 29) >= 1 && (d[2] >> 29) <= 3) {
+                // A program's: any event; a number of 32 or 64 bits, or the time; or nothing written.
+                if (inner && d.size() == 5 && (d[0] >> 8) == 5 && (d[2] >> 29) <= 3) {
                     const uint64_t to = d[1] | static_cast<uint64_t>(d[2] & 0xff) << 32;
+                    if ((d[2] >> 29) == 0) continue;
                     store(to, (d[2] >> 29) == 3 ? static_cast<uint32_t>(clock) : d[3]);
                     if ((d[2] >> 29) != 1) store(to + 4, (d[2] >> 29) == 3 ? static_cast<uint32_t>(clock >> 32) : d[4]);
                     continue;
@@ -468,6 +469,10 @@ struct Card {
             else if (op == 0x2b && inner) { if (d.size() == 4) ++indexed_draws; else ++unknown; }         // a draw by a list of corners
             else if (op == 0x34 && inner) { if (d.size() != 5) ++unknown; }                               // where a buffer of results has got to
             else if (op == 0x15 && inner) { if (d.size() != 4) ++unknown; }                               // a computation
+            else if (op == 0x6b && inner) { if (d.size() < 2 || d[0] + d.size() - 1 > 32) ++unknown; }         // the yes-or-no constants of shaders
+            else if (op == 0x13 && inner) { if (d.size() != 1) ++unknown; }                               // how many corners a list may have
+            else if (op == 0x2e && inner) { if (d.size() < 3) ++unknown; else ++indexed_draws; }          // a draw by corners given with it
+            else if (op == 0x42 && inner) { if (d.size() != 1) ++unknown; }                               // the two processors of commands in step
             else if (op == 0x6c && inner) { if (d.size() < 2 || d[0] + d.size() - 1 > 192) ++unknown; }        // loop counters of shaders
             else if (op == 0x18) mode_control = d[0] == 1;
             else if (op == 0x28) context_control = d.size() == 2;

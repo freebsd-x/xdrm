@@ -4,6 +4,8 @@
 // the simplest things, so pictures are not looked at here.
 // SPDX-License-Identifier: BSD-2-Clause
 // Copyright (c) 2026 The FreeBSD-X Project
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <gtest/gtest.h>
 
 #include <EGL/egl.h>
@@ -35,6 +37,7 @@ extern "C" int xdrm_test_is_ours(int fd);
 // hwtest/radeon-gl.c, the program that is run on the machine.
 extern "C" int radeon_gl_main(int argc, char** argv);
 extern "C" int radeon_desk_main(int argc, char** argv);
+extern "C" int radeon_vk_main(int argc, char** argv);
 
 namespace {
 constexpr char kNode[] = "/dev/dri/renderD128", kCard[] = "/dev/dri/card0";
@@ -54,6 +57,19 @@ __attribute__((visibility("default"))) int open(const char* path, int flags, ...
     if (strcmp(path, kCard) == 0) return errno = ENOENT, -1;   // (never the machine's own)
     static auto real = reinterpret_cast<int (*)(const char*, int, ...)>(dlsym(RTLD_NEXT, "open"));
     return real(path, flags, mode);
+}
+
+// (A Vulkan driver asks what the two files are: device files, wherever this runs.)
+__attribute__((visibility("default"))) int stat(const char* path, struct stat* st) {
+    const bool node = strcmp(path, kNode) == 0;
+    if (node || strcmp(path, kCard) == 0) {
+        memset(st, 0, sizeof(*st));
+        st->st_mode = S_IFCHR | 0660;
+        st->st_rdev = makedev(226, node ? 128 : 0);
+        return 0;
+    }
+    static auto real = reinterpret_cast<int (*)(const char*, struct stat*)>(dlsym(RTLD_NEXT, "stat"));
+    return real(path, st);
 }
 
 __attribute__((visibility("default"))) void* mmap(void* at, size_t len, int prot, int flags, int fd,
@@ -468,6 +484,24 @@ TEST_F(RadeonCard, WhatTheMachineTestDraws) {
     EXPECT_NE(said.find("TURKS"), std::string::npos) << said.substr(0, 200);
     EXPECT_NE(said.find("no error of OpenGL's: ok"), std::string::npos);
     EXPECT_GT(card.indirect, ran + 20);
+}
+
+// The one that draws with Vulkan (hwtest/radeon-vk.c), when there is a Vulkan driver for the
+// card: Terakan, built from its fork of Mesa, its ICD file named by XR_TERAKAN_ICD.
+TEST_F(RadeonCard, WhatTheMachineTestDrawsWithVulkan) {
+    const char* icd = getenv("XR_TERAKAN_ICD");
+    if (icd == nullptr || access(icd, R_OK) != 0) GTEST_SKIP() << "no Vulkan driver for the card here (XR_TERAKAN_ICD)";
+    setenv("VK_ICD_FILENAMES", icd, 1); setenv("VK_DRIVER_FILES", icd, 1);
+    char name[] = "radeon-vk";
+    char* args[] = {name, nullptr};
+    const unsigned ran = card.indirect;
+    testing::internal::CaptureStdout();
+    (void)radeon_vk_main(1, args);
+    const std::string said = testing::internal::GetCapturedStdout();
+    std::printf("%s", said.c_str());
+    EXPECT_NE(said.find("Vulkan draws with"), std::string::npos);
+    EXPECT_NE(said.find("frame 2 took"), std::string::npos) << "it got as far as drawing twice";
+    EXPECT_GT(card.indirect, ran + 1);
 }
 
 // And the one that measures frames like the desktop's (hwtest/radeon-desk.c), a frame of each.

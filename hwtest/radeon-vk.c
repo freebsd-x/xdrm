@@ -359,11 +359,11 @@ pipeline(VkRenderPass pass, VkPipelineLayout pl, VkShaderModule vs,
 }
 
 /* What the desktop's compositor asks of the device (vulkan_compositor.cc):
- * the first four it can't do without; with the rest its frames go to the
+ * the first three it can't do without; with the rest its frames go to the
  * screen without a copy. */
 static const char *const asked[] = {
 	"VK_KHR_external_memory", "VK_KHR_external_memory_fd",
-	"VK_KHR_dedicated_allocation", "VK_KHR_maintenance1",
+	"VK_KHR_dedicated_allocation",
 	"VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier",
 	"VK_EXT_queue_family_foreign",
 };
@@ -474,7 +474,7 @@ main(int argc, char **argv)
 		for (have = 0, j = 0; j < n; j++)
 			have |= strcmp(exts[j].extensionName, asked[i]) == 0;
 		printf("  the compositor asks for %s: %s\n", asked[i], have ?
-		    "there" : i < 4 ? "NOT there, and it can't do without" :
+		    "there" : i < 3 ? "NOT there, and it can't do without" :
 		    "not there (frames would be copied to the screen)");
 	}
 	n = 8;
