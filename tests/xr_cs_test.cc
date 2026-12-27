@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <initializer_list>
+#include <array>
 #include <map>
 #include <random>
 #include <string>
@@ -88,6 +89,30 @@ TEST(XrCs, ADrawingPassesWithTheCardsAddresses) {
         0x2000'0000 >> 8, 0x2000'0000 >> 8,             // the texture, its smaller ones
         0x1234'0000,                                    // the picture: 40 bits, 8 gone
         0x0000'3100, 16 << 8 | 1}));                    // the vertices: 32 bits and 8
+}
+
+// For the log: what each buffer was named for, the newest first and each once.
+TEST(XrCs, WhatBuffersAreNamedForIsKept) {
+    Cs c = drawing();
+    std::vector<std::array<uint32_t, XR_CS_USES>> uses(kBufs);
+    for (uint32_t b = 0; b < kBufs; ++b) { uses[b].fill(0); c.bufs[b].uses = uses[b].data(); }
+    PASSES(c);
+    using U = std::array<uint32_t, XR_CS_USES>;
+    EXPECT_EQ(uses[kPicture], (U{0x28c74, 0x28c60, 0, 0})) << "drawn to: its address, and how it is packed";
+    EXPECT_EQ(uses[kTexture], (U{XR_CS_USE_RESOURCE | 2, XR_CS_USE_PACKET | 0x43, 0, 0})) << "a texture, waited for before";
+    EXPECT_EQ(uses[kVertices], (U{XR_CS_USE_RESOURCE | 3, 0, 0, 0}));
+    EXPECT_EQ(uses[kShaders], (U{0x28840, 0x2885c, 0, 0}));
+    EXPECT_EQ(uses[kIndices], (U{0, 0, 0, 0})) << "not named";
+    // Again: nothing twice. And more kinds than there is room for: the oldest goes.
+    Cs again = drawing();
+    for (uint32_t b = 0; b < kBufs; ++b) again.bufs[b].uses = uses[b].data();
+    PASSES(again);
+    EXPECT_EQ(uses[kTexture], (U{XR_CS_USE_RESOURCE | 2, XR_CS_USE_PACKET | 0x43, 0, 0}));
+    Cs more;
+    for (uint32_t b = 0; b < kBufs; ++b) more.bufs[b].uses = uses[b].data();
+    more.ctx(0x2885c, {0, 2, 0}, {kTexture}).ctx(0x28874, {0, 2, 0}, {kTexture}).ctx(0x2888c, {0, 2, 0}, {kTexture});
+    PASSES(more);
+    EXPECT_EQ(uses[kTexture], (U{0x2888c, 0x28874, 0x2885c, XR_CS_USE_RESOURCE | 2}));
 }
 
 TEST(XrCs, NothingIsFine) {

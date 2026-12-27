@@ -105,6 +105,31 @@ TEST(XrMem, GoesToTheCardAndComesBack) {
     t.clean();
 }
 
+// For the log, when the card reads where a buffer was: what it had been for.
+TEST(XrMem, WhatABufferWasForIsKeptWhenItGoes) {
+    Memory t; t.start();
+    Buffer b(8192, 4096), plain(4096, 4096);
+    uint32_t uses[XR_MEM_USES] = {0x28c60, 0x80000043, 0, 0};
+    b.b.uses = uses;
+    uint64_t at = 0, other = 0, was = 0, size = 0;
+    uint32_t seq = 0;
+    ASSERT_EQ(t.place(b, false, &at), 0);
+    ASSERT_EQ(t.place(plain, false, &other), 0);
+    EXPECT_EQ(xr_mem_was_uses(&t.m, at), nullptr) << "it is still there";
+    xr_mem_forget(&t.m, &b.b);
+    uses[0] = 0xdead;                            // (a copy was taken)
+    ASSERT_TRUE(xr_mem_was(&t.m, at + 4096, &was, &size, &seq));
+    EXPECT_EQ(was, at); EXPECT_EQ(size, 8192u);
+    const uint32_t* kept = xr_mem_was_uses(&t.m, at + 4096);
+    ASSERT_NE(kept, nullptr);
+    EXPECT_EQ(std::vector<uint32_t>(kept, kept + XR_MEM_USES), (std::vector<uint32_t>{0x28c60, 0x80000043, 0, 0}));
+    xr_mem_forget(&t.m, &plain.b);
+    kept = xr_mem_was_uses(&t.m, other);
+    ASSERT_NE(kept, nullptr);
+    EXPECT_EQ(std::vector<uint32_t>(kept, kept + XR_MEM_USES), (std::vector<uint32_t>{0, 0, 0, 0})) << "one that says nothing";
+    t.clean();
+}
+
 TEST(XrMem, WhatAnotherLeftOnTheCardIsNotSeen) {
     Memory t; t.start();
     uint64_t at, other;

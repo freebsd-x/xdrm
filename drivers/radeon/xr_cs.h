@@ -23,8 +23,19 @@
 extern "C" {
 #endif
 
+/* What a buffer was named for, for the log: the register its address went in;
+ * or XR_CS_USE_PACKET with a packet's number, or XR_CS_USE_RESOURCE with a
+ * resource's kind (2 a texture, 3 what shaders read by index). */
+#define XR_CS_USES		4u
+#define XR_CS_USE_PACKET	0x80000000u
+#define XR_CS_USE_RESOURCE	0x40000000u
+
 struct xr_cs_buf {
 	uint64_t at, size;	/* as the card counts, a multiple of 4096 */
+	/* NULL, or XR_CS_USES words of the caller's: xr_cs_check() keeps in
+	 * them what the buffer was last named for, the newest first, each
+	 * once (0: nothing). */
+	uint32_t *uses;
 };
 
 struct xr_cs_card {

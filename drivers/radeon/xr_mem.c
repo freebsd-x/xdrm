@@ -67,6 +67,21 @@ xr_mem_was(const struct xr_mem *m, uint64_t addr, uint64_t *at,
 	return (false);
 }
 
+const uint32_t *
+xr_mem_was_uses(const struct xr_mem *m, uint64_t addr)
+{
+	const struct xr_space *s = &m->table;
+	uint32_t i, k;
+
+	for (i = 0; i < XR_MEM_GONE && i < s->freed; i++) {
+		k = (s->freed - 1 - i) % XR_MEM_GONE;
+		if (addr >= s->gone[k].at &&
+		    addr - s->gone[k].at < s->gone[k].size)
+			return (s->gone[k].uses);
+	}
+	return (NULL);
+}
+
 /* The first gap it fits in. */
 static bool
 take(struct xr_space *s, struct xr_run *r, uint64_t size, uint64_t align)
@@ -94,8 +109,9 @@ take(struct xr_space *s, struct xr_run *r, uint64_t size, uint64_t align)
 }
 
 static void
-give_back(struct xr_space *s, struct xr_run *r)
+give_back(struct xr_space *s, struct xr_run *r, const uint32_t *uses)
 {
+	uint32_t k;
 
 	if (r->size == 0)
 		return;
@@ -104,6 +120,9 @@ give_back(struct xr_space *s, struct xr_run *r)
 	s->gone[s->freed % XR_MEM_GONE].at = r->at;
 	s->gone[s->freed % XR_MEM_GONE].size = r->size;
 	s->gone[s->freed % XR_MEM_GONE].seq = s->seq != NULL ? *s->seq : 0;
+	for (k = 0; k < XR_MEM_USES; k++)
+		s->gone[s->freed % XR_MEM_GONE].uses[k] =
+		    uses != NULL ? uses[k] : 0;
 	s->freed++;
 	r->size = 0;
 }
@@ -173,7 +192,7 @@ unbind(struct xr_mem *m, struct xr_buf *b)
 			    (uint32_t)i, 0);
 		ok = xr_gart_flush(&m->gt->table);
 	}
-	give_back(&m->table, &b->home);
+	give_back(&m->table, &b->home, b->uses);
 	return (ok);
 }
 
@@ -251,7 +270,7 @@ move_out(struct xr_mem *m, struct xr_buf *b)
 		return (error);
 	m->moved_out += b->size;
 	b->on_card = false;
-	give_back(&m->vram, &b->card);
+	give_back(&m->vram, &b->card, b->uses);
 	return (0);
 }
 
@@ -277,7 +296,7 @@ move_in(struct xr_mem *m, struct xr_buf *b)
 	if ((error = xr_mem_wait(m, b)) == 0 && (error = bind(m, b)) == 0)
 		error = move(m, b->home.at, b->card.at, b->size);
 	if (error != 0) {
-		give_back(&m->vram, &b->card);
+		give_back(&m->vram, &b->card, b->uses);
 		return (error);
 	}
 	m->moved_in += b->size;
@@ -353,7 +372,7 @@ xr_mem_forget(struct xr_mem *m, struct xr_buf *b)
 
 	(void)xr_mem_wait(m, b);
 	(void)unbind(m, b);
-	give_back(&m->vram, &b->card);
+	give_back(&m->vram, &b->card, b->uses);
 	b->on_card = b->was_used = false;
 	if (b->listed)
 		TAILQ_REMOVE(&m->bufs, b, link);

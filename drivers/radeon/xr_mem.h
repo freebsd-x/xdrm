@@ -37,7 +37,12 @@ struct xr_space {
 	uint32_t freed;			/* how many runs were given back */
 	/* The last given back, for the log: [freed % XR_MEM_GONE] is next. */
 #define XR_MEM_GONE	64u
-	struct { uint64_t at, size; uint32_t seq; } gone[XR_MEM_GONE];
+#define XR_MEM_USES	4u
+	struct {
+		uint64_t at, size;
+		uint32_t seq;
+		uint32_t uses[XR_MEM_USES];	/* its buffer's, as they were */
+	} gone[XR_MEM_GONE];
 	const uint32_t *seq;		/* the last job given, or NULL */
 };
 
@@ -45,6 +50,9 @@ struct xr_buf {
 	/* The caller's: a multiple of 4096 each, and align a power of two. */
 	uint64_t size, align;
 	void *pages;			/* for xr_mem.bus() */
+	/* NULL, or XR_MEM_USES words about it that are kept, for the log,
+	 * with where it was when it is let go. */
+	const uint32_t *uses;
 	/* Someone reaches its pages with the CPU, at any time: it stays there. */
 	bool at_home;
 
@@ -81,6 +89,9 @@ bool xr_mem_near(const struct xr_mem *m, uint64_t addr, uint64_t *at,
     uint64_t *size);
 /* And the run last given back that it was in, with the last job given
  * then. */
+/* What the buffer xr_mem_was() tells of had in its `uses` when it was let go
+ * (XR_MEM_USES words), or NULL where xr_mem_was() is false. */
+const uint32_t *xr_mem_was_uses(const struct xr_mem *m, uint64_t addr);
 bool xr_mem_was(const struct xr_mem *m, uint64_t addr, uint64_t *at,
     uint64_t *size, uint32_t *seq);
 

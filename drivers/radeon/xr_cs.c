@@ -225,6 +225,7 @@ struct reader {
 	uint32_t nbufs;
 	const struct xr_cs_card *card;
 	struct xr_cs_why *why;
+	uint32_t use;		/* what the buffer named next is for */
 
 	struct target cb[12];
 	uint32_t target_mask;
@@ -255,6 +256,21 @@ no(struct reader *r, uint32_t word, const char *what)
 	return (false);
 }
 
+/* Kept for the log: what a buffer was last named for, the newest first. */
+static void
+used(const struct xr_cs_buf *b, uint32_t use)
+{
+	uint32_t k;
+
+	if (b->uses == NULL || use == 0)
+		return;
+	for (k = 0; k < XR_CS_USES - 1 && b->uses[k] != use; k++)
+		;
+	for (; k > 0; k--)
+		b->uses[k] = b->uses[k - 1];
+	b->uses[0] = use;
+}
+
 /* The buffer meant is named in a packet of its own that follows. */
 static const struct xr_cs_buf *
 buffer(struct reader *r)
@@ -267,6 +283,7 @@ buffer(struct reader *r)
 	if (i + 2 + BITS(r->w[i], 16, 14) > r->count || n / 4 >= r->nbufs)
 		return (NULL);
 	r->next = i + 2 + BITS(r->w[i], 16, 14);
+	used(&r->bufs[n / 4], r->use);
 	return (&r->bufs[n / 4]);
 }
 
@@ -728,6 +745,8 @@ set_reg(struct reader *r, uint32_t i, uint32_t reg)
 	uint32_t k, n;
 	bool known, ok;
 
+	r->use = reg;
+
 	ok = target_reg(r, i, reg, &known);
 	if (known) {
 		r->dirty = true;
@@ -864,6 +883,7 @@ resources(struct reader *r, uint32_t i, uint32_t n)
 		return (no(r, i, "half a resource"));
 	for (i++, n--; n != 0; n -= 8, i += 8) {
 		w = &r->w[i];
+		r->use = XR_CS_USE_RESOURCE | w[7] >> 30;
 		if ((b = buffer(r)) == NULL)
 			return (no(r, i, "no buffer"));
 		if (w[7] >> 30 == 2) {		/* a texture */
@@ -979,6 +999,8 @@ packet(struct reader *r, uint32_t op, uint32_t i, uint32_t n)
 {
 	uint32_t *w = &r->w[i], reg, k;
 	uint64_t size;
+
+	r->use = XR_CS_USE_PACKET | op;
 
 #define WORDS(x) do {							\
 	if (n != (x))							\

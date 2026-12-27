@@ -113,7 +113,9 @@ struct gpu {
 struct buffer {
 	struct xr_buf b;
 	uint32_t domain;		/* asked for */
+	uint32_t uses[XR_CS_USES];	/* what jobs named it for; b.uses */
 };
+_Static_assert(XR_CS_USES == XR_MEM_USES, "one list of uses");
 
 static struct gpu *
 gpu_of(struct xdrm_device *dev)
@@ -145,6 +147,7 @@ part_of(struct xdrm_gem *g)
 	p->b.align = PAGE;
 	p->b.pages = xdrm_gem_mem(g);
 	p->b.at_home = g->wc;		/* (the CPU's, by its kind) */
+	p->b.uses = p->uses;
 	p->domain = RADEON_GEM_DOMAIN_GTT;
 	g->gpu_priv = p;
 	return (p);
@@ -283,6 +286,7 @@ jobs_done(struct gpu *gpu)
 	    gt->refusals++ < REFUSED_LOGGED) {
 		uint64_t at = 0, size = 0, was = 0, was_size = 0;
 		uint32_t was_seq = 0;
+		const uint32_t *for_what;
 
 		(void)xr_mem_near(&gpu->mem, (uint64_t)page << 12, &at, &size);
 		(void)xr_mem_was(&gpu->mem, (uint64_t)page << 12, &was,
@@ -294,6 +298,14 @@ jobs_done(struct gpu *gpu)
 		    "after job %u)\n", refused, page, gt->seq, (uintmax_t)at,
 		    (uintmax_t)size, (uintmax_t)was, (uintmax_t)was_size,
 		    was_seq);
+		/* What jobs had named that one for, the newest first: a
+		 * register, 0x8000_0000 with a packet, 0x4000_0000 with a
+		 * resource's kind (xr_cs.h). */
+		for_what = xr_mem_was_uses(&gpu->mem, (uint64_t)page << 12);
+		if (for_what != NULL)
+			xdrm_log("radeon: that buffer had been named for: "
+			    "0x%x 0x%x 0x%x 0x%x\n", for_what[0], for_what[1],
+			    for_what[2], for_what[3]);
 	}
 	/* It was reset: the job it hung at is the first not done then. (If
 	 * that was a move, nobody's.) */
@@ -505,6 +517,9 @@ job_run(struct gpu *gpu, struct client *cl, struct job *j,
 		bufs[i].size = j->gems[i]->size;
 		error = xr_gem_place(j->gems[i], wants_card(&relocs[i]),
 		    &bufs[i].at);
+		/* (Placed, it has its part.) */
+		bufs[i].uses = error == 0 ?
+		    ((struct buffer *)j->gems[i]->gpu_priv)->uses : NULL;
 	}
 	if (error != 0)
 		return (error);
@@ -566,6 +581,9 @@ copies_run(struct gpu *gpu, struct client *cl, struct job *j,
 		bufs[i].size = j->gems[i]->size;
 		error = xr_gem_place(j->gems[i], wants_card(&relocs[i]),
 		    &bufs[i].at);
+		/* (Placed, it has its part.) */
+		bufs[i].uses = error == 0 ?
+		    ((struct buffer *)j->gems[i]->gpu_priv)->uses : NULL;
 	}
 	if (error != 0)
 		return (error);
