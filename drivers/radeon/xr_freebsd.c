@@ -737,6 +737,16 @@ card_temp(struct xr_softc *sc)
 	return ((int)(t & 0xff) / 2);
 }
 
+/* The PLL can't make every clock: 398 MHz comes out as 397.96. Within 1 % is
+ * that speed. */
+static bool
+same_speed(uint32_t is, uint32_t asked)
+{
+	uint32_t off = is > asked ? is - asked : asked - is;
+
+	return (off <= asked / 100);
+}
+
 /*
  * The engine's speed, set to one of those the firmware's power table has
  * (mhz: its whole megahertz), by the video BIOS's own programs, as Linux's
@@ -772,7 +782,7 @@ set_speed(struct xr_softc *sc, const struct xr_atom *a, int mhz)
 	now = engine_clock(sc, a->ref_clock);
 	if (now == 0)
 		return (EIO);
-	if (sp[i].sclk / 100 == now / 100)
+	if (same_speed(now, sp[i].sclk))
 		return (0);
 	x = malloc(sizeof(*x) + XR_SCRATCH * sizeof(uint32_t), M_DEVBUF,
 	    M_WAITOK | M_ZERO);
@@ -806,7 +816,7 @@ set_speed(struct xr_softc *sc, const struct xr_atom *a, int mhz)
 	    "was about %u.%02u and is about %u.%02u\n", sp[i].sclk / 100,
 	    sp[i].sclk % 100, sp[i].vddc, now / 100, now % 100, got / 100,
 	    got % 100);
-	if (error == 0 && got / 100 != sp[i].sclk / 100)
+	if (error == 0 && !same_speed(got, sp[i].sclk))
 		error = EIO;
 	free(x, M_DEVBUF);
 	return (error);
