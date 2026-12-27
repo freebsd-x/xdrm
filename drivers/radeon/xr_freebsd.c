@@ -635,6 +635,73 @@ xr_sysctl_gpu_status(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_string(oidp, line, sizeof(line), req));
 }
 
+/*
+ * How fast the card runs, as it was left: nothing here sets its clocks or its
+ * link. Only read. The engine's clock by what Linux's cypress_dpm.c writes
+ * (reference x feedback / 16384 / (1 + reference divider) / post divider); the
+ * registers themselves too, as that is not tried on this card.
+ */
+#define CG_SPLL_FUNC_CNTL	0x600u	/* bit 3 bypass; 4-9 ref div; 20-26 post div */
+#define CG_SPLL_FUNC_CNTL_2	0x604u
+#define CG_SPLL_FUNC_CNTL_3	0x608u	/* bits 0-25: the feedback divider */
+#define MPLL_AD_FUNC_CNTL	0x624u
+#define MPLL_AD_FUNC_CNTL_2	0x628u
+#define GENERAL_PWRMGT		0x63cu
+
+static int
+xr_sysctl_gpu_clocks(SYSCTL_HANDLER_ARGS)
+{
+	struct xr_softc *sc = arg1;
+	struct xr_atom a;
+	const char *why;
+	size_t size = 128 << 10;
+	void *bios;
+	uint32_t ref = 0, def_s = 0, def_m = 0, r0, r2, r3, m0, m1, pm;
+	uint32_t refdiv, pdiv, fb, sta = 0, cap = 0;
+	uint64_t sclk = 0;
+	char line[400];
+	int off;
+
+	sx_xlock(&gt_lock);
+	bios = sc->bios != NULL ? sc->bios : read_bios(sc, &size);
+	if (bios != NULL && xr_atom_open(&a, bios, size, &why)) {
+		ref = a.ref_clock;
+		def_s = a.default_sclk;
+		def_m = a.default_mclk;
+	}
+	if (bios != sc->bios)
+		free(bios, M_DEVBUF);
+	r0 = xr_rd(sc, CG_SPLL_FUNC_CNTL);
+	r2 = xr_rd(sc, CG_SPLL_FUNC_CNTL_2);
+	r3 = xr_rd(sc, CG_SPLL_FUNC_CNTL_3);
+	m0 = xr_rd(sc, MPLL_AD_FUNC_CNTL);
+	m1 = xr_rd(sc, MPLL_AD_FUNC_CNTL_2);
+	pm = xr_rd(sc, GENERAL_PWRMGT);
+	sx_xunlock(&gt_lock);
+	refdiv = (r0 >> 4) & 0x3f;
+	pdiv = (r0 >> 20) & 0x7f;
+	fb = r3 & 0x3ffffff;
+	if ((r0 & (1u << 3)) != 0)
+		sclk = ref;		/* bypassed: the reference itself */
+	else if (pdiv != 0)
+		sclk = (uint64_t)ref * fb / 16384 / (1 + refdiv) / pdiv;
+	if (pci_find_cap(sc->self, PCIY_EXPRESS, &off) == 0) {
+		sta = pci_read_config(sc->self, off + PCIER_LINK_STA, 2);
+		cap = pci_read_config(sc->self, off + PCIER_LINK_CAP, 4);
+	}
+	snprintf(line, sizeof(line), "engine about %u.%02u MHz%s (the firmware "
+	    "means %u.%02u; reference %u.%02u, feedback 0x%x, dividers %u and "
+	    "%u); memory meant to be %u.%02u MHz; link generation %u of %u, "
+	    "%u lanes of %u; registers 0x600: 0x%08x 0x%08x 0x%08x, 0x624: "
+	    "0x%08x 0x%08x, 0x63c: 0x%08x",
+	    (unsigned)(sclk / 100), (unsigned)(sclk % 100),
+	    (r0 & (1u << 3)) != 0 ? " (bypassed)" : "", def_s / 100,
+	    def_s % 100, ref / 100, ref % 100, fb, refdiv, pdiv, def_m / 100,
+	    def_m % 100, sta & 0xf, cap & 0xf, (sta >> 4) & 0x3f,
+	    (cap >> 4) & 0x3f, r0, r2, r3, m0, m1, pm);
+	return (sysctl_handle_string(oidp, line, sizeof(line), req));
+}
+
 static void
 xr_free(struct xr_softc *sc)
 {
@@ -764,6 +831,11 @@ xr_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_status", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    xr_sysctl_gpu_status, "A", "The 3D engine");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_clocks", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    xr_sysctl_gpu_clocks, "A",
+	    "How fast the card runs as it was left: engine clock, link");
 	TUNABLE_INT_FETCH("hw.xdrm_radeon.gt", &gt);
 	if (gt > 0 && !sc->gt.on) {
 		sx_xlock(&gt_lock);

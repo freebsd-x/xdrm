@@ -39,6 +39,9 @@ struct xr_atom {
 	uint16_t cmds, datas;		/* the lists of tables */
 	uint16_t fw_flags;
 	uint16_t ref_clock;		/* the engine's reference, in 10 kHz */
+	/* What the firmware means the engine and the memory to run at, in
+	 * 10 kHz (0: not said). */
+	uint32_t default_sclk, default_mclk;
 	uint8_t min_brightness;		/* of 255; 0 if not said */
 	char name[64];
 };

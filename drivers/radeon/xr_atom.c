@@ -117,6 +117,11 @@ xr_atom_open(struct xr_atom *a, const void *rom, size_t len, const char **why)
 	}
 	a->fw_flags = u16(a, (size_t)fw.at + 80);
 	a->ref_clock = fw.len >= 84 ? u16(a, (size_t)fw.at + 82) : 0;
+	/* (After the table's four bytes and its revision's four.) */
+	a->default_sclk = u16(a, (size_t)fw.at + 8) |
+	    (uint32_t)u16(a, (size_t)fw.at + 10) << 16;
+	a->default_mclk = u16(a, (size_t)fw.at + 12) |
+	    (uint32_t)u16(a, (size_t)fw.at + 14) << 16;
 	if (fw.major == 2 && fw.minor >= 2)
 		a->min_brightness = u8(a, (size_t)fw.at + 45);
 	return (true);
