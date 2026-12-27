@@ -44,6 +44,7 @@
 #include "xr_gt.h"
 #include "xr_gem.h"
 #include "xr_atom.h"
+#include "xr_exec.h"
 #include "xr_readout.h"
 #include "xr_regs.h"
 
@@ -702,6 +703,158 @@ xr_sysctl_gpu_clocks(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_string(oidp, line, sizeof(line), req));
 }
 
+/* The engine's clock as the registers have it, in 10 kHz; 0 if they make
+ * no sense. */
+static uint32_t
+engine_clock(struct xr_softc *sc, uint32_t ref)
+{
+	uint32_t r0 = xr_rd(sc, CG_SPLL_FUNC_CNTL);
+	uint32_t fb = xr_rd(sc, CG_SPLL_FUNC_CNTL_3) & 0x3ffffff;
+	uint32_t refdiv = (r0 >> 4) & 0x3f, pdiv = (r0 >> 20) & 0x7f;
+
+	if ((r0 & (1u << 3)) != 0)
+		return (ref);
+	if (pdiv == 0)
+		return (0);
+	return ((uint32_t)((uint64_t)ref * fb / 16384 / (1 + refdiv) / pdiv));
+}
+
+/* The card's own thermometer, in degrees C (as Linux's evergreen_get_temp
+ * reads it for all of these but Juniper). */
+#define CG_MULT_THERMAL_STATUS	0x740u	/* bits 16-26: half degrees */
+
+static int
+card_temp(struct xr_softc *sc)
+{
+	uint32_t t = (xr_rd(sc, CG_MULT_THERMAL_STATUS) >> 16) & 0x7ff;
+
+	if ((t & 0x400) != 0)
+		return (-128);
+	if ((t & 0x200) != 0)
+		return (127);
+	if ((t & 0x100) != 0)
+		return (-(int)((0x200 - (t & 0x1ff)) / 2));
+	return ((int)(t & 0xff) / 2);
+}
+
+/*
+ * The engine's speed, set to one of those the firmware's power table has
+ * (mhz: its whole megahertz), by the video BIOS's own programs, as Linux's
+ * radeon does without its "dpm": the voltage before a faster clock, after a
+ * slower one, and the table's voltage for it, no other. Not while the engine
+ * is the programs'. The memory's clock stays as it is. With gt_lock.
+ */
+static int
+set_speed(struct xr_softc *sc, const struct xr_atom *a, int mhz)
+{
+	struct xr_speed sp[XR_SPEEDS];
+	struct xr_table t;
+	struct xr_exec *x;
+	uint32_t p[8], now, got;
+	unsigned n, i, step;
+	bool volts;
+	int error = 0;
+
+	sx_assert(&gt_lock, SA_XLOCKED);
+	n = xr_atom_speeds(a, sp, XR_SPEEDS);
+	for (i = 0; i < n && (int)(sp[i].sclk / 100) != mhz; i++)
+		;
+	if (i == n)
+		return (EINVAL);	/* not one of the table's */
+	if (sc->dev != NULL && sc->dev->gpu != NULL)
+		return (EBUSY);		/* it is the programs' */
+	if (!xr_atom_command(a, XR_CMD_SET_VOLTAGE, &t) || t.major != 1 ||
+	    t.minor != 2 || !xr_atom_command(a, XR_CMD_SET_ENGINE_CLOCK, &t)) {
+		device_printf(sc->self, "engine speed: the video BIOS has no "
+		    "way we know of setting it\n");
+		return (EOPNOTSUPP);
+	}
+	now = engine_clock(sc, a->ref_clock);
+	if (now == 0)
+		return (EIO);
+	if (sp[i].sclk / 100 == now / 100)
+		return (0);
+	x = malloc(sizeof(*x) + XR_SCRATCH * sizeof(uint32_t), M_DEVBUF,
+	    M_WAITOK | M_ZERO);
+	x->atom = a;
+	x->arg = sc;
+	x->rd = xr_rd;
+	x->wr = xr_wr;
+	x->delay_us = xr_delay;
+	x->scratch = (uint32_t *)(x + 1);
+	for (step = 0; step < 2 && error == 0; step++) {
+		volts = (step == 0) == (sp[i].sclk > now);
+		memset(p, 0, sizeof(p));
+		if (volts) {
+			/* The core's (type 1), set (mode 0), in mV. */
+			p[0] = 1u | (uint32_t)sp[i].vddc << 16;
+			if (!xr_exec(x, XR_CMD_SET_VOLTAGE, p, 8))
+				error = EIO;
+			xr_delay(sc, 2000);
+		} else {
+			p[0] = sp[i].sclk;	/* 10 kHz */
+			if (!xr_exec(x, XR_CMD_SET_ENGINE_CLOCK, p, 8))
+				error = EIO;
+		}
+		if (error != 0)
+			device_printf(sc->self, "engine speed: video BIOS, "
+			    "%s: %s at 0x%x\n", volts ? "voltage" : "clock",
+			    x->why, x->where);
+	}
+	got = engine_clock(sc, a->ref_clock);
+	device_printf(sc->self, "engine speed: %u.%02u MHz at %u mV asked; it "
+	    "was about %u.%02u and is about %u.%02u\n", sp[i].sclk / 100,
+	    sp[i].sclk % 100, sp[i].vddc, now / 100, now % 100, got / 100,
+	    got % 100);
+	if (error == 0 && got / 100 != sp[i].sclk / 100)
+		error = EIO;
+	free(x, M_DEVBUF);
+	return (error);
+}
+
+/* Read: the table's speeds, the one the engine runs at, and how warm the
+ * card is. Written: one of them (its MHz), see set_speed(). */
+static int
+xr_sysctl_gpu_speed(SYSCTL_HANDLER_ARGS)
+{
+	struct xr_softc *sc = arg1;
+	struct xr_atom a;
+	struct xr_speed sp[XR_SPEEDS];
+	const char *why = NULL;
+	size_t size = 128 << 10;
+	void *bios;
+	uint32_t now;
+	unsigned n, i, at = 0;
+	char line[200];
+	int error;
+
+	sx_xlock(&gt_lock);
+	bios = sc->bios != NULL ? sc->bios : read_bios(sc, &size);
+	if (bios == NULL || !xr_atom_open(&a, bios, size, &why)) {
+		sx_xunlock(&gt_lock);
+		if (bios != NULL && bios != sc->bios)
+			free(bios, M_DEVBUF);
+		return (ENXIO);
+	}
+	n = xr_atom_speeds(&a, sp, XR_SPEEDS);
+	now = engine_clock(sc, a.ref_clock);
+	for (i = 0; i < n; i++)
+		at += snprintf(line + at, sizeof(line) - at, "%u.%02u MHz at "
+		    "%u mV; ", sp[i].sclk / 100, sp[i].sclk % 100, sp[i].vddc);
+	snprintf(line + at, sizeof(line) - at, "now about %u.%02u MHz; the "
+	    "card is at %d C", now / 100, now % 100, card_temp(sc));
+	sx_xunlock(&gt_lock);
+	error = sysctl_handle_string(oidp, line, sizeof(line), req);
+	if (error == 0 && req->newptr != NULL) {
+		sx_xlock(&gt_lock);
+		error = set_speed(sc, &a, (int)strtol(line, NULL, 10));
+		sx_xunlock(&gt_lock);
+	}
+	if (bios != sc->bios)
+		free(bios, M_DEVBUF);
+	return (error);
+}
+
 static void
 xr_free(struct xr_softc *sc)
 {
@@ -731,7 +884,7 @@ xr_attach(device_t dev)
 	struct xr_gem_card card;
 	const char *why = NULL, *native;
 	uint64_t first, end;
-	int error, gt = 0, programs = 0;
+	int error, gt = 0, programs = 0, speed = 0, not_set = 0;
 
 	if ((native = xdrm_native_driver()) != NULL) {
 		device_printf(dev, "%s is loaded: not attaching\n", native);
@@ -795,6 +948,28 @@ xr_attach(device_t dev)
 	snprintf(sc->dev->busid, sizeof(sc->dev->busid), "pci:%04x:%02x:%02x.%u",
 	    pci_get_domain(dev), pci_get_bus(dev), pci_get_slot(dev),
 	    pci_get_function(dev));
+	/* hw.xdrm_radeon.speed: the engine at that one of its table's
+	 * speeds (MHz) from here on, before anything uses it. Untried on most
+	 * cards: nothing is changed unless it is asked for. */
+	TUNABLE_INT_FETCH("hw.xdrm_radeon.speed", &speed);
+	if (speed > 0) {
+		struct xr_atom a;
+		const char *why = NULL;
+		size_t size = 128 << 10;
+		void *bios = sc->bios != NULL ? sc->bios : read_bios(sc, &size);
+
+		sx_xlock(&gt_lock);
+		if (bios == NULL || !xr_atom_open(&a, bios, size, &why))
+			not_set = ENXIO;
+		else
+			not_set = set_speed(sc, &a, speed);
+		if (not_set != 0)
+			device_printf(dev, "engine speed: %d MHz not set "
+			    "(error %d)\n", speed, not_set);
+		sx_xunlock(&gt_lock);
+		if (bios != sc->bios)
+			free(bios, M_DEVBUF);
+	}
 	/* Not for use yet: programs would find an engine that takes no
 	 * commands. (Known before anyone can open the device.) */
 	TUNABLE_INT_FETCH("hw.xdrm_radeon.programs", &programs);
@@ -836,6 +1011,11 @@ xr_attach(device_t dev)
 	    "gpu_clocks", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    xr_sysctl_gpu_clocks, "A",
 	    "How fast the card runs as it was left: engine clock, link");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_speed", CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    xr_sysctl_gpu_speed, "A",
+	    "The engine's speeds in the firmware's table; write one's MHz");
 	TUNABLE_INT_FETCH("hw.xdrm_radeon.gt", &gt);
 	if (gt > 0 && !sc->gt.on) {
 		sx_xlock(&gt_lock);

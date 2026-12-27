@@ -121,4 +121,81 @@ TEST(XrAtom, StaysInside) {
     }
 }
 
+// A power table as a Turks card has it: four states of three clock entries.
+void powerTable(Rom& r, unsigned clock_size = 16) {
+    const size_t pp = 0xa00, states = 40, clocks = 60;
+    r.w16(0x600 + 4 + 2 * XR_DATA_POWERPLAY, pp);
+    r.table(pp, 200, 5, 1);
+    r.b[pp + 5] = 4;                 // states
+    r.b[pp + 6] = 4;                 // bytes each: what it is, three clock entries
+    r.b[pp + 7] = static_cast<uint8_t>(clock_size);
+    r.w16(pp + 9, states);
+    r.w16(pp + 11, clocks);
+    const uint8_t which[4][3] = {{2, 2, 2}, {0, 1, 2}, {2, 2, 2}, {0, 0, 0}};
+    for (int i = 0; i < 4; i++)
+        for (int k = 0; k < 3; k++) r.b[pp + states + i * 4 + 1 + k] = which[i][k];
+    const unsigned entry[3][2] = {{10000, 900}, {39800, 1075}, {72500, 1100}};
+    for (int i = 0; i < 3; i++) {
+        const size_t c = pp + clocks + i * clock_size;
+        r.w16(c, entry[i][0] & 0xffff);
+        r.b[c + 2] = static_cast<uint8_t>(entry[i][0] >> 16);
+        r.w16(c + 6, entry[i][1]);
+    }
+}
+
+TEST(XrAtom, TheSpeedsOfThePowerTable) {
+    Rom r;
+    powerTable(r);
+    xr_atom a;
+    const char* why;
+    ASSERT_TRUE(r.open(&a, &why)) << why;
+    xr_speed sp[XR_SPEEDS];
+    ASSERT_EQ(3u, xr_atom_speeds(&a, sp, XR_SPEEDS));   // each once, the slowest first
+    EXPECT_EQ(10000u, sp[0].sclk);
+    EXPECT_EQ(900, sp[0].vddc);
+    EXPECT_EQ(39800u, sp[1].sclk);
+    EXPECT_EQ(1075, sp[1].vddc);
+    EXPECT_EQ(72500u, sp[2].sclk);
+    EXPECT_EQ(1100, sp[2].vddc);
+    EXPECT_EQ(2u, xr_atom_speeds(&a, sp, 2));           // no more than there is room for
+}
+
+TEST(XrAtom, SpeedsThatMakeNoSenseAreLeftOut) {
+    xr_speed sp[XR_SPEEDS];
+    xr_atom a;
+    const char* why;
+    {
+        Rom r;   // no power table at all
+        ASSERT_TRUE(r.open(&a, &why)) << why;
+        EXPECT_EQ(0u, xr_atom_speeds(&a, sp, XR_SPEEDS));
+    }
+    {
+        Rom r;   // a voltage that is a flag (0xff01), one too high, a clock too fast
+        powerTable(r);
+        r.w16(0xa00 + 60 + 6, 0xff01);
+        r.w16(0xa00 + 60 + 16 + 6, 1400);
+        r.w16(0xa00 + 60 + 32, 0xffff);
+        r.b[0xa00 + 60 + 32 + 2] = 0xff;
+        ASSERT_TRUE(r.open(&a, &why)) << why;
+        EXPECT_EQ(0u, xr_atom_speeds(&a, sp, XR_SPEEDS));
+    }
+    {
+        Rom r;   // entries said to be elsewhere than the table is
+        powerTable(r);
+        r.w16(0xa00 + 11, 0xfff0);
+        ASSERT_TRUE(r.open(&a, &why)) << why;
+        EXPECT_EQ(0u, xr_atom_speeds(&a, sp, XR_SPEEDS));
+        r.w16(0xa00 + 11, 60);
+        r.w16(0xa00 + 9, 0xfff0);
+        ASSERT_TRUE(r.open(&a, &why)) << why;
+        EXPECT_EQ(0u, xr_atom_speeds(&a, sp, XR_SPEEDS));
+    }
+    {
+        Rom r;   // entries too short to hold a voltage
+        powerTable(r, 6);
+        ASSERT_TRUE(r.open(&a, &why)) << why;
+        EXPECT_EQ(0u, xr_atom_speeds(&a, sp, XR_SPEEDS));
+    }
+}
+
 }  // namespace

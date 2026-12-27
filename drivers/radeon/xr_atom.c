@@ -126,3 +126,60 @@ xr_atom_open(struct xr_atom *a, const void *rom, size_t len, const char **why)
 		a->min_brightness = u8(a, (size_t)fw.at + 45);
 	return (true);
 }
+
+/*
+ * The power table (ATOM_PPLIB_POWERPLAYTABLE, as Linux 6.12's pptable.h has
+ * it): states, each naming a few of the clock entries; an entry starts with
+ * the engine's clock in three bytes, the memory's in three, and the core
+ * voltage in two.
+ */
+unsigned
+xr_atom_speeds(const struct xr_atom *a, struct xr_speed *out, unsigned max)
+{
+	struct xr_table pp;
+	struct xr_speed s, t;
+	size_t states, clocks, e, c;
+	unsigned n_states, state_size, clock_size, n = 0, i, k, j;
+
+	if (!xr_atom_data(a, XR_DATA_POWERPLAY, &pp) || pp.len < 15)
+		return (0);
+	n_states = u8(a, (size_t)pp.at + 5);
+	state_size = u8(a, (size_t)pp.at + 6);
+	clock_size = u8(a, (size_t)pp.at + 7);
+	states = u16(a, (size_t)pp.at + 9);
+	clocks = u16(a, (size_t)pp.at + 11);
+	if (state_size < 2 || clock_size < 8)
+		return (0);
+	for (i = 0; i < n_states; i++) {
+		e = states + (size_t)i * state_size;
+		if (e + state_size > pp.len)
+			break;
+		for (k = 1; k < state_size; k++) {
+			c = clocks + (size_t)u8(a, pp.at + e + k) * clock_size;
+			if (c + clock_size > pp.len)
+				continue;
+			c += pp.at;
+			s.sclk = u16(a, c) | (uint32_t)u8(a, c + 2) << 16;
+			s.vddc = u16(a, c + 6);
+			if (s.sclk < XR_SCLK_MIN || s.sclk > XR_SCLK_MAX ||
+			    s.vddc < XR_VDDC_MIN || s.vddc > XR_VDDC_MAX)
+				continue;
+			for (j = 0; j < n && out[j].sclk != s.sclk; j++)
+				;
+			if (j < n) {
+				if (s.vddc > out[j].vddc)
+					out[j].vddc = s.vddc;
+				continue;
+			}
+			if (n == max)
+				continue;
+			/* In its place, the slowest first. */
+			for (j = n++; j > 0 && out[j - 1].sclk > s.sclk; j--) {
+				t = out[j - 1];
+				out[j] = t;
+			}
+			out[j] = s;
+		}
+	}
+	return (n);
+}
