@@ -737,6 +737,49 @@ card_temp(struct xr_softc *sc)
 	return ((int)(t & 0xff) / 2);
 }
 
+/*
+ * The registers the firmware's SetMemoryClock reads on this kind of card (seen
+ * by running it on made-up ones), and the memory PLL's and the memory
+ * controller's sequencer's around them: "register value" a line, in hex.
+ * Only read, none of them through an index register; nothing is written.
+ */
+static const uint16_t mem_regs[] = {
+	0x0600, 0x0604, 0x0608, 0x060c, 0x061c, 0x0620, 0x0624, 0x0628,
+	0x062c, 0x0630, 0x0634, 0x0638, 0x063c, 0x0648, 0x064c, 0x0740,
+	0x0e50, 0x1734, 0x2000, 0x20ac, 0x2740, 0x2760, 0x2774, 0x2778,
+	0x27ac, 0x27cc, 0x2804, 0x2808, 0x2878, 0x2898, 0x289c, 0x28b4,
+	0x28b8, 0x28bc, 0x28c0, 0x28c8, 0x28e8, 0x2924, 0x2928, 0x292c,
+	0x2930, 0x2934, 0x293c, 0x2940, 0x2944, 0x2948, 0x294c, 0x2954,
+	0x2958, 0x295c, 0x297c, 0x29cc, 0x29d0, 0x29d4, 0x2a00, 0x2a04,
+	0x2a08, 0x2a0c, 0x2a10, 0x2a14, 0x2a18, 0x2a1c, 0x2a20, 0x2a24,
+	0x2a28, 0x2a2c, 0x2a30, 0x2a34, 0x2a38, 0x2a3c, 0x2a64, 0x2a68,
+	0x2aac, 0x2ad4, 0x2af0, 0x2b38, 0x5490,
+};
+
+static int
+xr_sysctl_gpu_mem_regs(SYSCTL_HANDLER_ARGS)
+{
+	struct xr_softc *sc = arg1;
+	const size_t size = nitems(mem_regs) * 14 + 1;
+	char *text;
+	size_t at = 0;
+	unsigned i;
+	int error;
+
+	text = malloc(size, M_DEVBUF, M_WAITOK | M_ZERO);
+	sx_xlock(&gt_lock);
+	for (i = 0; i < nitems(mem_regs) && at + 14 < size; i++) {
+		if ((rman_res_t)mem_regs[i] + 4 > rman_get_size(sc->regs))
+			continue;
+		at += snprintf(text + at, size - at, "%04x %08x\n", mem_regs[i],
+		    xr_rd(sc, mem_regs[i]));
+	}
+	sx_xunlock(&gt_lock);
+	error = sysctl_handle_string(oidp, text, at + 1, req);
+	free(text, M_DEVBUF);
+	return (error);
+}
+
 /* The PLL can't make every clock: 398 MHz comes out as 397.96. Within 1 % is
  * that speed. */
 static bool
@@ -1026,6 +1069,11 @@ xr_attach(device_t dev)
 	    "gpu_speed", CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    xr_sysctl_gpu_speed, "A",
 	    "The engine's speeds in the firmware's table; write one's MHz");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_mem_regs", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    xr_sysctl_gpu_mem_regs, "A",
+	    "The memory clock's and the memory controller's registers, read");
 	TUNABLE_INT_FETCH("hw.xdrm_radeon.gt", &gt);
 	if (gt > 0 && !sc->gt.on) {
 		sx_xlock(&gt_lock);
