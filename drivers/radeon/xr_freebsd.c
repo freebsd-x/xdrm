@@ -45,6 +45,7 @@
 #include "xr_gem.h"
 #include "xr_atom.h"
 #include "xr_exec.h"
+#include <sys/endian.h>
 #include "xr_readout.h"
 #include "xr_regs.h"
 
@@ -69,6 +70,8 @@ struct xr_softc {
 	void *map;			/* of vram, write-combining */
 	struct xdrm_device *dev;
 	void *bios;			/* a copy of the video BIOS */
+	char mem_said[240];		/* what loading the memory controller's
+					 * program came to; under gt_lock */
 	bool sleeps;
 	struct cdev *light;		/* /dev/backlight */
 	struct mtx far_lock;		/* the index and data registers */
@@ -780,6 +783,173 @@ xr_sysctl_gpu_mem_regs(SYSCTL_HANDLER_ARGS)
 	return (error);
 }
 
+/*
+ * The memory controller's program (GDDR5 memory needs one to run at more than
+ * its slowest; this iMac's firmware leaves the card without). As Linux's
+ * ni_mc_load_microcode() does it, and with its table for this kind of card
+ * (ni.c: Copyright 2010 Advanced Micro Devices, Inc., under the MIT licence).
+ * The program is the package's (gpu-firmware-radeon-kmod-turks), not ours.
+ * Only when asked (dev.drmn.N.gpu_mem_program=1), only with the 3D engine off,
+ * only if the memory is GDDR5 and no program runs.
+ */
+#define MC_SEQ_SUP_CNTL		0x28c8u		/* bit 0: runs */
+#define MC_SEQ_SUP_PGM		0x28ccu
+#define MC_IO_PAD_CNTL_D0	0x29d0u		/* bit 8: trained */
+#define MC_SEQ_MISC0		0x2a00u		/* bits 28-31: 5 is GDDR5 */
+#define MC_SEQ_IO_DEBUG_INDEX	0x2a44u
+#define MC_SEQ_IO_DEBUG_DATA	0x2a48u
+#define XR_MC_WORDS		6024
+
+static const uint32_t turks_io_mc_regs[][2] = {
+	{ 0x00000077, 0xff010100 },
+	{ 0x00000078, 0x00000000 },
+	{ 0x00000079, 0x00001434 },
+	{ 0x0000007a, 0xcc08ec08 },
+	{ 0x0000007b, 0x00040000 },
+	{ 0x0000007c, 0x000080c0 },
+	{ 0x0000007d, 0x09000000 },
+	{ 0x0000007e, 0x00210404 },
+	{ 0x00000081, 0x08a8e800 },
+	{ 0x00000082, 0x00030444 },
+	{ 0x00000083, 0x00000000 },
+	{ 0x00000085, 0x00000001 },
+	{ 0x00000086, 0x00000002 },
+	{ 0x00000087, 0x48490000 },
+	{ 0x00000088, 0x20244647 },
+	{ 0x00000089, 0x00000005 },
+	{ 0x0000008b, 0x66030000 },
+	{ 0x0000008c, 0x00006603 },
+	{ 0x0000008d, 0x00000100 },
+	{ 0x0000008f, 0x00001c0a },
+	{ 0x00000090, 0xff000001 },
+	{ 0x00000094, 0x00101101 },
+	{ 0x00000095, 0x00000fff },
+	{ 0x00000096, 0x00116fff },
+	{ 0x00000097, 0x60010000 },
+	{ 0x00000098, 0x10010000 },
+	{ 0x00000099, 0x00006000 },
+	{ 0x0000009a, 0x00001000 },
+	{ 0x0000009f, 0x00936a00 },
+};
+
+/* The sum of the first 4 MB of the card's memory as the processor sees it:
+ * where the screen's picture is. To see whether the memory kept it. */
+static uint32_t
+xr_vram_sum(struct xr_softc *sc)
+{
+	const uint32_t *p = sc->map;
+	size_t i, n = MIN((size_t)VRAM_MAPPED, (size_t)4 << 20) / 4;
+	uint32_t sum = 0;
+
+	if (p == NULL)
+		return (0);
+	for (i = 0; i < n; i++)
+		sum = sum * 31 + p[i];
+	return (sum);
+}
+
+static int
+xr_mem_program(struct xr_softc *sc, char *said, size_t size)
+{
+	const struct firmware *fw;
+	const uint8_t *w;
+	uint32_t before, after, misc, sup;
+	unsigned i, waited;
+
+	sx_assert(&gt_lock, SA_XLOCKED);
+	if (sc->gt.on) {
+		snprintf(said, size, "not done: the 3D engine is on");
+		return (EBUSY);
+	}
+	misc = xr_rd(sc, MC_SEQ_MISC0);
+	sup = xr_rd(sc, MC_SEQ_SUP_CNTL);
+	if ((misc >> 28) != 5) {
+		snprintf(said, size, "not done: the memory isn't GDDR5 "
+		    "(0x2a00 is 0x%08x)", misc);
+		return (ENODEV);
+	}
+	if ((sup & 1) != 0) {
+		snprintf(said, size, "not done: a program runs already "
+		    "(0x28c8 is 0x%08x)", sup);
+		return (0);
+	}
+	fw = firmware_get("radeon_TURKS_mc_bin");
+	if (fw == NULL || fw->datasize != XR_MC_WORDS * 4) {
+		snprintf(said, size, "not done: %s", fw == NULL ?
+		    "no radeon_TURKS_mc_bin (package gpu-firmware-radeon-"
+		    "kmod-turks)" : "radeon_TURKS_mc_bin isn't 24096 bytes");
+		if (fw != NULL)
+			firmware_put(fw, FIRMWARE_UNLOAD);
+		return (ENOENT);
+	}
+	before = xr_vram_sum(sc);
+	/* Stopped and made writable. */
+	xr_wr(sc, MC_SEQ_SUP_CNTL, 0x00000008);
+	xr_wr(sc, MC_SEQ_SUP_CNTL, 0x00000010);
+	for (i = 0; i < nitems(turks_io_mc_regs); i++) {
+		xr_wr(sc, MC_SEQ_IO_DEBUG_INDEX, turks_io_mc_regs[i][0]);
+		xr_wr(sc, MC_SEQ_IO_DEBUG_DATA, turks_io_mc_regs[i][1]);
+	}
+	w = fw->data;
+	for (i = 0; i < XR_MC_WORDS; i++, w += 4)
+		xr_wr(sc, MC_SEQ_SUP_PGM, be32dec(w));
+	/* Started. */
+	xr_wr(sc, MC_SEQ_SUP_CNTL, 0x00000008);
+	xr_wr(sc, MC_SEQ_SUP_CNTL, 0x00000004);
+	xr_wr(sc, MC_SEQ_SUP_CNTL, 0x00000001);
+	firmware_put(fw, FIRMWARE_UNLOAD);
+	/* Until the memory says it is trained; 100 ms at most, as Linux. */
+	for (waited = 0; waited < 100000; waited += 10) {
+		if ((xr_rd(sc, MC_IO_PAD_CNTL_D0) & (1u << 8)) != 0)
+			break;
+		DELAY(10);
+	}
+	pause("xrmc", hz / 10);
+	after = xr_vram_sum(sc);
+	sup = xr_rd(sc, MC_SEQ_SUP_CNTL);
+	snprintf(said, size, "loaded; %s (0x28c8 is 0x%08x); trained %s after "
+	    "%u us (0x29d0 is 0x%08x); the picture's memory reads %s",
+	    (sup & 1) != 0 ? "it runs" : "it does NOT run", sup,
+	    waited < 100000 ? "yes" : "NO", waited,
+	    xr_rd(sc, MC_IO_PAD_CNTL_D0),
+	    before == after ? "the same as before" : "DIFFERENT from before");
+	device_printf(sc->self, "memory controller program: %s\n", said);
+	return (0);
+}
+
+static int
+xr_sysctl_gpu_mem_program(SYSCTL_HANDLER_ARGS)
+{
+	struct xr_softc *sc = arg1;
+	int error, val = 0;
+
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL) {
+		if (error == 0 && req->oldptr != NULL)
+			return (0);
+		return (error);
+	}
+	if (val != 1)
+		return (EINVAL);
+	sx_xlock(&gt_lock);
+	error = xr_mem_program(sc, sc->mem_said, sizeof(sc->mem_said));
+	sx_xunlock(&gt_lock);
+	return (error);
+}
+
+static int
+xr_sysctl_gpu_mem_said(SYSCTL_HANDLER_ARGS)
+{
+	struct xr_softc *sc = arg1;
+	char line[sizeof(sc->mem_said)];
+
+	sx_xlock(&gt_lock);
+	strlcpy(line, sc->mem_said[0] != 0 ? sc->mem_said : "not asked",
+	    sizeof(line));
+	sx_xunlock(&gt_lock);
+	return (sysctl_handle_string(oidp, line, sizeof(line), req));
+}
+
 /* The PLL can't make every clock: 398 MHz comes out as 397.96. Within 1 % is
  * that speed. */
 static bool
@@ -1074,6 +1244,16 @@ xr_attach(device_t dev)
 	    "gpu_mem_regs", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    xr_sysctl_gpu_mem_regs, "A",
 	    "The memory clock's and the memory controller's registers, read");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_mem_program", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    xr_sysctl_gpu_mem_program, "I",
+	    "Write 1: the memory controller's program is loaded, if none runs");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_mem_said", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    xr_sysctl_gpu_mem_said, "A",
+	    "What loading the memory controller's program came to");
 	TUNABLE_INT_FETCH("hw.xdrm_radeon.gt", &gt);
 	if (gt > 0 && !sc->gt.on) {
 		sx_xlock(&gt_lock);
