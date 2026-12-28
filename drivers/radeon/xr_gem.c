@@ -300,6 +300,41 @@ gem_destroy(struct xdrm_device *dev)
 
 /* Those done let go of their buffers, and who waits for them goes on. With
  * the engine off for good, all are. */
+/* Where the commands still kept (the last jobs') name a place: as a buffer's or
+ * a target's address (the word itself), or as a texture's (in units of 256
+ * bytes). With the words around, to see as what. */
+static void
+named_in_commands(const struct gpu *gpu, const char *what, uint64_t at,
+    uint64_t size)
+{
+	unsigned i, k, hits = 0;
+
+	for (k = 0; k < JOBS && hits < 8; k++) {
+		const uint32_t *cw = gpu->commands + AT_JOB(k) / 4;
+
+		for (i = 0; i < gpu->slot_words[k] && hits < 8; i++) {
+			const uint64_t v = cw[i];
+			const bool plain = v >= at && v < at + size;
+			const bool tex = (v << 8) >= at && (v << 8) < at + size;
+
+			if (!plain && !tex)
+				continue;
+			hits++;
+			xdrm_log("radeon:   %s, in job %u's commands, word %u: "
+			    "0x%08x (%s); before it 0x%08x 0x%08x 0x%08x "
+			    "0x%08x, after 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x "
+			    "0x%08x\n", what, gpu->slot_seq[k], i, cw[i],
+			    plain ? "an address" : "a texture's",
+			    i >= 4 ? cw[i - 4] : 0, i >= 3 ? cw[i - 3] : 0,
+			    i >= 2 ? cw[i - 2] : 0, i >= 1 ? cw[i - 1] : 0,
+			    cw[i + 1], cw[i + 2], cw[i + 3], cw[i + 4],
+			    cw[i + 5], cw[i + 6]);
+		}
+	}
+	xdrm_log("radeon:   %s: named %u times in the kept commands%s\n", what,
+	    hits, hits >= 8 ? " (or more)" : "");
+}
+
 static void
 jobs_done(struct gpu *gpu)
 {
@@ -347,50 +382,22 @@ jobs_done(struct gpu *gpu)
 			uint64_t up = 0, up_size = 0;
 
 			if (xr_mem_above(&gpu->mem, (uint64_t)page << 12, &up,
-			    &up_size))
+			    &up_size)) {
 				xdrm_log("radeon:   the next placed above that "
 				    "page: 0x%jx, of 0x%jx bytes (%ju pages "
 				    "above)\n", (uintmax_t)up,
 				    (uintmax_t)up_size,
 				    (uintmax_t)((up >> 12) - page));
-		}
-		/* Do the commands still kept name that buffer's place? As a
-		 * buffer's or a target's address (the word itself), or as a
-		 * texture's (in units of 256 bytes). */
-		if (was_size != 0) {
-			unsigned k, hits = 0;
-
-			for (k = 0; k < JOBS && hits < 12; k++) {
-				const uint32_t *cw = gpu->commands +
-				    AT_JOB(k) / 4;
-
-				for (i = 0; i < gpu->slot_words[k] &&
-				    hits < 12; i++) {
-					const uint64_t v = cw[i];
-					const bool plain = v >= was &&
-					    v < was + was_size;
-					const bool tex = (v << 8) >= was &&
-					    (v << 8) < was + was_size;
-
-					if (!plain && !tex)
-						continue;
-					hits++;
-					xdrm_log("radeon:   job %u's commands, "
-					    "word %u: 0x%08x (%s); before it "
-					    "0x%08x 0x%08x 0x%08x, after 0x%08x "
-					    "0x%08x\n", gpu->slot_seq[k], i,
-					    cw[i], plain ? "an address there" :
-					    "a texture's there",
-					    i >= 3 ? cw[i - 3] : 0,
-					    i >= 2 ? cw[i - 2] : 0,
-					    i >= 1 ? cw[i - 1] : 0, cw[i + 1],
-					    cw[i + 2]);
-				}
+				/* What is it to the programs? */
+				if ((up >> 12) - page <= 2)
+					named_in_commands(gpu, "the one above",
+					    up, up_size);
 			}
-			xdrm_log("radeon:   %u places in the kept commands name"
-			    " that buffer's old place%s\n", hits,
-			    hits >= 12 ? " (or more)" : "");
 		}
+		/* Do the commands still kept name that buffer's place? */
+		if (was_size != 0)
+			named_in_commands(gpu, "the one let go", was,
+			    was_size);
 		for (i = 0; i < XR_WHOS && i < gpu->gone_n; i++) {
 			const struct whose *w = &gpu->gone[(gpu->gone_n - 1 -
 			    i) % XR_WHOS];
