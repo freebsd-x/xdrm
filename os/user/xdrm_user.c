@@ -471,6 +471,12 @@ xdrm_os_file_notify(struct xdrm_file *f)
 }
 
 void
+xdrm_whoami(char *name, size_t size)
+{
+	snprintf(name, size, "test:1");
+}
+
+void
 xdrm_log(const char *fmt, ...)
 {
 	va_list ap;

@@ -73,12 +73,24 @@ struct client {
 	unsigned hangs;
 };
 
+/* For the log, when the card is refused an access: whose the last jobs were,
+ * and whose the buffers let go last. */
+#define XR_WHO		24
+#define XR_WHOS		6
+struct whose {
+	uint64_t at, size;		/* a buffer's place on the card */
+	uint32_t seq;			/* a job's signal; the last when let go */
+	bool all;			/* a job: every resource was cleared before it */
+	char who[XR_WHO];
+};
+
 struct job {
 	STAILQ_ENTRY(job) link;
 	struct client *cl;		/* NULL: gone */
 	uint64_t number;
 	uint32_t seq;			/* its "done" signal */
 	uint32_t n;
+	char who[XR_WHO];		/* the program that gave it */
 	struct xdrm_gem *gems[];
 };
 
@@ -101,6 +113,8 @@ struct gpu {
 	 * is this program's own. */
 	struct client *last;
 	uint32_t last_freed;
+	struct whose jobs_by[XR_WHOS], gone[XR_WHOS];	/* rings */
+	unsigned jobs_n, gone_n;
 	unsigned last_resets;
 	unsigned resets_seen;		/* jobs_done()'s */
 	uint64_t first, end;		/* of video memory, for buffers */
@@ -114,6 +128,7 @@ struct buffer {
 	struct xr_buf b;
 	uint32_t domain;		/* asked for */
 	uint32_t uses[XR_CS_USES];	/* what jobs named it for; b.uses */
+	char who[XR_WHO];		/* the program that first used it */
 };
 _Static_assert(XR_CS_USES == XR_MEM_USES, "one list of uses");
 
@@ -149,6 +164,7 @@ part_of(struct xdrm_gem *g)
 	p->b.at_home = g->wc;		/* (the CPU's, by its kind) */
 	p->b.uses = p->uses;
 	p->domain = RADEON_GEM_DOMAIN_GTT;
+	xdrm_whoami(p->who, sizeof(p->who));
 	g->gpu_priv = p;
 	return (p);
 }
@@ -184,8 +200,17 @@ static void
 gem_free(struct xdrm_gem *g)
 {
 	struct buffer *p = g->gpu_priv;
+	struct gpu *gpu = gpu_of(g->dev);
+	struct whose *w;
 
-	xr_mem_forget(&gpu_of(g->dev)->mem, &p->b);
+	if (p->b.card.size != 0) {
+		w = &gpu->gone[gpu->gone_n++ % XR_WHOS];
+		w->at = p->b.card.at;
+		w->size = p->b.card.size;
+		w->seq = gpu->mem.gt->seq;
+		memcpy(w->who, p->who, sizeof(w->who));
+	}
+	xr_mem_forget(&gpu->mem, &p->b);
 	g->gpu_priv = NULL;
 	xdrm_free(p);
 }
@@ -306,6 +331,25 @@ jobs_done(struct gpu *gpu)
 			xdrm_log("radeon: that buffer had been named for: "
 			    "0x%x 0x%x 0x%x 0x%x\n", for_what[0], for_what[1],
 			    for_what[2], for_what[3]);
+		for (i = 0; i < XR_WHOS && i < gpu->jobs_n; i++) {
+			const struct whose *w = &gpu->jobs_by[(gpu->jobs_n -
+			    1 - i) % XR_WHOS];
+
+			xdrm_log("radeon:   job %u was %s's%s%s\n", w->seq,
+			    w->who, w->all ? ", after a full clean" : "",
+			    xr_gt_done(gt, w->seq) ? "" : " (not done yet)");
+		}
+		for (i = 0; i < XR_WHOS && i < gpu->gone_n; i++) {
+			const struct whose *w = &gpu->gone[(gpu->gone_n - 1 -
+			    i) % XR_WHOS];
+
+			xdrm_log("radeon:   let go: 0x%jx, of 0x%jx bytes, %s's"
+			    ", at job %u%s\n", (uintmax_t)w->at,
+			    (uintmax_t)w->size, w->who, w->seq,
+			    ((uint64_t)page << 12) >= w->at && ((uint64_t)page
+			    << 12) < w->at + w->size ? "  <- the page is in "
+			    "this one" : "");
+		}
 	}
 	/* It was reset: the job it hung at is the first not done then. (If
 	 * that was a move, nobody's.) */
@@ -544,6 +588,10 @@ job_run(struct gpu *gpu, struct client *cl, struct job *j,
 	j->seq = xr_gt_fence(m->gt);
 	j->number = ++gpu->dev->gpu_queued;
 	j->cl = cl;
+	xdrm_whoami(j->who, sizeof(j->who));
+	gpu->jobs_by[gpu->jobs_n % XR_WHOS].seq = j->seq;
+	gpu->jobs_by[gpu->jobs_n % XR_WHOS].all = all;
+	memcpy(gpu->jobs_by[gpu->jobs_n++ % XR_WHOS].who, j->who, sizeof(j->who));
 	gpu->last = cl;
 	gpu->last_freed = freed;
 	gpu->last_resets = m->gt->resets;

@@ -175,6 +175,8 @@ struct xdrm_file;
 void xdrm_os_file_notify(struct xdrm_file *f);
 
 void xdrm_log(const char *fmt, ...) __printflike(1, 2);
+/* The calling program, for the log: "name:pid". */
+void xdrm_whoami(char *name, size_t size);
 
 #ifdef __cplusplus
 }

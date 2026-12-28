@@ -236,6 +236,12 @@ xdrm_log(const char *fmt, ...)
 	va_end(ap);
 }
 
+void
+xdrm_whoami(char *name, size_t size)
+{
+	snprintf(name, size, "%s:%d", curproc->p_comm, (int)curproc->p_pid);
+}
+
 /* ── Timers ──────────────────────────────────────────────────────────── */
 
 struct xdrm_timer {
