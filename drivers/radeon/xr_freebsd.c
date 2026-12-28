@@ -1242,7 +1242,7 @@ xr_attach(device_t dev)
 	struct xr_gem_card card;
 	const char *why = NULL, *native;
 	uint64_t first, end;
-	int error, gt = 0, programs = 0, speed = 0, not_set = 0;
+	int error, gt = 0, programs = 0, speed = 0, not_set = 0, mem = 0;
 
 	if ((native = xdrm_native_driver()) != NULL) {
 		device_printf(dev, "%s is loaded: not attaching\n", native);
@@ -1324,6 +1324,31 @@ xr_attach(device_t dev)
 		if (not_set != 0)
 			device_printf(dev, "engine speed: %d MHz not set "
 			    "(error %d)\n", speed, not_set);
+		sx_xunlock(&gt_lock);
+		if (bios != sc->bios)
+			free(bios, M_DEVBUF);
+	}
+	/* hw.xdrm_radeon.mem=1: the memory's clock too, at the table's for
+	 * the engine's speed (see set_mem_speed()), the memory controller
+	 * given its program first if it has none. Before anything uses the
+	 * memory but the screen. Tried on one card only: not unless asked. */
+	TUNABLE_INT_FETCH("hw.xdrm_radeon.mem", &mem);
+	if (mem > 0 && not_set == 0) {
+		struct xr_atom a;
+		const char *why = NULL;
+		size_t size = 128 << 10;
+		void *bios = sc->bios != NULL ? sc->bios : read_bios(sc, &size);
+
+		sx_xlock(&gt_lock);
+		if (bios == NULL || !xr_atom_open(&a, bios, size, &why))
+			device_printf(dev, "memory clock: no video BIOS\n");
+		else if (xr_mem_program(sc, sc->mem_said,
+		    sizeof(sc->mem_said)) != 0)
+			device_printf(dev, "memory clock not set: %s\n",
+			    sc->mem_said);
+		else if (set_mem_speed(sc, &a) != 0)
+			device_printf(dev, "memory clock: NOT as asked: %s\n",
+			    sc->mem_said);
 		sx_xunlock(&gt_lock);
 		if (bios != sc->bios)
 			free(bios, M_DEVBUF);
