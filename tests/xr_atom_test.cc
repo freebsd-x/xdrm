@@ -139,6 +139,9 @@ void powerTable(Rom& r, unsigned clock_size = 16) {
         const size_t c = pp + clocks + i * clock_size;
         r.w16(c, entry[i][0] & 0xffff);
         r.b[c + 2] = static_cast<uint8_t>(entry[i][0] >> 16);
+        const unsigned mclk = i == 0 ? 14900 : 90000;   // the memory's, beside it
+        r.w16(c + 3, mclk & 0xffff);
+        r.b[c + 5] = static_cast<uint8_t>(mclk >> 16);
         r.w16(c + 6, entry[i][1]);
     }
 }
@@ -157,6 +160,9 @@ TEST(XrAtom, TheSpeedsOfThePowerTable) {
     EXPECT_EQ(1075, sp[1].vddc);
     EXPECT_EQ(72500u, sp[2].sclk);
     EXPECT_EQ(1100, sp[2].vddc);
+    EXPECT_EQ(14900u, sp[0].mclk);
+    EXPECT_EQ(90000u, sp[1].mclk);
+    EXPECT_EQ(90000u, sp[2].mclk);
     EXPECT_EQ(2u, xr_atom_speeds(&a, sp, 2));           // no more than there is room for
 }
 

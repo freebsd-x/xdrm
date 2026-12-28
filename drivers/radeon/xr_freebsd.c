@@ -832,17 +832,19 @@ static const uint32_t turks_io_mc_regs[][2] = {
 	{ 0x0000009f, 0x00936a00 },
 };
 
-/* The sum of the first 4 MB of the card's memory as the processor sees it:
- * where the screen's picture is. To see whether the memory kept it. */
+/* The sum of 4 MB of the card's memory as the processor sees it, 64 MB in:
+ * beyond the screen's picture, which the console changes as it prints. To see
+ * whether the memory kept what it held. */
 static uint32_t
 xr_vram_sum(struct xr_softc *sc)
 {
 	const uint32_t *p = sc->map;
-	size_t i, n = MIN((size_t)VRAM_MAPPED, (size_t)4 << 20) / 4;
+	size_t i, n = ((size_t)4 << 20) / 4;
 	uint32_t sum = 0;
 
 	if (p == NULL)
 		return (0);
+	p += ((size_t)64 << 20) / 4;
 	for (i = 0; i < n; i++)
 		sum = sum * 31 + p[i];
 	return (sum);
@@ -908,7 +910,7 @@ xr_mem_program(struct xr_softc *sc, char *said, size_t size)
 	after = xr_vram_sum(sc);
 	sup = xr_rd(sc, MC_SEQ_SUP_CNTL);
 	snprintf(said, size, "loaded; %s (0x28c8 is 0x%08x); trained %s after "
-	    "%u us (0x29d0 is 0x%08x); the picture's memory reads %s",
+	    "%u us (0x29d0 is 0x%08x); the memory reads %s",
 	    (sup & 1) != 0 ? "it runs" : "it does NOT run", sup,
 	    waited < 100000 ? "yes" : "NO", waited,
 	    xr_rd(sc, MC_IO_PAD_CNTL_D0),
@@ -1032,6 +1034,139 @@ set_speed(struct xr_softc *sc, const struct xr_atom *a, int mhz)
 	if (error == 0 && !same_speed(got, sp[i].sclk))
 		error = EIO;
 	free(x, M_DEVBUF);
+	return (error);
+}
+
+/*
+ * The card's memory written and read back: 1 MB of it, 72 MB in (beyond the
+ * screen's picture and what xr_vram_sum() reads), with two patterns; what it
+ * held is put back. How many words came back wrong.
+ */
+static unsigned
+xr_vram_test(struct xr_softc *sc)
+{
+	volatile uint32_t *p;
+	uint32_t *kept;
+	const size_t n = ((size_t)1 << 20) / 4;
+	size_t i;
+	unsigned wrong = 0, pass;
+
+	if (sc->map == NULL)
+		return (0);
+	p = (volatile uint32_t *)sc->map + ((size_t)72 << 20) / 4;
+	kept = malloc(n * 4, M_DEVBUF, M_WAITOK);
+	for (i = 0; i < n; i++)
+		kept[i] = p[i];
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < n; i++)
+			p[i] = (uint32_t)(i * 2654435761u) ^
+			    (pass != 0 ? 0xffffffffu : 0);
+		for (i = 0; i < n; i++)
+			if (p[i] != ((uint32_t)(i * 2654435761u) ^
+			    (pass != 0 ? 0xffffffffu : 0)))
+				wrong++;
+	}
+	for (i = 0; i < n; i++)
+		p[i] = kept[i];
+	free(kept, M_DEVBUF);
+	return (wrong);
+}
+
+/*
+ * The memory's clock, set to what the firmware's table has beside the speed
+ * the engine runs at now (on this iMac 149 MHz with 100, 900 MHz with 398 and
+ * 725), by the video BIOS's own SetMemoryClock, as Linux does without its
+ * power management: the engine's speed and voltage are set first, going up
+ * and going down, then this. Only with the 3D engine off and the memory
+ * controller's program running. What it came to is left in sc->mem_said.
+ */
+static int
+set_mem_speed(struct xr_softc *sc, const struct xr_atom *a)
+{
+	struct xr_speed sp[XR_SPEEDS];
+	struct xr_table t;
+	struct xr_exec *x;
+	uint32_t p[8], now, before, after;
+	unsigned n, i, wrong;
+	bool ok;
+
+	sx_assert(&gt_lock, SA_XLOCKED);
+	if (sc->gt.on || (sc->dev != NULL && sc->dev->gpu != NULL)) {
+		snprintf(sc->mem_said, sizeof(sc->mem_said),
+		    "clock not set: the 3D engine is on");
+		return (EBUSY);
+	}
+	if ((xr_rd(sc, MC_SEQ_SUP_CNTL) & 1) == 0) {
+		snprintf(sc->mem_said, sizeof(sc->mem_said), "clock not set: "
+		    "the memory controller has no program (gpu_mem_program)");
+		return (ENXIO);
+	}
+	if (!xr_atom_command(a, XR_CMD_SET_MEMORY_CLOCK, &t) || t.major != 1 ||
+	    t.minor != 1) {
+		snprintf(sc->mem_said, sizeof(sc->mem_said), "clock not set: "
+		    "the video BIOS has no way we know of setting it");
+		return (EOPNOTSUPP);
+	}
+	now = engine_clock(sc, a->ref_clock);
+	n = xr_atom_speeds(a, sp, XR_SPEEDS);
+	for (i = 0; i < n && !same_speed(now, sp[i].sclk); i++)
+		;
+	if (i == n || sp[i].mclk < 10000 || sp[i].mclk > 100000) {
+		snprintf(sc->mem_said, sizeof(sc->mem_said), "clock not set: "
+		    "the table has none for the engine's %u.%02u MHz",
+		    now / 100, now % 100);
+		return (EINVAL);
+	}
+	x = malloc(sizeof(*x) + XR_SCRATCH * sizeof(uint32_t), M_DEVBUF,
+	    M_WAITOK | M_ZERO);
+	x->atom = a;
+	x->arg = sc;
+	x->rd = xr_rd;
+	x->wr = xr_wr;
+	x->delay_us = xr_delay;
+	x->scratch = (uint32_t *)(x + 1);
+	before = xr_vram_sum(sc);
+	memset(p, 0, sizeof(p));
+	p[0] = sp[i].mclk;		/* 10 kHz */
+	ok = xr_exec(x, XR_CMD_SET_MEMORY_CLOCK, p, 8);
+	xr_delay(sc, 20000);
+	after = xr_vram_sum(sc);
+	wrong = xr_vram_test(sc);
+	snprintf(sc->mem_said, sizeof(sc->mem_said), "memory clock %u.%02u "
+	    "MHz (engine at %u.%02u): the video BIOS %s%s; what the memory "
+	    "held reads %s; written and read back, %u of 524288 words wrong",
+	    sp[i].mclk / 100, sp[i].mclk % 100, now / 100, now % 100,
+	    ok ? "did it" : "STOPPED: ", ok ? "" : x->why,
+	    before == after ? "the same" : "DIFFERENT", wrong);
+	device_printf(sc->self, "%s\n", sc->mem_said);
+	free(x, M_DEVBUF);
+	return (ok && wrong == 0 ? 0 : EIO);
+}
+
+static int
+xr_sysctl_gpu_mem_speed(SYSCTL_HANDLER_ARGS)
+{
+	struct xr_softc *sc = arg1;
+	struct xr_atom a;
+	const char *why;
+	size_t size = 128 << 10;
+	void *bios;
+	int error, val = 0;
+
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val != 1)
+		return (EINVAL);
+	sx_xlock(&gt_lock);
+	bios = sc->bios != NULL ? sc->bios : read_bios(sc, &size);
+	if (bios == NULL || !xr_atom_open(&a, bios, size, &why))
+		error = ENXIO;
+	else
+		error = set_mem_speed(sc, &a);
+	if (bios != sc->bios)
+		free(bios, M_DEVBUF);
+	sx_xunlock(&gt_lock);
 	return (error);
 }
 
@@ -1249,6 +1384,12 @@ xr_attach(device_t dev)
 	    "gpu_mem_program", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    xr_sysctl_gpu_mem_program, "I",
 	    "Write 1: the memory controller's program is loaded, if none runs");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_mem_speed", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    xr_sysctl_gpu_mem_speed, "I",
+	    "Write 1: the memory's clock is set to the table's for the "
+	    "engine's speed");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_mem_said", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,

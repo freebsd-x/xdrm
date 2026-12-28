@@ -25,6 +25,7 @@ extern "C" {
 #define XR_CMD_LVTMA_OUTPUT	51	/* LVTMAOutputControl */
 #define XR_CMD_DIG1_TRANSMITTER	76	/* DIG1TransmitterControl */
 #define XR_CMD_SET_ENGINE_CLOCK	10	/* SetEngineClock */
+#define XR_CMD_SET_MEMORY_CLOCK	11	/* SetMemoryClock */
 #define XR_CMD_SET_VOLTAGE	67	/* SetVoltage */
 /* and in that of data tables */
 #define XR_DATA_FIRMWARE	4
@@ -59,6 +60,7 @@ struct xr_table {
 struct xr_speed {
 	uint32_t sclk;			/* 10 kHz */
 	uint16_t vddc;			/* mV */
+	uint32_t mclk;			/* the memory's with it, 10 kHz */
 };
 #define XR_SPEEDS	8
 /* Sane for these cards: what is outside is not offered. */

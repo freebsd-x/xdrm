@@ -161,6 +161,7 @@ xr_atom_speeds(const struct xr_atom *a, struct xr_speed *out, unsigned max)
 			c += pp.at;
 			s.sclk = u16(a, c) | (uint32_t)u8(a, c + 2) << 16;
 			s.vddc = u16(a, c + 6);
+			s.mclk = u16(a, c + 3) | (uint32_t)u8(a, c + 5) << 16;
 			if (s.sclk < XR_SCLK_MIN || s.sclk > XR_SCLK_MAX ||
 			    s.vddc < XR_VDDC_MIN || s.vddc > XR_VDDC_MAX)
 				continue;
@@ -169,6 +170,8 @@ xr_atom_speeds(const struct xr_atom *a, struct xr_speed *out, unsigned max)
 			if (j < n) {
 				if (s.vddc > out[j].vddc)
 					out[j].vddc = s.vddc;
+				if (s.mclk > out[j].mclk)
+					out[j].mclk = s.mclk;
 				continue;
 			}
 			if (n == max)
