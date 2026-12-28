@@ -850,13 +850,91 @@ xr_vram_sum(struct xr_softc *sc)
 	return (sum);
 }
 
+/*
+ * The display kept from reading the card's memory while that memory is
+ * retrained or its clock changes. Nothing here sets a mode afterwards (the
+ * firmware's stays), so a display that lost its place in the picture then
+ * (seen on the iMac: the picture 640 pixels to the right, wrapped around,
+ * with every register as it should be) keeps it lost until the next boot.
+ * As the start of Linux's evergreen_mc_stop() and the end of its
+ * evergreen_mc_resume(): the read requests are turned off in the vertical
+ * blank, and on again, with a frame waited after each. The timing goes on
+ * all the while, so the panel stays in step; it shows black for a moment.
+ */
+#define XR_CRTC_STATUS_REG(c)	(0x6e8cu + XR_CRTC_OFF(c))	/* bit 0: in vblank */
+#define XR_CRTC_UPDATE_LOCK(c)	(0x6ed4u + XR_CRTC_OFF(c))
+#define XR_CRTC_ON		(1u << 0)
+#define XR_CRTC_NO_READS	(1u << 24)
+
+/* A whole frame, or 50 ms if the counter stands still. */
+static void
+xr_display_frame(struct xr_softc *sc, unsigned c)
+{
+	uint32_t was = xr_rd(sc, XR_CRTC_FRAMES(c));
+	unsigned i;
+
+	for (i = 0; i < 5000 && xr_rd(sc, XR_CRTC_FRAMES(c)) == was; i++)
+		DELAY(10);
+}
+
+/* To the start of the next vertical blank; 50 ms at most. */
+static void
+xr_display_vblank(struct xr_softc *sc, unsigned c)
+{
+	unsigned i;
+
+	for (i = 0; i < 2500 && (xr_rd(sc, XR_CRTC_STATUS_REG(c)) & 1) != 0; i++)
+		DELAY(10);
+	for (i = 0; i < 2500 && (xr_rd(sc, XR_CRTC_STATUS_REG(c)) & 1) == 0; i++)
+		DELAY(10);
+}
+
+/* Which displays were reading: a bit each, for xr_display_reads(). */
+static unsigned
+xr_display_quiet(struct xr_softc *sc)
+{
+	uint32_t v;
+	unsigned c, were = 0;
+
+	for (c = 0; c < XR_CRTCS; c++) {
+		v = xr_rd(sc, XR_CRTC_CONTROL(c));
+		if (v == 0xffffffffu || (v & XR_CRTC_ON) == 0 ||
+		    (v & XR_CRTC_NO_READS) != 0)
+			continue;
+		xr_display_vblank(sc, c);
+		xr_wr(sc, XR_CRTC_UPDATE_LOCK(c), 1);
+		xr_wr(sc, XR_CRTC_CONTROL(c), v | XR_CRTC_NO_READS);
+		xr_wr(sc, XR_CRTC_UPDATE_LOCK(c), 0);
+		xr_display_frame(sc, c);
+		were |= 1u << c;
+	}
+	return (were);
+}
+
+static void
+xr_display_reads(struct xr_softc *sc, unsigned were)
+{
+	unsigned c;
+
+	for (c = 0; c < XR_CRTCS; c++) {
+		if ((were & 1u << c) == 0)
+			continue;
+		xr_display_vblank(sc, c);
+		xr_wr(sc, XR_CRTC_UPDATE_LOCK(c), 1);
+		xr_wr(sc, XR_CRTC_CONTROL(c),
+		    xr_rd(sc, XR_CRTC_CONTROL(c)) & ~XR_CRTC_NO_READS);
+		xr_wr(sc, XR_CRTC_UPDATE_LOCK(c), 0);
+		xr_display_frame(sc, c);
+	}
+}
+
 static int
 xr_mem_program(struct xr_softc *sc, char *said, size_t size)
 {
 	const struct firmware *fw;
 	const uint8_t *w;
 	uint32_t before, after, misc, sup;
-	unsigned i, waited;
+	unsigned i, waited, reading;
 
 	sx_assert(&gt_lock, SA_XLOCKED);
 	if (sc->gt.on) {
@@ -885,6 +963,7 @@ xr_mem_program(struct xr_softc *sc, char *said, size_t size)
 		return (ENOENT);
 	}
 	before = xr_vram_sum(sc);
+	reading = xr_display_quiet(sc);
 	/* Stopped and made writable. */
 	xr_wr(sc, MC_SEQ_SUP_CNTL, 0x00000008);
 	xr_wr(sc, MC_SEQ_SUP_CNTL, 0x00000010);
@@ -907,6 +986,7 @@ xr_mem_program(struct xr_softc *sc, char *said, size_t size)
 		DELAY(10);
 	}
 	pause("xrmc", hz / 10);
+	xr_display_reads(sc, reading);
 	after = xr_vram_sum(sc);
 	sup = xr_rd(sc, MC_SEQ_SUP_CNTL);
 	snprintf(said, size, "loaded; %s (0x28c8 is 0x%08x); trained %s after "
@@ -1087,7 +1167,7 @@ set_mem_speed(struct xr_softc *sc, const struct xr_atom *a)
 	struct xr_table t;
 	struct xr_exec *x;
 	uint32_t p[8], now, before, after;
-	unsigned n, i, wrong;
+	unsigned n, i, wrong, reading;
 	bool ok;
 
 	sx_assert(&gt_lock, SA_XLOCKED);
@@ -1128,8 +1208,10 @@ set_mem_speed(struct xr_softc *sc, const struct xr_atom *a)
 	before = xr_vram_sum(sc);
 	memset(p, 0, sizeof(p));
 	p[0] = sp[i].mclk;		/* 10 kHz */
+	reading = xr_display_quiet(sc);
 	ok = xr_exec(x, XR_CMD_SET_MEMORY_CLOCK, p, 8);
 	xr_delay(sc, 20000);
+	xr_display_reads(sc, reading);
 	after = xr_vram_sum(sc);
 	wrong = xr_vram_test(sc);
 	snprintf(sc->mem_said, sizeof(sc->mem_said), "memory clock %u.%02u "
@@ -1168,6 +1250,30 @@ xr_sysctl_gpu_mem_speed(SYSCTL_HANDLER_ARGS)
 		free(bios, M_DEVBUF);
 	sx_xunlock(&gt_lock);
 	return (error);
+}
+
+/* Written 1: the display stops reading the memory for a frame and starts
+ * again, which puts a picture that lost its place back (if it does: a try). */
+static int
+xr_sysctl_display_again(SYSCTL_HANDLER_ARGS)
+{
+	struct xr_softc *sc = arg1;
+	unsigned reading;
+	int error, val = 0;
+
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val != 1)
+		return (EINVAL);
+	sx_xlock(&gt_lock);
+	reading = xr_display_quiet(sc);
+	pause("xrdsp", hz / 10);
+	xr_display_reads(sc, reading);
+	sx_xunlock(&gt_lock);
+	device_printf(sc->self, "the display read anew (displays 0x%x)\n",
+	    reading);
+	return (0);
 }
 
 /* Read: the table's speeds, the one the engine runs at, and how warm the
@@ -1428,6 +1534,11 @@ xr_attach(device_t dev)
 	    "gpu_mem_said", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    xr_sysctl_gpu_mem_said, "A",
 	    "What loading the memory controller's program came to");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "display_again", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    xr_sysctl_display_again, "I",
+	    "Write 1: the display stops reading the memory and starts again");
 	TUNABLE_INT_FETCH("hw.xdrm_radeon.gt", &gt);
 	if (gt > 0 && !sc->gt.on) {
 		sx_xlock(&gt_lock);
