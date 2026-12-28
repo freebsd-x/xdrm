@@ -343,6 +343,17 @@ jobs_done(struct gpu *gpu)
 			    w->who, w->all ? ", after a full clean" : "",
 			    xr_gt_done(gt, w->seq) ? "" : " (not done yet)");
 		}
+		{
+			uint64_t up = 0, up_size = 0;
+
+			if (xr_mem_above(&gpu->mem, (uint64_t)page << 12, &up,
+			    &up_size))
+				xdrm_log("radeon:   the next placed above that "
+				    "page: 0x%jx, of 0x%jx bytes (%ju pages "
+				    "above)\n", (uintmax_t)up,
+				    (uintmax_t)up_size,
+				    (uintmax_t)((up >> 12) - page));
+		}
 		/* Do the commands still kept name that buffer's place? As a
 		 * buffer's or a target's address (the word itself), or as a
 		 * texture's (in units of 256 bytes). */

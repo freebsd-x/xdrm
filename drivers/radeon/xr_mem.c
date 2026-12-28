@@ -47,6 +47,23 @@ xr_mem_near(const struct xr_mem *m, uint64_t addr, uint64_t *at,
 	return (true);
 }
 
+/* The first placed above an address. */
+bool
+xr_mem_above(const struct xr_mem *m, uint64_t addr, uint64_t *at,
+    uint64_t *size)
+{
+	const struct xr_run *r, *found = NULL;
+
+	TAILQ_FOREACH(r, &m->table.runs, link)
+		if (r->at > addr && (found == NULL || r->at < found->at))
+			found = r;
+	if (found == NULL)
+		return (false);
+	*at = found->at;
+	*size = found->size;
+	return (true);
+}
+
 bool
 xr_mem_was(const struct xr_mem *m, uint64_t addr, uint64_t *at,
     uint64_t *size, uint32_t *seq)

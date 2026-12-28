@@ -87,6 +87,8 @@ void xr_mem_init(struct xr_mem *m, struct xr_gt *gt, uint64_t first,
  * at or before it. False if there is neither. */
 bool xr_mem_near(const struct xr_mem *m, uint64_t addr, uint64_t *at,
     uint64_t *size);
+bool xr_mem_above(const struct xr_mem *m, uint64_t addr, uint64_t *at,
+    uint64_t *size);
 /* And the run last given back that it was in, with the last job given
  * then. */
 /* What the buffer xr_mem_was() tells of had in its `uses` when it was let go
