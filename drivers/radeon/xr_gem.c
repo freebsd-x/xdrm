@@ -114,6 +114,7 @@ struct gpu {
 	struct client *last;
 	uint32_t last_freed;
 	struct whose jobs_by[XR_WHOS], gone[XR_WHOS];	/* rings */
+	uint32_t slot_seq[JOBS], slot_words[JOBS];	/* the jobs' commands kept */
 	unsigned jobs_n, gone_n;
 	unsigned last_resets;
 	unsigned resets_seen;		/* jobs_done()'s */
@@ -203,10 +204,13 @@ gem_free(struct xdrm_gem *g)
 	struct gpu *gpu = gpu_of(g->dev);
 	struct whose *w;
 
-	if (p->b.card.size != 0) {
+	if (p->b.card.size != 0 || p->b.home.size != 0) {
+		const struct xr_run *run = p->b.card.size != 0 ? &p->b.card :
+		    &p->b.home;
+
 		w = &gpu->gone[gpu->gone_n++ % XR_WHOS];
-		w->at = p->b.card.at;
-		w->size = p->b.card.size;
+		w->at = run->at;
+		w->size = run->size;
 		w->seq = gpu->mem.gt->seq;
 		memcpy(w->who, p->who, sizeof(w->who));
 	}
@@ -338,6 +342,43 @@ jobs_done(struct gpu *gpu)
 			xdrm_log("radeon:   job %u was %s's%s%s\n", w->seq,
 			    w->who, w->all ? ", after a full clean" : "",
 			    xr_gt_done(gt, w->seq) ? "" : " (not done yet)");
+		}
+		/* Do the commands still kept name that buffer's place? As a
+		 * buffer's or a target's address (the word itself), or as a
+		 * texture's (in units of 256 bytes). */
+		if (was_size != 0) {
+			unsigned k, hits = 0;
+
+			for (k = 0; k < JOBS && hits < 12; k++) {
+				const uint32_t *cw = gpu->commands +
+				    AT_JOB(k) / 4;
+
+				for (i = 0; i < gpu->slot_words[k] &&
+				    hits < 12; i++) {
+					const uint64_t v = cw[i];
+					const bool plain = v >= was &&
+					    v < was + was_size;
+					const bool tex = (v << 8) >= was &&
+					    (v << 8) < was + was_size;
+
+					if (!plain && !tex)
+						continue;
+					hits++;
+					xdrm_log("radeon:   job %u's commands, "
+					    "word %u: 0x%08x (%s); before it "
+					    "0x%08x 0x%08x 0x%08x, after 0x%08x "
+					    "0x%08x\n", gpu->slot_seq[k], i,
+					    cw[i], plain ? "an address there" :
+					    "a texture's there",
+					    i >= 3 ? cw[i - 3] : 0,
+					    i >= 2 ? cw[i - 2] : 0,
+					    i >= 1 ? cw[i - 1] : 0, cw[i + 1],
+					    cw[i + 2]);
+				}
+			}
+			xdrm_log("radeon:   %u places in the kept commands name"
+			    " that buffer's old place%s\n", hits,
+			    hits >= 12 ? " (or more)" : "");
 		}
 		for (i = 0; i < XR_WHOS && i < gpu->gone_n; i++) {
 			const struct whose *w = &gpu->gone[(gpu->gone_n - 1 -
@@ -590,6 +631,8 @@ job_run(struct gpu *gpu, struct client *cl, struct job *j,
 	j->cl = cl;
 	xdrm_whoami(j->who, sizeof(j->who));
 	gpu->jobs_by[gpu->jobs_n % XR_WHOS].seq = j->seq;
+	gpu->slot_seq[slot / AT_JOB(1)] = j->seq;
+	gpu->slot_words[slot / AT_JOB(1)] = words;
 	gpu->jobs_by[gpu->jobs_n % XR_WHOS].all = all;
 	memcpy(gpu->jobs_by[gpu->jobs_n++ % XR_WHOS].who, j->who, sizeof(j->who));
 	gpu->last = cl;
