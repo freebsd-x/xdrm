@@ -1340,6 +1340,63 @@ xr_free(struct xr_softc *sc)
 	mtx_destroy(&sc->far_lock);
 }
 
+/* The engine and the memory at the speeds asked for: as the driver starts,
+ * and again after a sleep, which leaves the card at the firmware's. */
+static void
+xr_speeds(struct xr_softc *sc)
+{
+	device_t dev = sc->self;
+	int speed = 0, not_set = 0, mem = 0;
+
+	/* hw.xdrm_radeon.speed: the engine at that one of its table's
+	 * speeds (MHz) from here on, before anything uses it. Untried on most
+	 * cards: nothing is changed unless it is asked for. */
+	TUNABLE_INT_FETCH("hw.xdrm_radeon.speed", &speed);
+	if (speed > 0) {
+		struct xr_atom a;
+		const char *why = NULL;
+		size_t size = 128 << 10;
+		void *bios = sc->bios != NULL ? sc->bios : read_bios(sc, &size);
+
+		sx_xlock(&gt_lock);
+		if (bios == NULL || !xr_atom_open(&a, bios, size, &why))
+			not_set = ENXIO;
+		else
+			not_set = set_speed(sc, &a, speed);
+		if (not_set != 0)
+			device_printf(dev, "engine speed: %d MHz not set "
+			    "(error %d)\n", speed, not_set);
+		sx_xunlock(&gt_lock);
+		if (bios != sc->bios)
+			free(bios, M_DEVBUF);
+	}
+	/* hw.xdrm_radeon.mem=1: the memory's clock too, at the table's for
+	 * the engine's speed (see set_mem_speed()), the memory controller
+	 * given its program first if it has none. Before anything uses the
+	 * memory but the screen. Tried on one card only: not unless asked. */
+	TUNABLE_INT_FETCH("hw.xdrm_radeon.mem", &mem);
+	if (mem > 0 && not_set == 0) {
+		struct xr_atom a;
+		const char *why = NULL;
+		size_t size = 128 << 10;
+		void *bios = sc->bios != NULL ? sc->bios : read_bios(sc, &size);
+
+		sx_xlock(&gt_lock);
+		if (bios == NULL || !xr_atom_open(&a, bios, size, &why))
+			device_printf(dev, "memory clock: no video BIOS\n");
+		else if (xr_mem_program(sc, sc->mem_said,
+		    sizeof(sc->mem_said)) != 0)
+			device_printf(dev, "memory clock not set: %s\n",
+			    sc->mem_said);
+		else if (set_mem_speed(sc, &a) != 0)
+			device_printf(dev, "memory clock: NOT as asked: %s\n",
+			    sc->mem_said);
+		sx_xunlock(&gt_lock);
+		if (bios != sc->bios)
+			free(bios, M_DEVBUF);
+	}
+}
+
 static int
 xr_attach(device_t dev)
 {
@@ -1348,7 +1405,7 @@ xr_attach(device_t dev)
 	struct xr_gem_card card;
 	const char *why = NULL, *native;
 	uint64_t first, end;
-	int error, gt = 0, programs = 0, speed = 0, not_set = 0, mem = 0;
+	int error, gt = 0, programs = 0;
 	int compute = 0;
 
 	if ((native = xdrm_native_driver()) != NULL) {
@@ -1413,53 +1470,7 @@ xr_attach(device_t dev)
 	snprintf(sc->dev->busid, sizeof(sc->dev->busid), "pci:%04x:%02x:%02x.%u",
 	    pci_get_domain(dev), pci_get_bus(dev), pci_get_slot(dev),
 	    pci_get_function(dev));
-	/* hw.xdrm_radeon.speed: the engine at that one of its table's
-	 * speeds (MHz) from here on, before anything uses it. Untried on most
-	 * cards: nothing is changed unless it is asked for. */
-	TUNABLE_INT_FETCH("hw.xdrm_radeon.speed", &speed);
-	if (speed > 0) {
-		struct xr_atom a;
-		const char *why = NULL;
-		size_t size = 128 << 10;
-		void *bios = sc->bios != NULL ? sc->bios : read_bios(sc, &size);
-
-		sx_xlock(&gt_lock);
-		if (bios == NULL || !xr_atom_open(&a, bios, size, &why))
-			not_set = ENXIO;
-		else
-			not_set = set_speed(sc, &a, speed);
-		if (not_set != 0)
-			device_printf(dev, "engine speed: %d MHz not set "
-			    "(error %d)\n", speed, not_set);
-		sx_xunlock(&gt_lock);
-		if (bios != sc->bios)
-			free(bios, M_DEVBUF);
-	}
-	/* hw.xdrm_radeon.mem=1: the memory's clock too, at the table's for
-	 * the engine's speed (see set_mem_speed()), the memory controller
-	 * given its program first if it has none. Before anything uses the
-	 * memory but the screen. Tried on one card only: not unless asked. */
-	TUNABLE_INT_FETCH("hw.xdrm_radeon.mem", &mem);
-	if (mem > 0 && not_set == 0) {
-		struct xr_atom a;
-		const char *why = NULL;
-		size_t size = 128 << 10;
-		void *bios = sc->bios != NULL ? sc->bios : read_bios(sc, &size);
-
-		sx_xlock(&gt_lock);
-		if (bios == NULL || !xr_atom_open(&a, bios, size, &why))
-			device_printf(dev, "memory clock: no video BIOS\n");
-		else if (xr_mem_program(sc, sc->mem_said,
-		    sizeof(sc->mem_said)) != 0)
-			device_printf(dev, "memory clock not set: %s\n",
-			    sc->mem_said);
-		else if (set_mem_speed(sc, &a) != 0)
-			device_printf(dev, "memory clock: NOT as asked: %s\n",
-			    sc->mem_said);
-		sx_xunlock(&gt_lock);
-		if (bios != sc->bios)
-			free(bios, M_DEVBUF);
-	}
+	xr_speeds(sc);
 	/* Not for use yet: programs would find an engine that takes no
 	 * commands. (Known before anyone can open the device.) */
 	/* hw.xdrm_radeon.compute=1: programs' compute is let through. To try
@@ -1613,7 +1624,10 @@ xr_resume(device_t dev)
 	/* (The log says why; the rest of the machine goes on.) */
 	if (sc->dev == NULL)
 		return (0);
-	(void)xr_display_resume(sc->dev);
+	/* The firmware's speeds again, if the screen came back: with the faster
+	 * ones the display is kept from reading meanwhile, as at the start. */
+	if (xr_display_resume(sc->dev) == 0)
+		xr_speeds(sc);
 	sx_xlock(&gt_lock);
 	if (sc->gt_slept && xr_gt_on(sc) == 0)
 		xr_gem_resume(sc->dev);
