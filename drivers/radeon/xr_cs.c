@@ -226,6 +226,8 @@ struct reader {
 	const struct xr_cs_card *card;
 	struct xr_cs_why *why;
 	uint32_t use;		/* what the buffer named next is for */
+	uint32_t op;		/* the command being read */
+	bool compute;		/* it is for the compute context */
 
 	struct target cb[12];
 	uint32_t target_mask;
@@ -251,6 +253,7 @@ no(struct reader *r, uint32_t word, const char *what)
 {
 
 	r->why->what = what;
+	r->why->op = r->op;
 	r->why->word = word;
 	r->why->value = word < r->count ? r->w[word] : 0;
 	return (false);
@@ -1010,8 +1013,16 @@ packet(struct reader *r, uint32_t op, uint32_t i, uint32_t n)
 	case NOP:
 		return (true);
 	case CLEAR_STATE:
-		/* (It would bring back pictures nobody has looked at. Linux
-		 * lets it through; Mesa 24.1 uses it on later cards only.) */
+		/* For drawing it is refused: it would bring back state nobody
+		 * has looked at (Linux lets it through; Mesa 24.1 uses it on
+		 * later cards only). For compute, where compute is let
+		 * through, it is how a program begins (Terakan): the compute
+		 * context is then as the kernel's own preamble had it. */
+		if (r->compute) {
+			WORDS(1);
+			return (w[0] == 0 ||
+			    no(r, i, "a command programs may not give"));
+		}
 		return (no(r, i, "a command programs may not give"));
 	case CONTEXT_CONTROL:
 		WORDS(2);
@@ -1226,6 +1237,11 @@ xr_cs_check(uint32_t *words, uint32_t count, const struct xr_cs_buf *bufs,
 		if (n >= count - i)
 			return (no(&r, i, "a command that doesn't end"));
 		r.next = i + 1 + n;
+		r.op = BITS(words[i], 8, 8);
+		r.compute = (words[i] & 2) != 0;
+		if ((r.compute || r.op == DISPATCH_DIRECT ||
+		    r.op == DISPATCH_INDIRECT) && !card->compute)
+			return (no(&r, i, "compute, which is not let through"));
 		if (!packet(&r, BITS(words[i], 8, 8), i + 1, n))
 			return (false);
 	}

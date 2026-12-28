@@ -341,6 +341,23 @@ TEST(XrCs, Copies) {
     Cs h; h.p(0x41, {7, 2u << 29, 0, 0, 4096}, {kSmall}); PASSES(h);
 }
 
+TEST(XrCs, ComputeOnlyWhereItIsLetThrough) {
+    constexpr xr_cs_card kCompute = {4, 256, 2, true};
+    // A context cleared, for drawing: never.
+    { Cs i; i.p(0x12, {0}); REFUSED(i, "a command programs may not give"); EXPECT_EQ(i.why.op, 0x12u); }
+    { Cs i; i.p(0x12, {0}); EXPECT_FALSE(i.check(kCompute)); EXPECT_STREQ(i.why.what, "a command programs may not give"); }
+    // For compute (bit 1 of the header): as Terakan begins, where compute is let through.
+    { Cs i; i.p(0x12, {0}); i.w[0] |= 2; REFUSED(i, "compute, which is not let through"); }
+    { Cs i; i.p(0x12, {0}); i.w[0] |= 2; EXPECT_TRUE(i.check(kCompute)) << i.why.what; }
+    { Cs i; i.p(0x12, {1}); i.w[0] |= 2; EXPECT_FALSE(i.check(kCompute)); }
+    { Cs i; i.p(0x12, {0, 0}); i.w[0] |= 2; EXPECT_FALSE(i.check(kCompute)); EXPECT_STREQ(i.why.what, "a command of a wrong length"); }
+    // Any command for the compute context, and a dispatch however it is marked.
+    { Cs i; i.ctx(0x28238, {0}); i.w[0] |= 2; REFUSED(i, "compute, which is not let through"); }
+    { Cs i; i.ctx(0x28238, {0}); i.w[0] |= 2; EXPECT_TRUE(i.check(kCompute)) << i.why.what; }
+    { Cs i; i.p(0x15, {1, 1, 1, 1}); REFUSED(i, "compute, which is not let through"); }
+    { Cs i; i.p(0x15, {1, 1, 1, 1}); i.w[0] |= 2; REFUSED(i, "compute, which is not let through"); }
+}
+
 TEST(XrCs, CleansWhatWasBefore) {
     Words w(XR_CS_CLEAN_MAX + 1, 0xdeadbeef);
     for (bool all : {false, true}) {

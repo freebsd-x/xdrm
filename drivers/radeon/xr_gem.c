@@ -66,7 +66,14 @@
 
 /* The only card this driver knows: a Turks (Linux: max_tile_pipes 4,
  * max_backends 2, and what GB_ADDR_CONFIG makes 256). */
-static const struct xr_cs_card turks = { 4, 256, 2 };
+static struct xr_cs_card turks = { 4, 256, 2, false };
+
+void
+xr_gem_let_compute(bool on)
+{
+
+	turks.compute = on;
+}
 
 /* A program's open file. */
 struct client {
@@ -630,7 +637,8 @@ job_run(struct gpu *gpu, struct client *cl, struct job *j,
 		/* (Not every time: any program can have it do this.) */
 		if (gpu->refused++ < REFUSED_LOGGED)
 			xdrm_log("radeon: a program's commands refused: %s, "
-			    "at word %u (0x%x)\n", why.what, why.word, why.value);
+			    "at word %u (0x%x), in command 0x%02x\n", why.what,
+			    why.word, why.value, why.op);
 		return (EINVAL);
 	}
 	for (; words % 8 != 0; words++)

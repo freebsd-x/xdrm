@@ -41,11 +41,18 @@ struct xr_cs_buf {
 struct xr_cs_card {
 	uint32_t pipes, group;	/* how it lays out tiles: 1-8; bytes */
 	uint32_t backends;	/* that count pixels: 1-8 */
+	/* Compute is let through. Not by default: the card keeps a context
+	 * of registers of its own for compute, which xr_cs_clean() does not
+	 * clear and which is followed here as if it were the one for drawing.
+	 * So one program's compute could be made to write where another's
+	 * had its buffers. To try compute among programs that are trusted. */
+	bool compute;
 };
 
 struct xr_cs_why {
 	const char *what;	/* NULL: nothing wrong */
 	uint32_t word, value;	/* where, and what is there */
+	uint32_t op;		/* the command it is in: 0 if none */
 };
 
 /*

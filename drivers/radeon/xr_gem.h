@@ -29,6 +29,8 @@ int xr_gem_attach(struct xdrm_device *dev, struct xr_gt *gt, uint64_t first,
     uint64_t end, unsigned bus_bits, const struct xr_gem_card *card);
 /* Before the engine is turned off, and on again: all buffers come home. Not
  * 0: some could not, and hold what they did when they went to the card. */
+/* Compute let through or not (see struct xr_cs_card): for every card. */
+void xr_gem_let_compute(bool on);
 int xr_gem_suspend(struct xdrm_device *dev);
 /* It is on again. */
 void xr_gem_resume(struct xdrm_device *dev);

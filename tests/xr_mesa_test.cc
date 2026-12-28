@@ -39,6 +39,8 @@ extern "C" int radeon_gl_main(int argc, char** argv);
 extern "C" int radeon_desk_main(int argc, char** argv);
 extern "C" int radeon_vk_main(int argc, char** argv);
 
+extern "C" void xr_gem_let_compute(bool on);
+
 namespace {
 constexpr char kNode[] = "/dev/dri/renderD128", kCard[] = "/dev/dri/card0";
 std::mutex g_maps_lock;
@@ -164,6 +166,7 @@ public:
         gt.fw = {pfp.data(), me.data(), pfp.size(), me.size()};
         gt.pages = {XR_GT_PAGES, cpu.data(), low.data()};
         ASSERT_EQ(xr_gt_start(&gt), 0);
+        xr_gem_let_compute(true);   // (off unless asked for: Mesa's compute is among what is tried here)
         xdrm_test_set_privileged(false);
         xsim_reset(0);
         const char* why = nullptr;

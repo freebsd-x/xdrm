@@ -1243,6 +1243,7 @@ xr_attach(device_t dev)
 	const char *why = NULL, *native;
 	uint64_t first, end;
 	int error, gt = 0, programs = 0, speed = 0, not_set = 0, mem = 0;
+	int compute = 0;
 
 	if ((native = xdrm_native_driver()) != NULL) {
 		device_printf(dev, "%s is loaded: not attaching\n", native);
@@ -1355,6 +1356,13 @@ xr_attach(device_t dev)
 	}
 	/* Not for use yet: programs would find an engine that takes no
 	 * commands. (Known before anyone can open the device.) */
+	/* hw.xdrm_radeon.compute=1: programs' compute is let through. To try
+	 * it among trusted programs only: see struct xr_cs_card. */
+	TUNABLE_INT_FETCH("hw.xdrm_radeon.compute", &compute);
+	xr_gem_let_compute(compute > 0);
+	if (compute > 0)
+		device_printf(dev, "compute is let through (hw.xdrm_radeon."
+		    "compute): for trying, among trusted programs\n");
 	TUNABLE_INT_FETCH("hw.xdrm_radeon.programs", &programs);
 	if (programs > 0) {
 		sx_xlock(&gt_lock);
