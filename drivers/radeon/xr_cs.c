@@ -1277,12 +1277,9 @@ xr_cs_clean(uint32_t *words, bool all)
 	for (k = 0; k < COUNT(programs); k++)
 		w = zeros(w, programs[k], 1);
 	if (all) {
-		/* 1024 resources; those of 8 words of 0 are none. One a
-		 * packet, as every program writes them: with many in one long
-		 * packet the card went on reading where buffers let go had
-		 * been (to be seen whether this is why). */
+		/* 1024 resources; those of 8 words of 0 are none. */
 		for (at = 0; at < (RESOURCE_END - RESOURCE_START) / 4; at += n) {
-			n = 8;
+			n = 2048;
 			*w++ = PKT3(SET_RESOURCE, n);
 			*w++ = at;
 			memset(w, 0, n * 4);
