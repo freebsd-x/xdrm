@@ -62,7 +62,7 @@ bool xr_cs_check(uint32_t *words, uint32_t count, const struct xr_cs_buf *bufs,
  * after another program's, or when a buffer is no longer where it was. How many words; at most XR_CS_CLEAN_MAX.
  */
 #define XR_CS_FILLER		0x80000000u	/* a word that does nothing */
-#define XR_CS_CLEAN_MAX		10240u
+#define XR_CS_CLEAN_MAX		12288u
 uint32_t xr_cs_clean(uint32_t *words, bool all);
 
 #ifdef __cplusplus
