@@ -316,6 +316,22 @@
 #define   XI_DIP_AVI_ON		(1u << 12)
 #define XI_DIP_AVI(t)		XI_TRANS(t, 0x60220)
 #define   XI_DIP_SIZE		32
+/* HDMI's sound (xi_hdmi.c), for transcoders A to C: its clock, and what the
+ * sound chip reads of the monitor (ELD), written a dword at a time. */
+#define XI_AUD_CFG(t)		(0x65000u + (uint32_t)(t) * 0x100)
+#define   XI_AUD_N_INDEX	(1u << 29)
+#define   XI_AUD_N_PROG		(1u << 28)
+#define   XI_AUD_N_MASK		(0xffu << 20 | 0xfffu << 4)
+#define   XI_AUD_PIXEL_MASK	(0xfu << 16)
+#define XI_AUD_M_CTS(t)		(0x65028u + (uint32_t)(t) * 0x100)
+#define   XI_AUD_M_PROG		(3u << 20)	/* index and programmed */
+#define XI_AUD_ELD_DATA(t)	(0x65050u + (uint32_t)(t) * 0x100)
+#define XI_AUD_ELD_CTL(t)	(0x650b4u + (uint32_t)(t) * 0x100)
+#define   XI_AUD_ELD_ADDR	(0x1fu << 5)
+#define   XI_AUD_ELD_ROOM(v)	(((v) >> 10 & 0x1f) * 4)	/* bytes */
+#define XI_AUD_PIN		0x650c0
+#define   XI_AUD_OUT(t)		(4u << (4 * (t)))
+#define   XI_AUD_ELD_OK(t)	(1u << (4 * (t)))
 #define XI_PIPE_MISC(p)		XI_PIPE(p, 0x70030)
 #define XI_LINETIME(p)		(0x45270u + (uint32_t)(p) * 4)
 /* What becomes of a pipe's colours: nine factors, two to a register and one

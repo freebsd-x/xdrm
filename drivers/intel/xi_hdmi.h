@@ -9,11 +9,20 @@
 #include "xi_drv.h"
 
 /* What a monitor's description says about HDMI. */
+#define XI_ELD_MAX	84	/* the sound chip's buffer */
 struct xi_hdmi_sink {
 	bool hdmi;		/* false: DVI, by an adapter */
 	bool range;		/* takes "full range" as it is told */
+	uint8_t eld_len;	/* 0: it plays no sound */
+	uint8_t eld[XI_ELD_MAX];
 };
 void xi_hdmi_sink(const uint8_t *edid, size_t len, struct xi_hdmi_sink *s);
+/*
+ * What the sound chip is told of a monitor that plays sound (ELD, version 2):
+ * its name, the sounds it takes and its speakers, from its description. Its
+ * length, a multiple of 4; 0 if it plays none.
+ */
+size_t xi_hdmi_eld(const uint8_t *edid, size_t len, uint8_t out[XI_ELD_MAX]);
 
 #define XI_AVI_SIZE	17
 /* The message that says what the picture is (AVI infoframe): its three
@@ -40,6 +49,8 @@ const char *xi_hdmi_check(const struct drm_mode_modeinfo *m);
  */
 const char *xi_hdmi_on(const struct xi_hw *hw, const struct xi_hdmi *h,
     const struct drm_mode_modeinfo *m);
+/* With a monitor that plays sound, the sound chip's part of the port is on
+ * too, after the picture runs, and off before it stops. */
 /* The planes are off already. False: something didn't stop in time. */
 bool xi_hdmi_off(const struct xi_hw *hw, const struct xi_hdmi *h);
 

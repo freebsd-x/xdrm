@@ -90,12 +90,80 @@ TEST(HdmiMonitor, ASpoiledDescriptionIsReadNoFurtherThanItGoes) {
     EXPECT_FALSE(s.hdmi);
 }
 
+// ── Its sound ──
+
+// The TV's: its name, PCM and AC-3, front left and right, and HDMI's block.
+std::vector<uint8_t> television() {
+    auto e = described({0x26, 0x09, 0x7f, 0x07, 0x15, 0x07, 0x50,
+                        0x83, 0x01, 0x00, 0x00,
+                        0x65, 0x03, 0x0c, 0x00, 0x10, 0x00});
+    const uint8_t name[18] = {0, 0, 0, 0xfc, 0, 'L', 'G', ' ', 'T', 'V', ' ',
+                              'S', 'S', 'C', 'R', '2', 0x0a, ' '};
+    std::copy(name, name + 18, e.begin() + 54 + 18);
+    e[8] = 0x1e; e[9] = 0x6d; e[10] = 0x01; e[11] = 0x00;
+    return e;
+}
+
+TEST(HdmiSound, TheTelevisionsNameSoundsAndSpeakers) {
+    auto e = television();
+    uint8_t eld[XI_ELD_MAX];
+    ASSERT_EQ(xi_hdmi_eld(e.data(), e.size(), eld), 40u);
+    EXPECT_EQ(eld[0], 2 << 3);             // version 2
+    EXPECT_EQ(eld[2], 9);                  // 36 bytes after the header
+    EXPECT_EQ(eld[4], 3 << 5 | 11);        // CTA-861 3, an 11 letter name
+    EXPECT_EQ(eld[5], 2 << 4);             // two sounds, HDMI
+    EXPECT_EQ(eld[7], 0x01);
+    EXPECT_EQ(std::vector<uint8_t>(eld + 16, eld + 20), (std::vector<uint8_t>{0x1e, 0x6d, 0x01, 0x00}));
+    EXPECT_EQ(std::string(reinterpret_cast<char*>(eld + 20), 11), "LG TV SSCR2");
+    EXPECT_EQ(std::vector<uint8_t>(eld + 31, eld + 37), (std::vector<uint8_t>{0x09, 0x7f, 0x07, 0x15, 0x07, 0x50}));
+    for (unsigned i = 37; i < XI_ELD_MAX; i++) EXPECT_EQ(eld[i], 0) << i;
+    struct xi_hdmi_sink s{};
+    xi_hdmi_sink(e.data(), e.size(), &s);
+    EXPECT_TRUE(s.hdmi);
+    EXPECT_EQ(s.eld_len, 40);
+    EXPECT_EQ(0, std::memcmp(s.eld, eld, XI_ELD_MAX));
+}
+
+TEST(HdmiSound, BasicAudioAloneIsTwoChannels) {
+    auto e = described({0x65, 0x03, 0x0c, 0x00, 0x10, 0x00});
+    uint8_t eld[XI_ELD_MAX];
+    EXPECT_EQ(xi_hdmi_eld(e.data(), e.size(), eld), 0u) << "it plays no sound";
+    e[131] = 0x40;
+    ASSERT_EQ(xi_hdmi_eld(e.data(), e.size(), eld), 24u);  // 4 + 19, in dwords
+    EXPECT_EQ(eld[4] & 0x1f, 0);           // no name
+    EXPECT_EQ(eld[5], 1 << 4);
+    EXPECT_EQ(std::vector<uint8_t>(eld + 20, eld + 23), (std::vector<uint8_t>{0x09, 0x07, 0x07}));
+    struct xi_hdmi_sink s{};
+    auto dvi = described({0x26, 0x09, 0x7f, 0x07, 0x15, 0x07, 0x50});
+    xi_hdmi_sink(dvi.data(), dvi.size(), &s);
+    EXPECT_EQ(s.eld_len, 0) << "DVI carries no sound";
+}
+
+TEST(HdmiSound, ASpoiledDescriptionStaysInTheBuffer) {
+    uint8_t eld[XI_ELD_MAX + 8];
+    uint32_t seed = 1;
+    for (int round = 0; round < 20000; round++) {
+        std::vector<uint8_t> e(256 + (round % 3) * 128);
+        for (auto& b : e) b = (uint8_t)((seed = seed * 1103515245 + 12345) >> 16);
+        e[128] = 2; e[129] = (uint8_t)(round & 7);
+        if (round & 1) e[54] = e[55] = e[56] = 0, e[57] = 0xfc;
+        std::memset(eld + XI_ELD_MAX, 0xa5, 8);
+        size_t n = xi_hdmi_eld(e.data(), e.size(), eld);
+        ASSERT_LE(n, (size_t)XI_ELD_MAX);
+        ASSERT_EQ(n % 4, 0u);
+        if (n) ASSERT_EQ(n, 4u + eld[2] * 4u);
+        for (int i = 0; i < 8; i++) ASSERT_EQ(eld[XI_ELD_MAX + i], 0xa5);
+    }
+    EXPECT_EQ(xi_hdmi_eld(nullptr, 0, eld), 0u);
+}
+
 // ── The port ──
 
 struct HdmiPort : ::testing::Test {
     std::map<uint32_t, uint32_t> regs, start;
     uint64_t now = 0;
     std::string bad;  // the first thing done out of turn
+    std::vector<uint32_t> eld;  // what the sound chip was told
     bool locks = true, runs = true, power = true, stops = true;
     xi_hw hw{};
     struct xi_hdmi h{1, 1, 1, 8, {true, false}};
@@ -171,7 +239,18 @@ struct HdmiPort : ::testing::Test {
             if (!pw2()) wrong("timings without power");
         } else if (r == 0x64ea8 || r == 0x64eac || r == 0x6c00c) {
             if (port()) wrong("levels of a lit port");
-        } else if (r != 0x71030 && r != 0x45274 && r != 0x420c0) {
+        } else if (r == 0x650c0) {
+            if ((v & ~was) >> 6 & 1 && !(pipe() && port())) wrong("sound before the picture");
+            if ((was & ~v) >> 6 & 1 && !pipe()) wrong("sound after the picture");
+            if ((v & ~was) >> 4 & 1 && eld.empty()) wrong("the ELD good before it's written");
+            if (v & ~0x50u) wrong("another transcoder's sound");
+        } else if (r == 0x651b4) {
+            if (!(v & 0x3e0)) eld.clear();
+        } else if (r == 0x65150) {
+            if (regs[0x650c0] >> 4 & 1) wrong("the ELD written while it's good");
+            eld.push_back(v);
+        } else if (r != 0x65100 && r != 0x65128 &&
+                   r != 0x71030 && r != 0x45274 && r != 0x420c0) {
             wrong("a register that isn't ours");
         }
     }
@@ -179,6 +258,7 @@ struct HdmiPort : ::testing::Test {
         regs[0x45400] = 2u << 0 | 2u << 2 | 2u << 28;  // the firmware's
         regs[0x6c058] = 3;
         regs[0x6c05c] = 1 | 0xfu << 16;
+        regs[0x651b4] = 21u << 10;  // room for 84 bytes
         start = regs;
         hw.arg = this;
         hw.rd = [](void* a, uint32_t r) { return ((HdmiPort*)a)->read(r); };
@@ -195,8 +275,47 @@ struct HdmiPort : ::testing::Test {
         EXPECT_EQ(regs[0x45400], start[0x45400]);
         EXPECT_EQ(regs[0x6c05c], start[0x6c05c] | (regs[0x6c05c] & 0x38));
         EXPECT_EQ(regs[0x61200], 0u);
+        EXPECT_EQ(regs[0x650c0], 0u);
     }
 };
+
+TEST_F(HdmiPort, SoundComesOnAfterThePictureAndGoesBefore) {
+    auto e = television();
+    xi_hdmi_sink(e.data(), e.size(), &h.sink);
+    ASSERT_EQ(h.sink.eld_len, 40);
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(xi_hdmi_on(&hw, &h, &m), nullptr);
+        EXPECT_EQ(bad, "");
+        EXPECT_EQ(regs[0x650c0], 0x50u);            // transcoder B: on, ELD good
+        ASSERT_EQ(eld.size(), 10u);
+        for (unsigned j = 0; j < 10; j++) {
+            uint32_t want = 0;
+            std::memcpy(&want, h.sink.eld + 4 * j, 4);
+            EXPECT_EQ(eld[j], want) << j;
+        }
+        EXPECT_EQ(regs[0x65100] >> 16 & 0xf, i == 0 ? 9u : 7u);  // 148.5, 74.25 MHz's
+        EXPECT_FALSE(regs[0x65100] >> 28 & 1);      // N worked out by it
+        EXPECT_TRUE(xi_hdmi_off(&hw, &h));
+        isDark();
+        m.clock = 74250;
+    }
+    // Above 148.5 MHz: the default.
+    m.clock = 297000; m.hdisplay = 3840; m.hsync_start = 4016; m.hsync_end = 4104; m.htotal = 4400;
+    m.vdisplay = 2160; m.vsync_start = 2168; m.vsync_end = 2178; m.vtotal = 2250;
+    if (xi_hdmi_on(&hw, &h, &m) == nullptr) {
+        EXPECT_EQ(regs[0x65100] >> 16 & 0xf, 1u);
+        EXPECT_TRUE(xi_hdmi_off(&hw, &h));
+    }
+    isDark();
+}
+
+TEST_F(HdmiPort, NoSoundForAMonitorThatPlaysNone) {
+    ASSERT_EQ(xi_hdmi_on(&hw, &h, &m), nullptr);
+    EXPECT_EQ(regs[0x650c0], 0u);
+    EXPECT_TRUE(eld.empty());
+    EXPECT_TRUE(xi_hdmi_off(&hw, &h));
+    isDark();
+}
 
 TEST_F(HdmiPort, LightsFullHd) {
     ASSERT_EQ(xi_hdmi_on(&hw, &h, &m), nullptr);

@@ -60,6 +60,7 @@ xi_hdmi_sink(const uint8_t *edid, size_t len, struct xi_hdmi_sink *s)
 	unsigned i, end, n, tag;
 
 	s->hdmi = s->range = false;
+	s->eld_len = 0;
 	for (at = 128; at + 128 <= len; at += 128) {
 		b = edid + at;
 		if (b[0] != 0x02 || b[1] < 3)	/* a CTA-861 block */
@@ -81,6 +82,72 @@ xi_hdmi_sink(const uint8_t *edid, size_t len, struct xi_hdmi_sink *s)
 				s->range = (b[i + 2] & 0x40) != 0;
 		}
 	}
+	if (s->hdmi)
+		s->eld_len = (uint8_t)xi_hdmi_eld(edid, len, s->eld);
+}
+
+size_t
+xi_hdmi_eld(const uint8_t *edid, size_t len, uint8_t out[XI_ELD_MAX])
+{
+	const uint8_t *b = NULL, *d;
+	size_t at;
+	unsigned i, j, k, n, end, tag, name = 0, sads = 0, base;
+	uint8_t speakers = 0;
+
+	memset(out, 0, XI_ELD_MAX);
+	if (edid == NULL || len < 256)
+		return (0);
+	for (at = 128; at + 128 <= len && b == NULL; at += 128)
+		if (edid[at] == 0x02 && edid[at + 1] >= 3 && edid[at + 2] <= 127)
+			b = edid + at;		/* the first CTA-861 block */
+	if (b == NULL)
+		return (0);
+	/* Its name, from the first block's descriptors, up to its newline. */
+	for (k = 0; k < 4 && name == 0; k++) {
+		d = edid + 54 + 18 * k;
+		if (d[0] != 0 || d[1] != 0 || d[3] != 0xfc)
+			continue;
+		for (j = 0; j < 13 && d[5 + j] != 0x0a && d[5 + j] != 0; j++)
+			out[20 + j] = d[5 + j];
+		while (j > 0 && out[20 + j - 1] == ' ')
+			out[20 + --j] = 0;
+		name = j;
+	}
+	/* The sounds it takes, three bytes each, and its speakers. */
+	end = b[2];
+	for (i = 4; i < end; i += n + 1) {
+		n = b[i] & 0x1f;
+		tag = b[i] >> 5;
+		if (i + n >= end)
+			break;
+		if (tag == 1)
+			for (j = 0; j + 3 <= n && sads < 15 &&
+			    20 + name + 3 * (sads + 1) <= XI_ELD_MAX; j += 3) {
+				if ((b[i + 1 + j] >> 3 & 0xf) == 0)
+					continue;	/* (no such format) */
+				memcpy(out + 20 + name + 3 * sads, b + i + 1 + j, 3);
+				sads++;
+			}
+		if (tag == 4 && n >= 1)
+			speakers = b[i + 1] & 0x7f;
+	}
+	/* "Basic audio" alone: two channels of PCM at 32, 44.1 and 48 kHz. */
+	if (sads == 0) {
+		if (!(b[3] & 0x40))
+			return (0);
+		out[20 + name] = 1 << 3 | 1;
+		out[21 + name] = 0x07;
+		out[22 + name] = 0x07;
+		sads = 1;
+	}
+	base = 16 + name + 3 * sads;		/* from byte 4 on */
+	out[0] = 2 << 3;			/* version 2 */
+	out[2] = (uint8_t)((base + 3) / 4);	/* in dwords */
+	out[4] = (uint8_t)((b[1] & 7) << 5 | name);
+	out[5] = (uint8_t)(sads << 4);		/* HDMI, no HDCP said */
+	out[7] = speakers != 0 ? speakers : 0x01;	/* front left and right */
+	memcpy(out + 16, edid + 8, 4);		/* maker and product */
+	return (4 + (size_t)out[2] * 4);
 }
 
 /* The televisions' numbers for modes, those a monitor may offer. */
@@ -264,6 +331,82 @@ port_on(const struct xi_hw *hw, const struct xi_hdmi *h)
 	hw->delay_us(hw->arg, 600);
 }
 
+/* ── Sound ─────────────────────────────────────────────────────────────── */
+
+/* Until the pipe starts its next frame, or about two at 24 Hz. */
+static void
+next_frame(const struct xi_hw *hw, unsigned t)
+{
+	uint32_t was = rd(hw, XI_PIPEDSL(t)) & 0x1fff, now;
+	unsigned us;
+
+	for (us = 0; us < 100000; us += 100) {
+		hw->delay_us(hw->arg, 100);
+		now = rd(hw, XI_PIPEDSL(t)) & 0x1fff;
+		if (now < was)
+			return;
+		was = now;
+	}
+}
+
+/* The sound's clock goes by the picture's, told in steps up to 148.5 MHz;
+ * above, and for others, the hardware's own (Linux's intel_audio.c). */
+static uint32_t
+sound_clock(unsigned khz)
+{
+	static const unsigned tab[] = { 25175, 25200, 27000, 27027, 54000,
+	    54054, 74176, 74250, 148352, 148500 };
+	unsigned i;
+
+	for (i = 0; i < sizeof(tab) / sizeof(tab[0]); i++)
+		if (tab[i] == khz)
+			return (i << 16);
+	return (1u << 16);			/* 25.2 MHz's, the default */
+}
+
+static void
+sound_on(const struct xi_hw *hw, const struct xi_hdmi *h,
+    const struct drm_mode_modeinfo *m)
+{
+	unsigned t = h->pipe, room, i;
+	const uint8_t *e = h->sink.eld;
+	uint32_t ctl;
+
+	if (!h->sink.hdmi || h->sink.eld_len == 0)
+		return;
+	/* The clock as the picture's; N worked out by the hardware. */
+	rmw(hw, XI_AUD_CFG(t), XI_AUD_N_INDEX | XI_AUD_PIXEL_MASK |
+	    XI_AUD_N_PROG, sound_clock(m->clock));
+	rmw(hw, XI_AUD_M_CTS(t), XI_AUD_M_PROG, 0);
+	/* On, then told what the monitor plays, then that it's so. */
+	rmw(hw, XI_AUD_PIN, XI_AUD_ELD_OK(t), XI_AUD_OUT(t));
+	next_frame(hw, t);
+	ctl = rd(hw, XI_AUD_ELD_CTL(t));
+	room = XI_AUD_ELD_ROOM(ctl);
+	if (room == 0 || room > XI_ELD_MAX)
+		room = XI_ELD_MAX;
+	wr(hw, XI_AUD_ELD_CTL(t), ctl & ~XI_AUD_ELD_ADDR);
+	for (i = 0; i + 4 <= h->sink.eld_len && i + 4 <= room; i += 4)
+		wr(hw, XI_AUD_ELD_DATA(t), (uint32_t)e[i] |
+		    (uint32_t)e[i + 1] << 8 | (uint32_t)e[i + 2] << 16 |
+		    (uint32_t)e[i + 3] << 24);
+	rmw(hw, XI_AUD_PIN, 0, XI_AUD_ELD_OK(t));
+}
+
+static void
+sound_off(const struct xi_hw *hw, const struct xi_hdmi *h)
+{
+	unsigned t = h->pipe;
+
+	if ((rd(hw, XI_AUD_PIN) & (XI_AUD_OUT(t) | XI_AUD_ELD_OK(t))) == 0)
+		return;
+	rmw(hw, XI_AUD_CFG(t), XI_AUD_N_INDEX | XI_AUD_N_MASK, XI_AUD_N_PROG);
+	rmw(hw, XI_AUD_PIN, XI_AUD_ELD_OK(t), 0);
+	next_frame(hw, t);
+	next_frame(hw, t);
+	rmw(hw, XI_AUD_PIN, XI_AUD_OUT(t), 0);
+}
+
 const char *
 xi_hdmi_on(const struct xi_hw *hw, const struct xi_hdmi *h,
     const struct drm_mode_modeinfo *m)
@@ -308,6 +451,7 @@ xi_hdmi_on(const struct xi_hw *hw, const struct xi_hdmi *h,
 		(void)xi_hdmi_off(hw, h);
 		return ("the pipe doesn't run");
 	}
+	sound_on(hw, h, m);
 	return (NULL);
 }
 
@@ -317,6 +461,7 @@ xi_hdmi_off(const struct xi_hw *hw, const struct xi_hdmi *h)
 	unsigned t = h->pipe;
 	bool ok;
 
+	sound_off(hw, h);
 	rmw(hw, XI_TRANSCONF(t), XI_CONF_ENABLE, 0);
 	ok = until(hw, XI_TRANSCONF(t), XI_CONF_STATE, 0, 100000);
 	rmw(hw, XI_DDI_FUNC_CTL(t), XI_DDI_ENABLE | XI_DDI_PORT_MASK |
