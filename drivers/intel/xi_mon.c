@@ -42,6 +42,56 @@ wait_frame(const struct xi_mon *m)
 
 /* ── What programs see ───────────────────────────────────────────────── */
 
+/* The display clock, kHz: no pipe can take pixels faster. */
+static unsigned
+cdclk(const struct xi_mon *m)
+{
+
+	return ((rd(m, XI_CDCLK_CTL) & 0x7ff) * 500 + 1000);
+}
+
+/*
+ * The monitor's own mode was too fast for this socket (a 4K television at
+ * 60 Hz): first, the one most like it of those left. As sharp as can be,
+ * one its screen shows whole pixels of (1920x1080 on a 4K one, not
+ * 2560x1440, which it would blur); at its rate, or near it; not a slow one.
+ */
+static void
+put_first(struct drm_mode_modeinfo *kept, unsigned n,
+    const struct drm_mode_modeinfo *own)
+{
+	struct drm_mode_modeinfo t;
+	unsigned i, best = 0;
+	uint64_t s, top = 0;
+
+	if (n < 2)
+		return;
+	for (i = 0; i < n; i++) {
+		const struct drm_mode_modeinfo *k = &kept[i];
+		unsigned off = k->vrefresh > own->vrefresh ?
+		    k->vrefresh - own->vrefresh : own->vrefresh - k->vrefresh;
+		bool whole = k->hdisplay != 0 && k->vdisplay != 0 &&
+		    own->hdisplay % k->hdisplay == 0 &&
+		    own->vdisplay % k->vdisplay == 0;
+
+		/* fast enough, whole pixels, size, rate, the slower clock */
+		s = (uint64_t)(k->vrefresh >= 50) << 62 | (uint64_t)whole << 61 |
+		    (uint64_t)k->hdisplay * k->vdisplay << 16 |
+		    (uint64_t)(255 - (off < 255 ? off : 255)) << 8 |
+		    (k->clock < own->clock ? 1 : 0);
+		if (s > top) {
+			top = s;
+			best = i;
+		}
+	}
+	t = kept[best];
+	memmove(&kept[1], &kept[0], best * sizeof(kept[0]));
+	kept[0] = t;
+	for (i = 0; i < n; i++)
+		kept[i].type &= ~DRM_MODE_TYPE_PREFERRED;
+	kept[0].type |= DRM_MODE_TYPE_PREFERRED;
+}
+
 int
 xi_mon_create(struct xi_mon *m)
 {
@@ -112,8 +162,12 @@ xi_mon_seen(struct xi_mon *m)
 		n = mon->edid_len > 0 ? xdrm_edid_modes(mon->edid,
 		    mon->edid_len, modes, XDRM_MAX_MODES) : 0;
 		for (k = 0; k < n; k++)
-			if (xi_hdmi_check(&modes[k]) == NULL)
+			if (xi_hdmi_check(&modes[k]) == NULL &&
+			    modes[k].clock <= cdclk(m))
 				c->modes[c->nmodes++] = modes[k];
+		if (n > 0 && (c->nmodes == 0 ||
+		    memcmp(&c->modes[0], &modes[0], sizeof(modes[0])) != 0))
+			put_first(c->modes, c->nmodes, &modes[0]);
 		if (c->nmodes == 0 && mon->plugged) {
 			/* It doesn't say: what every one can. */
 			struct drm_mode_modeinfo *v = &c->modes[0];
@@ -146,14 +200,6 @@ wm_plane(const struct xi_mon *m, const struct drm_mode_modeinfo *mode,
 		.y_tiled = mod == I915_FORMAT_MOD_Y_TILED,
 		.ipc = (rd(m, XI_DISP_ARB_CTL2) & XI_IPC_ENABLE) != 0,
 	};
-}
-
-/* The display clock, kHz: no pipe can take pixels faster. */
-static unsigned
-cdclk(const struct xi_mon *m)
-{
-
-	return ((rd(m, XI_CDCLK_CTL) & 0x7ff) * 500 + 1000);
 }
 
 /* The one connector on it, as an index of ours; or -1. */

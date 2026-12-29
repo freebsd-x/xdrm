@@ -2173,6 +2173,51 @@ TEST_F(Second, TakesTheHalfNobodyUses) {
     EXPECT_EQ(891u, sim_reg(0x7117c) >> 16);
 }
 
+// A 4K television, at 60 Hz first: too fast for this socket.
+std::vector<uint8_t> uhdTv() {
+    std::vector<uint8_t> e = monitor("4K TV");
+    const uint8_t uhd60[18] = {0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58, 0x8a, 0, 0x40, 0x84, 0x63, 0, 0, 0x1e};
+    memcpy(&e[54], uhd60, 18);
+    // Also by number: 4K at 30 Hz, 1080p at 60 and 120, 2560x1440 is none of them.
+    const uint8_t cta[] = {2, 3, 9, 0, 0x44, 95, 16, 63, 4};
+    memcpy(&e[128], cta, sizeof(cta));
+    sum(&e[0]);
+    sum(&e[128]);
+    return e;
+}
+
+TEST_F(Second, ATelevisionTooFastForItGetsASharpModeFirst) {
+    std::vector<uint8_t> uhd = uhdTv();
+    sim_plug('B', uhd.data(), uhd.size(), SIM_MON_OK);
+    begin();
+    const int n = look();
+    ASSERT_GE(n, 3);
+    EXPECT_STREQ("1920x1080", full.name) << "whole pixels on its screen";
+    EXPECT_EQ(60u, full.vrefresh);
+    EXPECT_EQ(148500u, full.clock);
+    EXPECT_TRUE(full.type & DRM_MODE_TYPE_PREFERRED);
+    drmModeConnector* c = drmModeGetConnector(fd, hdmi);
+    bool uhd30 = false, preferred = false;
+    for (int i = 0; i < c->count_modes; i++) {
+        uhd30 |= c->modes[i].hdisplay == 3840 && c->modes[i].vrefresh == 30;
+        EXPECT_FALSE(c->modes[i].clock > 300000) << c->modes[i].name << " can't be sent";
+        if (i > 0) preferred |= (c->modes[i].type & DRM_MODE_TYPE_PREFERRED) != 0;
+    }
+    drmModeFreeConnector(c);
+    EXPECT_TRUE(uhd30) << "its own size, slower, still to be chosen";
+    EXPECT_FALSE(preferred) << "one preferred";
+    ASSERT_EQ(0, light(dumb(1920, 1080, 4)));
+    frames(2);
+    EXPECT_EQ(4u, sim_two_pixel(1919, 1079));
+}
+
+TEST_F(Second, OneThatFitsKeepsItsOwnModeFirst) {
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    begin();
+    EXPECT_EQ(1, look());
+    EXPECT_STREQ("1920x1080", full.name);
+}
+
 TEST_F(Second, ItsUnderrunsCountToo) {
     sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
     begin();
