@@ -60,6 +60,9 @@ int xi_mon_check(const struct xi_mon *m, const struct xdrm_atomic_state *st);
 /* Is it to be lit, as the programs left it; and is what is lit not that? */
 bool xi_mon_wanted(const struct xi_mon *m);
 bool xi_mon_stale(const struct xi_mon *m);
+/* The socket (ports index) of the monitor a program has switched off (DPMS),
+ * or -1. */
+int xi_mon_asleep_at(const struct xi_mon *m);
 /* Does an update concern it? */
 bool xi_mon_in(const struct xi_mon *m, const struct xdrm_atomic_state *st);
 

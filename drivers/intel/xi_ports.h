@@ -37,7 +37,10 @@ void xi_ports_start(struct xi_ports *p);
  * True if anything changed. Sleeps; no deep sleep of the display meanwhile
  * (the caller's to see to).
  */
-bool xi_ports_look(struct xi_ports *p);
+bool xi_ports_look(struct xi_ports *p, int asleep);
+/* (asleep: the one, by index, whose monitor a program has switched off, or -1.
+ * Many let go of the line while switched off, and wake only when lit again:
+ * that one stays, whatever the line says, till it's lit.) */
 /* One in words. */
 void xi_ports_describe(const struct xi_ports *p, unsigned i, char *buf,
     size_t len);

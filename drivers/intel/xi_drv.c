@@ -1206,7 +1206,7 @@ ports_look(struct xi *x)
 	if (x->ports.n == 0)
 		return;
 	dc_off(x);
-	if (xi_ports_look(&x->ports)) {
+	if (xi_ports_look(&x->ports, xi_mon_asleep_at(&x->mon))) {
 		for (i = 0; x->hw.log != NULL && i < x->ports.n; i++) {
 			if (!x->ports.at[i].mon.plugged)
 				continue;

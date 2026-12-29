@@ -172,7 +172,7 @@ read_edid(const struct xi_ports *p, const struct xi_vbt_port *port,
 }
 
 bool
-xi_ports_look(struct xi_ports *p)
+xi_ports_look(struct xi_ports *p, int asleep)
 {
 	uint32_t live, events;
 	bool changed = false, now;
@@ -195,7 +195,8 @@ xi_ports_look(struct xi_ports *p)
 		 * another input) lets go of the line for a moment, and switched
 		 * off and on for it, it has to find the picture again.
 		 */
-		if (m->plugged && !now && ++p->at[i].gone < GONE_LOOKS)
+		if (m->plugged && !now &&
+		    ((int)i == asleep || ++p->at[i].gone < GONE_LOOKS))
 			continue;
 		p->at[i].gone = 0;
 		/* Out and in again since the last look: maybe another one. */

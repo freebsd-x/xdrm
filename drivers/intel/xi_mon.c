@@ -281,6 +281,17 @@ as_wanted(const struct xi_mon *m)
 	    m->h.port == wanted_port(m));
 }
 
+int
+xi_mon_asleep_at(const struct xi_mon *m)
+{
+	int i;
+
+	if (m->crtc == NULL || m->crtc->state->active)
+		return (-1);
+	i = its_connector(m, m->crtc->state->connector_mask);
+	return (i < 0 ? -1 : (int)m->conns[i].at);
+}
+
 bool
 xi_mon_stale(const struct xi_mon *m)
 {

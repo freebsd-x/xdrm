@@ -2172,6 +2172,45 @@ TEST_F(Second, ProgramsAreToldWhenOneComesOrGoes) {
     EXPECT_EQ(4u, wait());
 }
 
+// A monitor switched off when the screen goes dark often lets go of the line, and
+// wakes only when it's sent a picture: kept, it's lit again when the screen is,
+// and wakes.
+TEST_F(Second, AMonitorAsleepIsLitAgainThoughItLetGo) {
+    begin();
+    ASSERT_EQ(0, on(screenful(1)));
+    ASSERT_EQ(0, light(dumb(1920, 1080, 2)));
+    frames(2);
+    const unsigned told = xdrm_test_hotplugs();
+    const auto wait = [&] {
+        xdrm_test_advance(2100000000);
+        xdrm_test_work();
+        return xdrm_test_hotplugs() - told;
+    };
+    ASSERT_EQ(0, dpmsOf(hdmi, DRM_MODE_DPMS_OFF));
+    frames(2);
+    EXPECT_FALSE(sim_two_lit());
+    sim_plug('B', nullptr, 0, SIM_MON_OK);     // asleep, it lets go
+    for (int i = 0; i < 4; i++) EXPECT_EQ(0u, wait()) << "kept while switched off";
+    EXPECT_EQ(1, look());
+    ASSERT_EQ(0, dpmsOf(hdmi, DRM_MODE_DPMS_ON));
+    frames(2);
+    EXPECT_TRUE(sim_two_lit()) << "lit again, so it wakes";
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);   // awake: there again
+    EXPECT_EQ(0u, wait());
+    EXPECT_EQ(0u, wait());
+    EXPECT_TRUE(sim_two_lit());
+    EXPECT_EQ(2u, sim_two_pixel(0, 0));
+    // Pulled out while asleep: noticed once it's lit and still not there.
+    ASSERT_EQ(0, dpmsOf(hdmi, DRM_MODE_DPMS_OFF));
+    sim_plug('B', nullptr, 0, SIM_MON_OK);
+    EXPECT_EQ(0u, wait());
+    EXPECT_EQ(0u, wait());
+    ASSERT_EQ(0, dpmsOf(hdmi, DRM_MODE_DPMS_ON));
+    wait();
+    EXPECT_EQ(1u, wait());
+    EXPECT_EQ(-1, look());
+}
+
 // A TV switching on lets go of the line for a moment, and is back on the next look
 // (with the same description, perhaps after saying it went): nobody's told, and
 // its picture isn't stopped and started again for it.
