@@ -416,10 +416,15 @@ void xdrm_mode_simple(struct drm_mode_modeinfo *m, uint32_t w, uint32_t h,
 /*
  * EDID. fix: how much of it is sound (0: none of it), made consistent if
  * some is not. name: "DEL U2720Q", for people. The others want a sound one.
- * set_edid: the connector's EDID property and size (before device_init).
+ * set_edid: the connector's EDID property and size; edid NULL: it has none
+ * now.
  */
 size_t xdrm_edid_fix(uint8_t *edid, size_t len);
 void xdrm_edid_name(const uint8_t *edid, char *buf, size_t size);
+/* modes: those with all their timings in it (progressive; the televisions'
+ * by number too), the one it prefers first, none twice. How many. */
+unsigned xdrm_edid_modes(const uint8_t *edid, size_t len,
+    struct drm_mode_modeinfo *out, unsigned max);
 /* The panel's backlight, through the driver: -1 / ENXIO if there is none
  * to change; above 100 is 100. */
 int xdrm_brightness(struct xdrm_device *dev);

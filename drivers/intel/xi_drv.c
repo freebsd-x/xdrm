@@ -26,18 +26,15 @@
 #include "xi_dmc.h"
 #include "xi_drv.h"
 #include "xi_link.h"
+#include "xi_plane.h"
 #include "xi_ports.h"
 #include "xi_readout.h"
 #include "xi_wm.h"
 
-/* GGTT addresses: one slot per buffer that can be on screen or about to be. */
+/* GGTT addresses of the panel's pictures. */
 #define SLOTS_BASE	0x20000000u	/* 512 MB */
-#define SURF_SLOTS	3
-#define SURF_SLOT_SIZE	0x04000000u	/* 64 MB; surfaces need 256 KB alignment */
-#define CUR_SLOTS	3
-#define CUR_SLOT_SIZE	0x00040000u	/* 256x256x4 */
-#define CUR_BASE	(SLOTS_BASE + SURF_SLOTS * SURF_SLOT_SIZE)
-#define CON_BASE	(CUR_BASE + CUR_SLOTS * CUR_SLOT_SIZE)	/* the console */
+#define CUR_BASE	(SLOTS_BASE + XI_SURF_SLOTS * XI_SURF_SLOT_SIZE)
+#define CON_BASE	(CUR_BASE + XI_CUR_SLOTS * XI_CUR_SLOT_SIZE)	/* the console */
 #define CON_SIZE	0x03000000u	/* (the GPU's begin at 0x30000000) */
 #define SLOTS_END	(CON_BASE + CON_SIZE)
 
@@ -58,11 +55,6 @@
  */
 #define TILED_LATENCY_PS 30000000ull
 
-struct slot {
-	struct xdrm_gem *gem;	/* what the PTEs map (+1 ref), or NULL */
-	size_t pages;
-};
-
 struct xi {
 	struct xi_hw hw;
 	struct xi_pipe p;	/* as the firmware left it */
@@ -74,7 +66,7 @@ struct xi {
 	} fw;
 	struct xdrm_crtc *crtc;
 	struct xdrm_plane *primary, *cursor;	/* cursor may be NULL */
-	struct slot surf[SURF_SLOTS], cur[CUR_SLOTS];
+	struct xi_slot surf[XI_SURF_SLOTS], cur[XI_CUR_SLOTS];
 	unsigned surf_now, cur_now;	/* slots last shown */
 	bool showing;		/* the plane shows our buffers */
 	bool wm_ready;		/* watermarks suit a whole panel */
@@ -137,42 +129,6 @@ struct xi {
 	struct xi_ports ports;	/* for monitors */
 };
 
-static const uint32_t primary_formats[] = {
-	DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888,
-};
-static const uint32_t cursor_formats[] = { DRM_FORMAT_ARGB8888 };
-/* Tiles as the GPU draws them; with no bit-6 swizzling from gen8 on. */
-static const uint64_t primary_modifiers[] = {
-	I915_FORMAT_MOD_X_TILED, I915_FORMAT_MOD_Y_TILED,
-};
-
-/* A tile is 4 KB: X 512 bytes by 8 rows, Y 128 bytes by 32. */
-static uint32_t
-tile_rows(uint64_t mod)
-{
-
-	return (mod == I915_FORMAT_MOD_X_TILED ? 8 :
-	    mod == I915_FORMAT_MOD_Y_TILED ? 32 : 1);
-}
-
-/* PLANE_STRIDE counts these. */
-static uint32_t
-stride_unit(uint64_t mod)
-{
-
-	return (mod == I915_FORMAT_MOD_X_TILED ? 512 :
-	    mod == I915_FORMAT_MOD_Y_TILED ? 128 : 64);
-}
-
-/* What the display reads of it: whole rows of tiles. */
-static uint64_t
-fb_bytes(const struct xdrm_framebuffer *fb)
-{
-	uint32_t rows = tile_rows(fb->modifier);
-
-	return ((uint64_t)fb->pitches[0] * ((fb->height + rows - 1) / rows * rows));
-}
-
 static inline uint32_t
 rd(struct xi *x, uint32_t reg)
 {
@@ -188,66 +144,6 @@ wr(struct xi *x, uint32_t reg, uint32_t val)
 }
 
 /* ── Buffers in the GGTT ─────────────────────────────────────────────── */
-
-static void
-slot_clear(struct slot *s)
-{
-
-	if (s->gem != NULL)
-		xdrm_gem_put(s->gem);
-	s->gem = NULL;
-	s->pages = 0;
-}
-
-/*
- * Make gem's first `bytes` visible to the display, in a slot it is not
- * reading now. Returns the GGTT address.
- */
-static uint32_t
-bind(struct xi *x, struct slot *slots, unsigned nslots, uint32_t base,
-    uint32_t slot_size, unsigned *now, struct xdrm_gem *gem, size_t bytes)
-{
-	size_t pages = (bytes + 4095) / 4096, i;
-	uint32_t addr;
-	unsigned n;
-
-	for (n = 0; n < nslots; n++)
-		if (slots[n].gem == gem && slots[n].pages >= pages) {
-			*now = n;
-			return (base + n * slot_size);
-		}
-	/* Slots are used in turn, so the next is the longest unseen. */
-	n = (*now + 1) % nslots;
-	slot_clear(&slots[n]);
-	addr = base + n * slot_size;
-	for (i = 0; i < pages; i++)
-		x->hw.wr64(x->hw.arg, XI_GGTT_PTE(addr + (uint32_t)i * 4096),
-		    xdrm_mem_paddr(xdrm_gem_mem(gem), i) | XI_PTE_PRESENT);
-	wr(x, XI_GFX_FLSH, 1);
-	(void)rd(x, XI_GFX_FLSH);
-	xdrm_gem_get(gem);
-	slots[n].gem = gem;
-	slots[n].pages = pages;
-	*now = n;
-	return (addr);
-}
-
-/* After a power loss the GGTT may be the firmware's again: ours back in it. */
-static void
-slots_back(struct xi *x, struct slot *slots, unsigned nslots, uint32_t base,
-    uint32_t slot_size)
-{
-	size_t i;
-	unsigned n;
-
-	for (n = 0; n < nslots; n++)
-		for (i = 0; slots[n].gem != NULL && i < slots[n].pages; i++)
-			x->hw.wr64(x->hw.arg, XI_GGTT_PTE(base + n * slot_size +
-			    (uint32_t)i * 4096), xdrm_mem_paddr(
-			    xdrm_gem_mem(slots[n].gem), i) | XI_PTE_PRESENT);
-	wr(x, XI_GFX_FLSH, 1);
-	(void)rd(x, XI_GFX_FLSH);
-}
 
 /* The console's own picture, there now and again after a power loss. */
 static void
@@ -790,8 +686,8 @@ show_primary(struct xi *x, const struct xdrm_plane_state *s, bool first)
 	unsigned pipe = x->pipe;
 	uint32_t addr, ctl;
 
-	addr = bind(x, x->surf, SURF_SLOTS, SLOTS_BASE, SURF_SLOT_SIZE,
-	    &x->surf_now, fb->gem[0], (size_t)fb_bytes(fb));
+	addr = xi_bind(&x->hw, x->surf, XI_SURF_SLOTS, SLOTS_BASE, XI_SURF_SLOT_SIZE,
+	    &x->surf_now, fb->gem[0], (size_t)xi_fb_bytes(fb));
 	ctl = x->fw.ctl & ~(XI_PLANE_RGBX | XI_PLANE_TILING_MASK);
 	if (fb->format == DRM_FORMAT_XBGR8888)
 		ctl |= XI_PLANE_RGBX;
@@ -808,7 +704,7 @@ show_primary(struct xi *x, const struct xdrm_plane_state *s, bool first)
 		early_in_frame(x);
 		scaler_off(x);
 	}
-	wr(x, XI_PLANE_STRIDE(pipe), fb->pitches[0] / stride_unit(fb->modifier));
+	wr(x, XI_PLANE_STRIDE(pipe), fb->pitches[0] / xi_stride_unit(fb->modifier));
 	wr(x, XI_PLANE_POS(pipe), 0);
 	wr(x, XI_PLANE_SIZE(pipe), (x->p.vdisplay - 1) << 16 |
 	    (x->p.hdisplay - 1));
@@ -842,7 +738,7 @@ show_cursor(struct xi *x)
 		hide_cursor(x);
 		return;
 	}
-	addr = bind(x, x->cur, CUR_SLOTS, CUR_BASE, CUR_SLOT_SIZE, &x->cur_now,
+	addr = xi_bind(&x->hw, x->cur, XI_CUR_SLOTS, CUR_BASE, XI_CUR_SLOT_SIZE, &x->cur_now,
 	    s->fb->gem[0], (size_t)s->fb->pitches[0] * s->fb->height);
 	mode = s->fb->width == 64 ? XI_CUR_64_ARGB :
 	    s->fb->width == 128 ? XI_CUR_128_ARGB : XI_CUR_256_ARGB;
@@ -1481,7 +1377,7 @@ plane_console(struct xi *x)
 	unsigned pipe = x->pipe;
 
 	wr(x, XI_PLANE_STRIDE(pipe), x->con.stride /
-	    stride_unit(DRM_FORMAT_MOD_LINEAR));
+	    xi_stride_unit(DRM_FORMAT_MOD_LINEAR));
 	wr(x, XI_PLANE_POS(pipe), 0);
 	wr(x, XI_PLANE_SIZE(pipe), (x->p.vdisplay - 1) << 16 |
 	    (x->p.hdisplay - 1));
@@ -1517,10 +1413,10 @@ show_console(struct xi *x)
 		plane_firmware(x);
 	/* Our buffers may be freed once nothing reads them any more. */
 	wait_frame(x);
-	for (i = 0; i < SURF_SLOTS; i++)
-		slot_clear(&x->surf[i]);
-	for (i = 0; i < CUR_SLOTS; i++)
-		slot_clear(&x->cur[i]);
+	for (i = 0; i < XI_SURF_SLOTS; i++)
+		xi_slot_clear(&x->surf[i]);
+	for (i = 0; i < XI_CUR_SLOTS; i++)
+		xi_slot_clear(&x->cur[i]);
 	light_on(x);
 	dc_update(x);		/* to say why not */
 	if (x->hw.console_restore != NULL)
@@ -1621,31 +1517,15 @@ xi_console_crash(struct xdrm_device *dev)
 
 /* ── Driver hooks ────────────────────────────────────────────────────── */
 
-static bool
-one_to_one(const struct xdrm_plane_state *s)
-{
-
-	return (s->src_w == s->crtc_w << 16 && s->src_h == s->crtc_h << 16 &&
-	    (s->src_x & 0xffff) == 0 && (s->src_y & 0xffff) == 0);
-}
-
-/* The display does not see the caches. */
-static bool
-in_memory(const struct xdrm_gem *g)
-{
-
-	return (g->wc || g->scanout);
-}
-
 static int
 xi_fb_check(struct xdrm_device *dev, const struct drm_mode_fb_cmd2 *r,
     const struct xdrm_gem *g)
 {
 	uint64_t mod = r->modifier[0];
-	uint32_t rows = tile_rows(mod);
+	uint32_t rows = xi_tile_rows(mod);
 
 	(void)dev;
-	if (r->offsets[0] != 0 || r->pitches[0] % stride_unit(mod) != 0 ||
+	if (r->offsets[0] != 0 || r->pitches[0] % xi_stride_unit(mod) != 0 ||
 	    r->pitches[0] > 32768 ||
 	    (uint64_t)r->pitches[0] * ((r->height + rows - 1) / rows * rows) >
 	    g->size)
@@ -1667,17 +1547,9 @@ xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 	if (cs->enable && (cs->mode.hdisplay != x->p.hdisplay ||
 	    cs->mode.vdisplay != x->p.vdisplay))
 		return (EINVAL);
-	if (cs->active) {
-		if (!p->visible || p->crtc_x != 0 || p->crtc_y != 0 ||
-		    p->crtc_w != x->p.hdisplay || p->crtc_h != x->p.vdisplay ||
-		    !one_to_one(p))
-			return (EINVAL);
-	}
-	if (p->fb != NULL && (!in_memory(p->fb->gem[0]) || p->fb->offsets[0] != 0 ||
-	    p->fb->pitches[0] % stride_unit(p->fb->modifier) != 0 ||
-	    p->fb->pitches[0] / stride_unit(p->fb->modifier) > 0x3ff ||
-	    fb_bytes(p->fb) > SURF_SLOT_SIZE ||
-	    p->src_x >> 16 > 0x1fff || p->src_y >> 16 > 0x1fff))
+	if (cs->active && !xi_covers(p, x->p.hdisplay, x->p.vdisplay))
+		return (EINVAL);
+	if (p->fb != NULL && !xi_picture_ok(p))
 		return (EINVAL);
 	if (p->fb != NULL && p->fb->modifier != DRM_FORMAT_MOD_LINEAR) {
 		uint32_t lines, per_line = (x->p.hdisplay * 4 + 511) / 512;
@@ -1695,13 +1567,7 @@ xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 	if (x->cursor != NULL) {
 		c = st->planes[x->cursor->index] ?
 		    st->planes[x->cursor->index] : x->cursor->state;
-		if (c->fb != NULL && (!in_memory(c->fb->gem[0]) ||
-		    c->fb->offsets[0] != 0 ||
-		    c->fb->width != c->fb->height || (c->fb->width != 64 &&
-		    c->fb->width != 128 && c->fb->width != 256) ||
-		    c->fb->pitches[0] != c->fb->width * 4 || c->src_x != 0 ||
-		    c->src_y != 0 || c->crtc_w != c->fb->width ||
-		    c->crtc_h != c->fb->height || !one_to_one(c)))
+		if (c->fb != NULL && !xi_cursor_ok(c))
 			return (EINVAL);
 	}
 	return (0);
@@ -1872,8 +1738,8 @@ xi_display_resume(struct xdrm_device *dev)
 		why = "the panel's power wells do not come on";
 	if (why == NULL) {
 		replay(x);
-		slots_back(x, x->surf, SURF_SLOTS, SLOTS_BASE, SURF_SLOT_SIZE);
-		slots_back(x, x->cur, CUR_SLOTS, CUR_BASE, CUR_SLOT_SIZE);
+		xi_slots_back(&x->hw, x->surf, XI_SURF_SLOTS, SLOTS_BASE, XI_SURF_SLOT_SIZE);
+		xi_slots_back(&x->hw, x->cur, XI_CUR_SLOTS, CUR_BASE, XI_CUR_SLOT_SIZE);
 		fw_ptes_back(x);
 		if (x->con.mem != NULL)
 			con_map(x);
@@ -2086,14 +1952,14 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	dev->wc_buffers = true;
 	error = ENOMEM;
 	x->primary = xdrm_plane_create(dev, DRM_PLANE_TYPE_PRIMARY, 1,
-	    primary_formats, XDRM_ARRAY_SIZE(primary_formats));
+	    xi_primary_formats, XDRM_ARRAY_SIZE(xi_primary_formats));
 	if (x->primary == NULL)
 		goto fail;
-	x->primary->modifiers = primary_modifiers;
-	x->primary->nmodifiers = XDRM_ARRAY_SIZE(primary_modifiers);
+	x->primary->modifiers = xi_primary_modifiers;
+	x->primary->nmodifiers = XDRM_ARRAY_SIZE(xi_primary_modifiers);
 	if (hw->hw_cursor && cursor_can_have_space(x)) {
 		x->cursor = xdrm_plane_create(dev, DRM_PLANE_TYPE_CURSOR, 1,
-		    cursor_formats, XDRM_ARRAY_SIZE(cursor_formats));
+		    xi_cursor_formats, XDRM_ARRAY_SIZE(xi_cursor_formats));
 		if (x->cursor == NULL)
 			goto fail;
 	}
