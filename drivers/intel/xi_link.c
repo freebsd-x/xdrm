@@ -176,7 +176,7 @@ port_off(struct xi_link *l)
 /* ── Off and on ──────────────────────────────────────────────────────── */
 
 void
-xi_link_off(struct xi_link *l)
+xi_link_off(struct xi_link *l, bool wait)
 {
 	struct xi_aux a;
 	uint8_t sleep = 2;
@@ -202,8 +202,15 @@ xi_link_off(struct xi_link *l)
 	(void)rd(l, XI_PP_CONTROL);
 	wr(l, XI_PP_CONTROL, pp & ~(XI_PP_POWER | XI_PP_RESET | XI_PP_LIGHT |
 	    XI_PP_VDD));
-	if (!wait_for(l, XI_PP_STATUS, XI_PP_ON | XI_PP_BUSY | XI_PP_STATE, 0,
-	    5000))
+	/*
+	 * Only for a suspend, the machine's power going next: otherwise the
+	 * sequencer takes it down by itself (half a second on the ZenBook,
+	 * the desktop standing still that long each time the screen went
+	 * dark), and xi_link_on waits for that, and the cycle after, before
+	 * the power comes back.
+	 */
+	if (wait && !wait_for(l, XI_PP_STATUS, XI_PP_ON | XI_PP_BUSY |
+	    XI_PP_STATE, 0, 5000))
 		say(l, "the panel's power does not go off");
 }
 
@@ -215,9 +222,10 @@ xi_link_on(struct xi_link *l)
 	unsigned light, try;
 	bool ok = false;
 
-	/* A panel must have been off for a while before it is on again. */
-	(void)wait_for(l, XI_PP_STATUS, XI_PP_ON | XI_PP_BUSY | XI_PP_WAITING |
-	    XI_PP_STATE, 0, 5000);
+	/* A panel must be off, and have been for a while, before it is on again. */
+	if (!wait_for(l, XI_PP_STATUS, XI_PP_ON | XI_PP_BUSY | XI_PP_WAITING |
+	    XI_PP_STATE, 0, 5000))
+		say(l, "the panel's power did not go off");
 	wr(l, XI_PP_CONTROL, rd(l, XI_PP_CONTROL) | XI_PP_POWER | XI_PP_RESET);
 	if (!wait_for(l, XI_PP_STATUS, XI_PP_ON | XI_PP_BUSY | XI_PP_STATE,
 	    XI_PP_ON | XI_PP_STATE_ON, 5000))

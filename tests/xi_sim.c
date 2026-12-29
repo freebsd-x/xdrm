@@ -514,7 +514,7 @@ panel_power(uint32_t val)
 		if (regs[0x64000 / 4] & 0x80000000 || !(old & 8) || val & 15 ||
 		    dpcd[0x600] != 2)
 			bad++;
-		power_at = xdrm_test_now() + 50000000;
+		power_at = xdrm_test_now() + 500000000;	/* (the ZenBook's) */
 		memset(dpcd + 0x100, 0, sizeof(dpcd) - 0x100);
 	}
 }

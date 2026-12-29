@@ -1445,7 +1445,7 @@ xi_dirty(struct xdrm_device *dev, struct xdrm_framebuffer *fb,
 
 /* In the dark: stop everything behind the light too. */
 static void
-sleep_panel(struct xi *x)
+sleep_panel(struct xi *x, bool wait)
 {
 
 	if (!x->link_ours || x->asleep)
@@ -1455,7 +1455,7 @@ sleep_panel(struct xi *x)
 	wr(x, XI_PLANE_SURF(x->pipe), 0);
 	wait_frame(x);
 	x->asleep = true;
-	xi_link_off(&x->link);
+	xi_link_off(&x->link, wait);
 }
 
 /* The planes are off then. */
@@ -1822,7 +1822,7 @@ panel_show(struct xi *x, const struct xdrm_atomic_state *st)
 	if (cs->enable && !cs->active && x->showing && x->light.ours) {
 		psr_off(x);
 		light_off(x);
-		sleep_panel(x);
+		sleep_panel(x, false);		/* (dark: not waited for) */
 		dc_update(x);
 		return;
 	}
@@ -1963,7 +1963,7 @@ xi_display_suspend(struct xdrm_device *dev)
 		mon_off(x);
 		psr_off(x);
 		light_off(x);
-		sleep_panel(x);
+		sleep_panel(x, true);		/* (the power goes next) */
 		core_off(x);
 		x->out = true;
 	}

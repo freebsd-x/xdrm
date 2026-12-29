@@ -23,7 +23,7 @@ bool xi_link_init(struct xi_link *l, const struct xi_hw *hw, unsigned trans);
  * Stop the pipe, the link and the panel; start them again. The planes must
  * be off and the light too. On: whether the panel says it sees the link.
  */
-void xi_link_off(struct xi_link *l);
+void xi_link_off(struct xi_link *l, bool wait);
 bool xi_link_on(struct xi_link *l);
 
 #endif

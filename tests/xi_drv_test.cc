@@ -452,9 +452,13 @@ TEST_F(Intel, PanelPowerOffAndOn) {
         uint32_t before[5];
         for (int i = 0; i < 5; i++) before[i] = sim_reg(regs[i]);
         for (int round = 0; round < 4; round++) {
+            // Dark at once: the panel's power going off (half a second) isn't waited
+            // for; the desktop would stand still that long. Lit again, it is.
+            const uint64_t t = xdrm_test_now();
             ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+            EXPECT_LT(xdrm_test_now() - t, 150000000u) << round;
+            EXPECT_EQ(0u, sim_reg(0xc7204) & 1);
             ASSERT_EQ(0, dpms(DRM_MODE_DPMS_STANDBY));
-            EXPECT_FALSE(sim_panel_has_power());
             EXPECT_EQ(0u, sim_light());
             if (round & 1) frames(600);
             EXPECT_EQ(0u, sim_console_restores());
