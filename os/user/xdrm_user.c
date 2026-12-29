@@ -236,6 +236,23 @@ xdrm_worker_kick(struct xdrm_worker *w)
 	__atomic_store_n(&w->kicked, true, __ATOMIC_SEQ_CST);
 }
 
+static unsigned hotplugs;
+
+void
+xdrm_tell_hotplug(struct xdrm_device *dev)
+{
+
+	(void)dev;
+	hotplugs++;
+}
+
+unsigned
+xdrm_test_hotplugs(void)
+{
+
+	return (hotplugs);
+}
+
 /* One at a time, whichever threads call this. */
 bool
 xdrm_test_work(void)

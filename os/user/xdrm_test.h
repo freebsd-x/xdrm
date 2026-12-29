@@ -50,6 +50,7 @@ void xdrm_test_on_sleep(void (*fn)(void));
  * or work() is called (did they?). */
 void xdrm_test_hold_workers(bool hold);
 bool xdrm_test_work(void);
+unsigned xdrm_test_hotplugs(void);	/* times programs were told */
 void xdrm_test_ioctl_over(void);
 unsigned xdrm_test_wakeups(void);	/* so far */
 unsigned xdrm_test_flushes(void);	/* of memory, so far */

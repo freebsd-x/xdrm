@@ -70,6 +70,15 @@ struct xi {
 	struct xi_slot surf[XI_SURF_SLOTS], cur[XI_CUR_SLOTS];
 	unsigned surf_now, cur_now;	/* slots last shown */
 	bool showing;		/* the plane shows our buffers */
+	bool out;		/* suspended: nobody to ask */
+	/* Monitors coming and going while a program has the screen. */
+	struct {
+		struct xdrm_lock *lock;
+		struct xdrm_timer *timer;
+		struct xdrm_worker *worker;
+		bool over;		/* no more of it */
+		bool news;		/* not told yet */
+	} plug;
 	bool wm_ready;		/* watermarks suit a whole panel */
 	uint16_t lat[XI_WM_NLEVELS];	/* memory latencies, us */
 	bool lat_ok;		/* known: watermarks are worked out */
@@ -1192,8 +1201,85 @@ ports_look(struct xi *x)
 			x->hw.log(x->hw.arg, line);
 		}
 		xi_mon_seen(&x->mon);
+		x->plug.news = true;
 	}
 	dc_update(x);
+}
+
+/*
+ * Asked every other second, not told by an interrupt: a socket with a bad
+ * contact can't keep the machine busy that way.
+ */
+#define PLUG_NS		2000000000u
+
+static void
+plug_due(void *arg)
+{
+	struct xi *x = arg;
+
+	xdrm_worker_kick(x->plug.worker);
+}
+
+static void
+plug_arm(struct xi *x)
+{
+
+	if (x->plug.worker == NULL || x->ports.n == 0)
+		return;
+	xdrm_lock_lock(x->plug.lock);
+	if (!x->plug.over)
+		xdrm_timer_arm(x->plug.timer, xdrm_now_ns() + PLUG_NS);
+	xdrm_lock_unlock(x->plug.lock);
+}
+
+static void
+plug_look(void *arg)
+{
+	struct xi *x = arg;
+	bool news = false;
+
+	xdrm_lock_lock(x->dev->lock);
+	if (x->dev->master != NULL && !x->out) {
+		ports_look(x);
+		news = x->plug.news;
+		x->plug.news = false;
+	}
+	xdrm_lock_unlock(x->dev->lock);
+	plug_arm(x);
+	if (news)
+		xdrm_tell_hotplug(x->dev);
+}
+
+static bool
+plug_init(struct xi *x)
+{
+
+	x->plug.lock = xdrm_lock_create("xiplug", false);
+	if (x->plug.lock == NULL)
+		return (false);
+	x->plug.timer = xdrm_timer_create(plug_due, x, x->plug.lock);
+	if (x->plug.timer != NULL)
+		x->plug.worker = xdrm_worker_create("xiplug", plug_look, x);
+	return (x->plug.worker != NULL);
+}
+
+/* The timer kicks the worker, and the worker arms the timer: no more of that
+ * first. */
+static void
+plug_fini(struct xi *x)
+{
+
+	if (x->plug.timer != NULL) {
+		xdrm_lock_lock(x->plug.lock);
+		x->plug.over = true;
+		xdrm_timer_cancel(x->plug.timer);
+		xdrm_lock_unlock(x->plug.lock);
+		xdrm_timer_destroy(x->plug.timer);
+	}
+	if (x->plug.worker != NULL)
+		xdrm_worker_destroy(x->plug.worker);
+	if (x->plug.lock != NULL)
+		xdrm_lock_destroy(x->plug.lock);
 }
 
 /* A program asks what is connected. */
@@ -1860,6 +1946,7 @@ xi_display_suspend(struct xdrm_device *dev)
 		light_off(x);
 		sleep_panel(x);
 		core_off(x);
+		x->out = true;
 	}
 	xdrm_lock_unlock(dev->lock);
 	if (why == NULL)
@@ -1890,6 +1977,7 @@ xi_display_resume(struct xdrm_device *dev)
 	if (why == NULL && !wells_back(x))
 		why = "the panel's power wells do not come on";
 	if (why == NULL) {
+		x->out = false;
 		replay(x);
 		xi_slots_back(&x->hw, x->surf, XI_SURF_SLOTS, SLOTS_BASE, XI_SURF_SLOT_SIZE);
 		xi_slots_back(&x->hw, x->cur, XI_CUR_SLOTS, CUR_BASE, XI_CUR_SLOT_SIZE);
@@ -1952,6 +2040,7 @@ xi_release(struct xdrm_device *dev)
 	struct xi *x = dev->priv;
 
 	if (x != NULL) {
+		plug_fini(x);
 		dc_gpu_fini(x);
 		dc_off(x);
 		mon_off(x);
@@ -2156,12 +2245,14 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 		goto fail;
 	x->dev = dev;
 	error = ENOMEM;
-	if (!dc_gpu_init(x))
+	if (!dc_gpu_init(x) || !plug_init(x))
 		goto fail;
 	xi_ports_start(&x->ports);
 	xdrm_lock_lock(dev->lock);
 	ports_look(x);
+	x->plug.news = false;	/* (programs ask when they start) */
 	xdrm_lock_unlock(dev->lock);
+	plug_arm(x);
 	*out = dev;
 	return (0);
 fail:

@@ -135,6 +135,13 @@ void xdrm_worker_kick(struct xdrm_worker *w);
 void xdrm_worker_destroy(struct xdrm_worker *w);
 
 /*
+ * Tell programs that a connector's monitor came or went: they ask what is
+ * connected then. (devd's DRM CONNECTOR HOTPLUG, as drm-kmod's.) May sleep.
+ */
+struct xdrm_device;
+void xdrm_tell_hotplug(struct xdrm_device *dev);
+
+/*
  * Buffer memory for GEM objects: pageable-but-wired system memory, mapped
  * into the kernel (kva) and mappable by user processes (os glue). The memory
  * lives on while a user mapping exists, even after xdrm_mem_free. With wc,

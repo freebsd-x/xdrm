@@ -11,6 +11,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/conf.h>
+#include <sys/devctl.h>
 #include <sys/event.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
@@ -776,6 +777,18 @@ xdrm_cdev_mmap_single(struct cdev *cdev, vm_ooffset_t *offset, vm_size_t size,
 /* ── Registering devices (drivers call these) ────────────────────────── */
 
 #define XDRM_GID_VIDEO	44
+
+/* (libudev-devd goes by the alias's name: with drm/N it says nothing.) */
+void
+xdrm_tell_hotplug(struct xdrm_device *dev)
+{
+	char data[32];
+
+	if (!dev->registered)
+		return;
+	snprintf(data, sizeof(data), "cdev=dri/card%d", dev->minor);
+	devctl_notify("DRM", "CONNECTOR", "HOTPLUG", data);
+}
 
 int
 xdrm_device_register(struct xdrm_device *dev)

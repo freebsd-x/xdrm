@@ -2075,6 +2075,63 @@ TEST_F(Second, AnotherMonitorAfterSleep) {
     EXPECT_EQ(2u, sim_two_port());
 }
 
+TEST_F(Second, ProgramsAreToldWhenOneComesOrGoes) {
+    sim_plug('B', nullptr, 0, SIM_MON_OK);
+    begin();
+    ASSERT_EQ(0, on(screenful(1)));
+    const unsigned told = xdrm_test_hotplugs();
+    const auto wait = [&] {
+        xdrm_test_advance(2100000000);
+        xdrm_test_work();
+        return xdrm_test_hotplugs() - told;
+    };
+    EXPECT_EQ(0u, wait());
+    EXPECT_EQ(0u, wait());
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    EXPECT_EQ(1u, wait());
+    EXPECT_EQ(1u, wait()) << "once";
+    EXPECT_EQ(1, look());
+    ASSERT_EQ(0, light(dumb(1920, 1080, 2)));
+    frames(2);
+    EXPECT_EQ(2u, sim_two_pixel(0, 0));
+    sim_plug('B', nullptr, 0, SIM_MON_OK);
+    EXPECT_EQ(2u, wait());
+    EXPECT_EQ(-1, look());
+    ASSERT_EQ(0, dark());
+    // Somebody else saw it first (the sysctl): the programs are told all the same.
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    char line[256];
+    xi_ports_status(xdrm_test_device(), line, sizeof(line));
+    EXPECT_EQ(3u, wait());
+    // Nobody asks the hardware on the text console or asleep.
+    ASSERT_EQ(0, drmDropMaster(fd));
+    wait();
+    sim_plug('B', nullptr, 0, SIM_MON_OK);
+    EXPECT_EQ(3u, wait());
+    ASSERT_EQ(0, drmSetMaster(fd));
+    EXPECT_EQ(4u, wait());
+}
+
+TEST_F(Second, OneThatComesWhileItSleepsIsTold) {
+    sim_set_panel_off(true);
+    sim_plug('B', nullptr, 0, SIM_MON_OK);
+    begin();
+    ASSERT_EQ(0, on(screenful(1)));
+    const unsigned told = xdrm_test_hotplugs();
+    ASSERT_EQ(0, xi_display_suspend(xdrm_test_device()));
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    const unsigned reads = sim_i2c_reads();
+    xdrm_test_advance(2100000000);
+    xdrm_test_work();
+    EXPECT_EQ(reads, sim_i2c_reads()) << "nothing is asked while it sleeps";
+    sim_power_loss();
+    frames(30);
+    ASSERT_EQ(0, xi_display_resume(xdrm_test_device()));
+    xdrm_test_advance(2100000000);
+    xdrm_test_work();
+    EXPECT_EQ(told + 1, xdrm_test_hotplugs());
+}
+
 TEST_F(Second, NoDeepSleepWhileItIsLit) {
     std::vector<uint8_t> file = dmcFile();
     sim_set_psr(1, 4 << 1);
