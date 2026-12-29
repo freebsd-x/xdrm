@@ -403,16 +403,24 @@ show_cursor(struct xi_mon *m)
 	m->cursor_on = true;
 }
 
+unsigned
+xi_mon_underruns(struct xi_mon *m)
+{
+
+	if (m->lit && (rd(m, XI_DE_PIPE_IIR(PIPE)) & XI_PIPE_UNDERRUN)) {
+		wr(m, XI_DE_PIPE_IIR(PIPE), XI_PIPE_UNDERRUN);
+		m->underruns++;
+	}
+	return (m->underruns);
+}
+
 void
 xi_mon_show(struct xi_mon *m, const struct xdrm_atomic_state *st)
 {
 
 	if (!m->lit)
 		return;
-	if (rd(m, XI_DE_PIPE_IIR(PIPE)) & XI_PIPE_UNDERRUN) {
-		wr(m, XI_DE_PIPE_IIR(PIPE), XI_PIPE_UNDERRUN);
-		m->underruns++;
-	}
+	(void)xi_mon_underruns(m);
 	if (st == NULL || st->planes[m->primary->index] != NULL)
 		show_primary(m);
 	if (st == NULL || st->planes[m->cursor->index] != NULL)

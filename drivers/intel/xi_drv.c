@@ -400,7 +400,7 @@ xi_underruns(struct xdrm_device *dev)
 
 	xdrm_lock_lock(dev->lock);
 	count_underruns(x);
-	n = x->underruns;
+	n = x->underruns + xi_mon_underruns(&x->mon);
 	xdrm_lock_unlock(dev->lock);
 	return (n);
 }

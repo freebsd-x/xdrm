@@ -70,6 +70,8 @@ bool xi_mon_in(const struct xi_mon *m, const struct xdrm_atomic_state *st);
  */
 const char *xi_mon_on(struct xi_mon *m, uint32_t first, uint32_t last);
 void xi_mon_show(struct xi_mon *m, const struct xdrm_atomic_state *st);
+/* Times its picture was seen to run out of data. */
+unsigned xi_mon_underruns(struct xi_mon *m);
 void xi_mon_off(struct xi_mon *m);
 uint64_t xi_mon_vblank_elapsed(struct xi_mon *m);
 

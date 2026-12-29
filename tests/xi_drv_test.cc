@@ -2173,6 +2173,18 @@ TEST_F(Second, TakesTheHalfNobodyUses) {
     EXPECT_EQ(891u, sim_reg(0x7117c) >> 16);
 }
 
+TEST_F(Second, ItsUnderrunsCountToo) {
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    begin();
+    ASSERT_EQ(0, on(screenful(1)));
+    ASSERT_EQ(0, light(dumb(1920, 1080, 2)));
+    frames(2);
+    EXPECT_EQ(0u, xi_underruns(xdrm_test_device()));
+    sim_two_underrun();
+    EXPECT_EQ(1u, xi_underruns(xdrm_test_device()));
+    EXPECT_EQ(1u, xi_underruns(xdrm_test_device())) << "seen once";
+}
+
 TEST_F(Second, OneThatSaysNothingStillGetsAPicture) {
     sim_plug('B', tv.data(), tv.size(), SIM_MON_DEAF);
     begin();
