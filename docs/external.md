@@ -32,8 +32,9 @@ a second port, pipe, PLL and a monitor), then tried on the laptop.
    device entries only. Without a VBT: no external ports (as now).
    Sim: a VBT blob in its OpRegion.
    *Written: `drivers/intel/xi_vbt.c`, tests/xi_vbt_test.cc, and
-   `xi_dump --ports` to see a machine's (root, read only). The driver does
-   not use it yet.*
+   `xi_dump --ports` to see a machine's (root, read only). The driver reads
+   it as it attaches. The UX331UAL's (2026-12-29): DDI B HDMI on pin 5, C
+   HDMI on pin 4, D DisplayPort and HDMI on pin 6 with AUX D.*
 
 2. **Plugged in or not.** South display hot-plug: enable detection for
    DDI B/C/D (PCH_PORT_HOTPLUG / SHOTPLUG_CTL), read the live state
@@ -42,11 +43,16 @@ a second port, pipe, PLL and a monitor), then tried on the laptop.
    asking for attention (link lost): retrain then. Each change: the
    connector's status, and a hot-plug event to userland (see 9).
    Sim: plug and unplug a monitor; the bits and the interrupt.
+   *Written but for the interrupt (`drivers/intel/xi_ports.c`): looked at as
+   the driver attaches and whenever `sysctl dev.drmn.0.ports` is read, which
+   says what is in each socket. `hw.xdrm_intel.ports=0` leaves it all alone.*
 
 3. **The monitor's EDID.** HDMI: over GMBUS (the south display's I2C
    controller) on the VBT's pin. DP: over AUX with xdrm_dp. Its modes
    to the connector (the framework parses them).
    Sim: GMBUS registers and a monitor's EDID.
+   *HDMI's written, and shown by the same sysctl. No connector for programs
+   yet: it comes with a picture.*
 
 4. **Power for the port and a second pipe.** The DDI B/C/D IO power wells
    and power well 2 (pipes B and C need it; the panel alone may not) on

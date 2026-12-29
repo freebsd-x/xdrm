@@ -64,6 +64,154 @@ static int cd_level;
 
 static void edid_reset(void);
 
+/* ── Sockets for monitors ──────────────────────────────────────────── */
+
+static const void *ports_vbt;
+static struct { const uint8_t *edid; size_t len; int mode; bool refused; } mon[3];
+static struct {
+	int at;			/* whose pin, or -1 */
+	unsigned from, left;	/* the message */
+	bool active, nak, waiting;
+} bus;
+static unsigned i2c_reads;
+
+void sim_set_ports(const void *vbt) { ports_vbt = vbt; }
+unsigned sim_i2c_reads(void) { return (i2c_reads); }
+
+void
+sim_plug(char ddi, const uint8_t *e, size_t len, int mode)
+{
+	unsigned i = (unsigned)(ddi - 'B');
+
+	mon[i].edid = e;
+	mon[i].len = len;
+	mon[i].mode = mode;
+	mon[i].refused = false;
+	if (regs[0xc4030 / 4] & (0x10u << (i * 8)))	/* it is watched */
+		regs[0xc4030 / 4] |= 2u << (i * 8);
+}
+
+static void
+mon_reset(void)
+{
+
+	ports_vbt = NULL;
+	memset(mon, 0, sizeof(mon));
+	memset(&bus, 0, sizeof(bus));
+	bus.at = -1;
+	i2c_reads = 0;
+	regs[0xc2020 / 4] = 0x1000;	/* (a gate that is not GMBUS's) */
+}
+
+static bool
+mon_reg(uint32_t reg)
+{
+
+	return (reg == 0xc4000 || reg == 0xc4030 || reg == 0xc2020 ||
+	    (reg >= 0xc5100 && reg <= 0xc5120));
+}
+
+static uint32_t
+mon_rd(uint32_t reg)
+{
+	uint32_t v = 0;
+	unsigned i;
+
+	if (regs[0x45504 / 4] & 3)
+		bad++;			/* the display may be asleep */
+	switch (reg) {
+	case 0xc4000:			/* live, where watched */
+		for (i = 0; i < 3; i++)
+			if (mon[i].edid != NULL &&
+			    (regs[0xc4030 / 4] & (0x10u << (i * 8))))
+				v |= 1u << (21 + i);
+		return (v);
+	case 0xc5108:
+		if (bus.nak)
+			return (1u << 10);
+		if (bus.active && bus.at >= 0 && mon[bus.at].mode == SIM_MON_HANGS)
+			return (1u << 9);
+		return ((bus.active ? 1u << 9 : 0) | (bus.left > 0 ? 1u << 11 : 0) |
+		    (bus.waiting ? 1u << 14 : 0));
+	case 0xc510c:
+		if (bus.left == 0)
+			bad++;
+		for (i = 0; i < 4 && bus.left > 0; i++, bus.left--, bus.from++)
+			v |= (uint32_t)(bus.from < mon[bus.at].len ?
+			    mon[bus.at].edid[bus.from] : 0xff) << (i * 8);
+		bus.waiting = bus.left == 0;
+		return (v);
+	}
+	return (regs[reg / 4]);
+}
+
+static void
+mon_wr(uint32_t reg, uint32_t val)
+{
+	static const int pin_of[8] = { -1, -1, -1, -1, 1, 0, 2, -1 };
+
+	if (regs[0x45504 / 4] & 3)
+		bad++;
+	switch (reg) {
+	case 0xc4030:			/* events: write 1 to clear */
+		regs[reg / 4] = (val & ~0x03030303u) |
+		    (regs[reg / 4] & 0x03030303u & ~val);
+		return;
+	case 0xc2020:
+		if (((val ^ regs[reg / 4]) & ~0x80000000u) != 0)
+			bad++;		/* another's gate */
+		break;
+	case 0xc5100:
+		if (bus.active)
+			bad++;		/* in the middle of a message */
+		if ((val & ~7u) != 0)
+			bad++;		/* 100 kHz */
+		bus.at = pin_of[val & 7];
+		break;
+	case 0xc5104:
+		if (val & 0x80000000) {
+			memset(&bus, 0, sizeof(bus));
+			bus.at = -1;
+			break;
+		}
+		if (val == 0)
+			break;
+		if (!(regs[0xc2020 / 4] & 0x80000000) || !(val & 0x40000000))
+			bad++;
+		if ((val >> 25 & 7) == 4) {		/* stop */
+			if (!bus.waiting)
+				bad++;
+			bus.active = bus.waiting = false;
+			break;
+		}
+		if ((val >> 25 & 7) != 3 || (val & 0xff) != 0xa1 || bus.active)
+			bad++;
+		i2c_reads++;
+		bus.from = val >> 8 & 0xff;
+		bus.left = val >> 16 & 0x1ff;
+		if (bus.left == 0 || bus.left > 256)
+			bad++;
+		if (bus.at < 0 || mon[bus.at].edid == NULL ||
+		    mon[bus.at].mode == SIM_MON_DEAF ||
+		    (mon[bus.at].mode == SIM_MON_REFUSES_ONCE && !mon[bus.at].refused)) {
+			if (bus.at >= 0)
+				mon[bus.at].refused = true;
+			bus.nak = true;
+			bus.left = 0;
+			break;
+		}
+		bus.active = true;
+		break;
+	case 0xc5110: case 0xc5120:
+		if (val != 0)
+			bad++;
+		break;
+	default:
+		bad++;
+	}
+	regs[reg / 4] = val;
+}
+
 static uint64_t
 line_ns(uint64_t lines)
 {
@@ -192,6 +340,7 @@ sim_reset(void)
 	pokes = 0;
 	psr_asked = false;
 	edid_reset();
+	mon_reset();
 }
 
 /*
@@ -524,6 +673,8 @@ sim_rd(void *arg, uint32_t reg)
 		return ((uint32_t)(ptes[(reg - 0x800000) / 8] >>
 		    (reg & 4 ? 32 : 0)));
 	n = vblanks(&start);
+	if (mon_reg(reg))
+		return (mon_rd(reg));
 	if (reg == 0x64010 && (aux_mode == SIM_AUX_STUCK ||
 	    xdrm_test_now() < aux_done))
 		return (0x80000000);
@@ -578,6 +729,10 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 	}
 	if (reg > 0x64010 && reg < 0x64028) {
 		regs[reg / 4] = val;
+		return;
+	}
+	if (mon_reg(reg)) {
+		mon_wr(reg, val);
 		return;
 	}
 	/* The firmware's mailbox: not the display's state. */
@@ -890,6 +1045,7 @@ sim_create(const char **why)
 	hw.dc = dc_asked;
 	hw.dmc = dmc_img;
 	hw.dmc_len = dmc_len;
+	hw.ports = ports_vbt;
 	error = xi_create(&hw, &dev, why);
 	xdrm_test_set_device(error == 0 ? dev : NULL);
 	return (error);

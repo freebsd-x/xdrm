@@ -26,6 +26,7 @@
 #include "xi_dmc.h"
 #include "xi_drv.h"
 #include "xi_link.h"
+#include "xi_ports.h"
 #include "xi_readout.h"
 #include "xi_wm.h"
 
@@ -133,6 +134,7 @@ struct xi {
 	bool link_ours;		/* can be stopped and started */
 	bool asleep;		/* it is stopped */
 	uint64_t line_ps;	/* one scanline, picoseconds */
+	struct xi_ports ports;	/* for monitors */
 };
 
 static const uint32_t primary_formats[] = {
@@ -1266,6 +1268,50 @@ xi_dc_status(struct xdrm_device *dev, char *buf, size_t len)
 	xdrm_lock_unlock(dev->lock);
 }
 
+/* ── Monitors ────────────────────────────────────────────────────────── */
+
+/* Under the device's lock. The south display is not to be asked while the
+ * display may sleep. */
+static void
+ports_look(struct xi *x)
+{
+	char line[128];
+	unsigned i;
+
+	if (x->ports.n == 0)
+		return;
+	dc_off(x);
+	if (xi_ports_look(&x->ports))
+		for (i = 0; x->hw.log != NULL && i < x->ports.n; i++) {
+			if (!x->ports.at[i].mon.plugged)
+				continue;
+			xi_ports_describe(&x->ports, i, line, sizeof(line));
+			x->hw.log(x->hw.arg, line);
+		}
+	dc_update(x);
+}
+
+void
+xi_ports_status(struct xdrm_device *dev, char *buf, size_t len)
+{
+	struct xi *x = dev->priv;
+	unsigned i;
+	size_t n = 0;
+
+	if (len == 0)
+		return;
+	xdrm_lock_lock(dev->lock);
+	ports_look(x);
+	snprintf(buf, len, "%s", x->ports.n == 0 ? "none known" : "");
+	for (i = 0; i < x->ports.n && n + 1 < len; i++) {
+		if (i > 0)
+			buf[n++] = '\n';
+		xi_ports_describe(&x->ports, i, buf + n, len - n);
+		n += strlen(buf + n);
+	}
+	xdrm_lock_unlock(dev->lock);
+}
+
 /*
  * With nothing new for some frames the panel shows its own copy of the
  * picture, and the link and the display's memory reads rest. Anything new
@@ -1843,6 +1889,11 @@ xi_display_resume(struct xdrm_device *dev)
 			show(dev, NULL);
 		else
 			show_console(x);
+		if (x->ports.n > 0) {
+			dc_off(x);
+			xi_ports_start(&x->ports);
+			dc_update(x);
+		}
 	}
 	xdrm_lock_unlock(dev->lock);
 	if (why == NULL)
@@ -2067,6 +2118,12 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	error = ENOMEM;
 	if (!dc_gpu_init(x))
 		goto fail;
+	xi_ports_init(&x->ports, &x->hw, hw->ports);
+	x->hw.ports = NULL;		/* (copied) */
+	xi_ports_start(&x->ports);
+	xdrm_lock_lock(dev->lock);
+	ports_look(x);
+	xdrm_lock_unlock(dev->lock);
 	*out = dev;
 	return (0);
 fail:

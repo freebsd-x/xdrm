@@ -230,6 +230,36 @@
 #define   XI_PWM_PERIOD(v)	((v) >> 16)
 #define   XI_PWM_DUTY(v)	((v) & 0xffff)
 
+/* The south display's clocks; GMBUS's must run while it is used. */
+#define XI_SOUTH_GATE		0xc2020
+#define   XI_GMBUS_GATE_OFF	(1u << 31)
+/* Monitors plugged in: now (SDEISR), and what happened since it was last
+ * written back. A byte for each of ports B, C, D (and A). */
+#define XI_SDEISR		0xc4000
+#define   XI_SDE_PLUGGED_B	(1u << 21)	/* C 22, D 23 */
+#define XI_HOTPLUG		0xc4030
+#define   XI_HOTPLUG_ON_B	(1u << 4)
+#define   XI_HOTPLUG_LONG_B	(1u << 1)	/* in or out; bit 0: a short pulse */
+#define   XI_HOTPLUG_EVENTS	0x03030303u
+/* The I2C bus to a monitor's description. */
+#define XI_GMBUS0		0xc5100
+#define   XI_GMBUS_100KHZ	(0u << 8)	/* and the pin */
+#define XI_GMBUS1		0xc5104
+#define   XI_GMBUS_CLEAR	(1u << 31)
+#define   XI_GMBUS_READY	(1u << 30)	/* ours */
+#define   XI_GMBUS_STOP		(4u << 25)
+#define   XI_GMBUS_INDEX	(2u << 25)
+#define   XI_GMBUS_WAIT		(1u << 25)
+#define   XI_GMBUS_READ		1u
+#define XI_GMBUS2		0xc5108
+#define   XI_GMBUS_WAITING	(1u << 14)
+#define   XI_GMBUS_HW_READY	(1u << 11)
+#define   XI_GMBUS_NAK		(1u << 10)
+#define   XI_GMBUS_ACTIVE	(1u << 9)
+#define XI_GMBUS3		0xc510c		/* four bytes */
+#define XI_GMBUS4		0xc5110
+#define XI_GMBUS5		0xc5120
+
 /* The DisplayPort AUX channel of port A.. (five data registers follow). */
 #define XI_AUX_CTL(port)	(0x64010u + (uint32_t)(port) * 0x100)
 #define   XI_AUX_BUSY		(1u << 31)	/* write: send */

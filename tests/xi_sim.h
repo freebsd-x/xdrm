@@ -50,6 +50,13 @@ enum { SIM_LINK_OK, SIM_LINK_DEAD, SIM_LINK_NO_SYMBOLS };
 void sim_set_link(int mode);
 uint8_t *sim_edid(void);	/* 256 bytes, to spoil */
 const char *sim_log_line(void);	/* what the driver last said */
+/* Monitors: xi_hw.ports (a struct xi_vbt, kept by the caller, until
+ * sim_reset); what is in socket 'B', 'C' or 'D': an EDID of so many bytes
+ * (on its pin: 5, 4, 6), an odd one, or nothing (NULL). */
+void sim_set_ports(const void *vbt);
+enum { SIM_MON_OK, SIM_MON_DEAF, SIM_MON_REFUSES_ONCE, SIM_MON_HANGS };
+void sim_plug(char ddi, const uint8_t *edid, size_t len, int mode);
+unsigned sim_i2c_reads(void);	/* messages asked of monitors */
 void sim_set_hw_cursor(bool on);
 /* The firmware's memory latencies for the watermarks, us; or no answer. */
 void sim_set_latency(const uint8_t us[8]);

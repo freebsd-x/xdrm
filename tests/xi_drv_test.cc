@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../os/user/xdrm_test.h"
+#include "../drivers/intel/xi_vbt.h"
 #include "xi_sim.h"
 
 extern "C" {  // xi_drv.h, which is not for C++ with libdrm's headers
@@ -23,6 +24,7 @@ int xi_set_brightness(struct xdrm_device*, unsigned percent);
 unsigned xi_underruns(struct xdrm_device*);
 void xi_psr_status(struct xdrm_device*, char*, size_t);
 void xi_dc_status(struct xdrm_device*, char*, size_t);
+void xi_ports_status(struct xdrm_device*, char*, size_t);
 int xi_display_suspend(struct xdrm_device*);
 int xi_display_resume(struct xdrm_device*);
 void xi_dc_gpu(struct xdrm_device*, bool);
@@ -1632,6 +1634,145 @@ TEST_F(Intel, LeavesUnderrunsAloneIfTheyWouldInterrupt) {
     EXPECT_EQ(0xffffffffu, sim_reg(0x44404));
     sim_underrun();
     EXPECT_EQ(0u, xi_underruns(xdrm_test_device()));
+}
+
+// ── Monitors ──
+
+// The laptop's: a panel, two HDMI sockets, one for both.
+xi_vbt laptop() {
+    xi_vbt v{};
+    v.version = 212;
+    v.nports = 4;
+    v.port[0].ddi = 'A', v.port[0].panel = true;
+    v.port[1].ddi = 'B', v.port[1].hdmi = true, v.port[1].ddc_pin = 5;
+    v.port[2].ddi = 'C', v.port[2].hdmi = true, v.port[2].ddc_pin = 4;
+    v.port[3].ddi = 'D', v.port[3].hdmi = v.port[3].dp = true, v.port[3].ddc_pin = 6;
+    return v;
+}
+
+void sum(uint8_t* block) {
+    uint8_t s = 0;
+    for (int i = 0; i < 127; i++) s = uint8_t(s + block[i]);
+    block[127] = uint8_t(-s);
+}
+
+// A monitor of 1920x1080 at 60 Hz, with a second block.
+std::vector<uint8_t> monitor(const char* name = "TV") {
+    std::vector<uint8_t> e(256);
+    const uint8_t head[] = {0, 255, 255, 255, 255, 255, 255, 0, 0x04, 0x72};  // ACR
+    memcpy(e.data(), head, sizeof(head));
+    const uint8_t full_hd[18] = {0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0, 0x0f, 0x28, 0x21, 0, 0, 0x1e};
+    memcpy(&e[54], full_hd, 18);
+    e[75] = 0xfc;
+    snprintf(reinterpret_cast<char*>(&e[77]), 13, "%s\n", name);
+    e[126] = 1;
+    e[128] = 2;
+    sum(&e[0]);
+    sum(&e[128]);
+    return e;
+}
+
+std::string ports() {
+    char b[512];
+    xi_ports_status(xdrm_test_device(), b, sizeof(b));
+    return b;
+}
+
+struct Monitors : Intel {
+    xi_vbt vbt = laptop();
+    std::vector<uint8_t> tv = monitor();
+    void SetUp() override {
+        Intel::SetUp();
+        sim_set_ports(&vbt);
+    }
+};
+
+TEST_F(Intel, WithoutATableThereAreNoSockets) {
+    start();
+    EXPECT_EQ("none known", ports());
+}
+
+TEST_F(Monitors, SaysWhatIsPluggedInAtTheStart) {
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    start();
+    EXPECT_STREQ("DDI B: ACR TV, 1920x1080 at 60 Hz, 148500 kHz", sim_log_line());
+    EXPECT_EQ("DDI B: ACR TV, 1920x1080 at 60 Hz, 148500 kHz\nDDI C: nothing\nDDI D: nothing", ports());
+    EXPECT_EQ(2u, sim_i2c_reads()) << "asked once: two blocks";
+}
+
+TEST_F(Monitors, SeesItComeAndGo) {
+    start();
+    EXPECT_EQ("DDI B: nothing\nDDI C: nothing\nDDI D: nothing", ports());
+    sim_plug('C', tv.data(), tv.size(), SIM_MON_OK);
+    EXPECT_NE(std::string::npos, ports().find("DDI C: ACR TV, 1920x1080"));
+    sim_plug('C', nullptr, 0, SIM_MON_OK);
+    EXPECT_NE(std::string::npos, ports().find("DDI C: nothing"));
+    EXPECT_EQ(0u, sim_reg(0xc4030) & 0x03030303) << "seen, and said so";
+}
+
+TEST_F(Monitors, AnotherOneBetweenTwoLooksIsNoticed) {
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    start();
+    const auto desk = monitor("Desk");
+    sim_plug('B', nullptr, 0, SIM_MON_OK);
+    sim_plug('B', desk.data(), desk.size(), SIM_MON_OK);
+    EXPECT_NE(std::string::npos, ports().find("DDI B: ACR Desk"));
+}
+
+TEST_F(Monitors, OneThatRefusesOnceIsAskedAgain) {
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_REFUSES_ONCE);
+    start();
+    EXPECT_NE(std::string::npos, ports().find("DDI B: ACR TV"));
+}
+
+TEST_F(Monitors, OneThatDoesNotAnswerIsNotAskedForEver) {
+    for (const int how : {SIM_MON_DEAF, SIM_MON_HANGS}) {
+        sim_reset();
+        sim_set_ports(&vbt);
+        sim_plug('B', tv.data(), tv.size(), how);
+        const char* why = nullptr;
+        ASSERT_EQ(0, sim_create(&why));
+        for (int i = 0; i < 5; i++) EXPECT_NE(std::string::npos, ports().find("DDI B: something that does not say what it is"));
+        const unsigned asked = sim_i2c_reads();
+        (void)ports();
+        EXPECT_EQ(asked, sim_i2c_reads());
+        xdrm_test_destroy_device();
+    }
+}
+
+TEST_F(Monitors, ASpoiledDescriptionIsNotBelieved) {
+    tv[60] ^= 1;
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    start();
+    EXPECT_NE(std::string::npos, ports().find("DDI B: something that does not say what it is"));
+}
+
+TEST_F(Monitors, AreWatchedAgainAfterSleep) {
+    sim_set_panel_off(true);
+    start();
+    ASSERT_EQ(0, on(screenful(1)));
+    ASSERT_EQ(0, xi_display_suspend(xdrm_test_device()));
+    sim_power_loss();
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    frames(30);  // (the panel's rest without power)
+    ASSERT_EQ(0, xi_display_resume(xdrm_test_device()));
+    EXPECT_NE(std::string::npos, ports().find("DDI B: ACR TV"));
+}
+
+// The south display is not to be asked in deep sleep: it ends for that, and goes on after.
+TEST_F(Monitors, LookingEndsDeepSleepForAMoment) {
+    std::vector<uint8_t> file = dmcFile();
+    sim_set_psr(1, 4 << 1);
+    sim_ask_psr(true);
+    sim_set_reg(0x45400, 0xa | kPw2Req);
+    sim_set_dmc(file.data(), file.size(), 6);
+    start();
+    ASSERT_EQ(0, on(screenful(1)));
+    frames(1);
+    ASSERT_EQ(2u, sim_reg(0x45504) & 3) << dcStatus();
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    EXPECT_NE(std::string::npos, ports().find("DDI B: ACR TV"));
+    EXPECT_EQ(2u, sim_reg(0x45504) & 3) << dcStatus();
 }
 
 }  // namespace

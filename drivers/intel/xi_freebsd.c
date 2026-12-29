@@ -19,6 +19,9 @@
 #include <sys/sysctl.h>
 #include <sys/cons.h>
 
+#include <vm/vm.h>
+#include <vm/pmap.h>
+
 #include <machine/bus.h>
 #include <machine/resource.h>
 
@@ -33,6 +36,7 @@
 #include "xi_gem.h"
 #include "xi_gt_regs.h"
 #include "xi_regs.h"
+#include "xi_vbt.h"
 
 #define GEN9_GGC	0x50	/* PCI config: graphics control */
 
@@ -52,6 +56,7 @@ struct xi_softc {
 	struct sysctl_ctx_list sysctls;
 	unsigned strays;		/* in a row; the handler's */
 	const struct firmware *dmc;	/* the DMC's program, or NULL */
+	struct xi_vbt ports;		/* the sockets for monitors */
 };
 
 static uint32_t
@@ -313,6 +318,52 @@ xi_dmc_get(struct xi_softc *sc, struct xi_hw *hw)
 	hw->dmc_len = sc->dmc->datasize;
 }
 
+/*
+ * The sockets for monitors, from the firmware's table in memory. Without one
+ * there are none. hw.xdrm_intel.ports=0: not looked for.
+ */
+static void
+xi_ports_get(struct xi_softc *sc, struct xi_hw *hw)
+{
+	uint32_t at = pci_read_config(sc->self, XI_OPREGION_PCI, 4);
+	const char *why = "the firmware left no table";
+	uint64_t addr = 0;
+	size_t off = 0, size = 0;
+	void *region, *vbt = NULL;
+	int on = 1;
+
+	TUNABLE_INT_FETCH("hw.xdrm_intel.ports", &on);
+	if (on == 0)
+		return;
+	if (at != 0 && at != 0xffffffff) {
+		region = pmap_mapbios(at, XI_OPREGION_SIZE);
+		why = xi_opregion_vbt(region, at, &off, &addr, &size);
+		if (why == NULL && addr == 0)
+			why = xi_vbt_parse((const char *)region + off, size,
+			    &sc->ports);
+		else if (why == NULL) {
+			vbt = pmap_mapbios(addr, size);
+			why = xi_vbt_parse(vbt, size, &sc->ports);
+			pmap_unmapbios(vbt, size);
+		}
+		pmap_unmapbios(region, XI_OPREGION_SIZE);
+	}
+	if (why != NULL)
+		device_printf(sc->self, "no sockets for monitors: %s\n", why);
+	else
+		hw->ports = &sc->ports;
+}
+
+static int
+xi_sysctl_ports(SYSCTL_HANDLER_ARGS)
+{
+	struct xi_softc *sc = arg1;
+	char buf[512];
+
+	xi_ports_status(sc->dev, buf, sizeof(buf));
+	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
+}
+
 static void
 xi_dmc_put(struct xi_softc *sc)
 {
@@ -451,6 +502,7 @@ xi_attach(device_t dev)
 	hw.psr = true;
 	TUNABLE_BOOL_FETCH("hw.xdrm_intel.psr", &hw.psr);
 	xi_dmc_get(sc, &hw);
+	xi_ports_get(sc, &hw);
 	error = xi_create(&hw, &sc->dev, &why);
 	if (error != 0) {
 		device_printf(dev, "cannot take over the screen: %s\n",
@@ -487,6 +539,10 @@ xi_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "dc", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    xi_sysctl_dc, "A", "the display's deep sleeps");
+	SYSCTL_ADD_PROC(&sc->sysctls,
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ports", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    xi_sysctl_ports, "A", "the sockets for monitors and what is in them");
 	/* Batches run in the order they are asked for, whoever asks. */
 	if (sc->gt != NULL)
 		SYSCTL_ADD_INT(&sc->sysctls,

@@ -7,6 +7,7 @@
 #define XI_DRV_H
 
 #include "xdrm/xdrm.h"
+#include "xi_vbt.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,12 +45,16 @@ struct xi_hw {
 	unsigned dc;
 	const void *dmc;
 	size_t dmc_len;
+	const struct xi_vbt *ports;	/* the machine's, or NULL */
 };
 
 /* Panel self refresh as it is now, in words. */
 void xi_psr_status(struct xdrm_device *dev, char *buf, size_t len);
 /* ...and the deep sleeps. */
 void xi_dc_status(struct xdrm_device *dev, char *buf, size_t len);
+/* The sockets for monitors and what is plugged in, looked at now: a
+ * line for each. */
+void xi_ports_status(struct xdrm_device *dev, char *buf, size_t len);
 /* No deep sleep while the GPU is awake, nor for a little after. Does
  * not sleep: for xi_hw.gpu_awake. */
 void xi_dc_gpu(struct xdrm_device *dev, bool awake);
