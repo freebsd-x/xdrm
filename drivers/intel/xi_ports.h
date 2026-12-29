@@ -23,6 +23,7 @@ struct xi_ports {
 	struct {
 		struct xi_vbt_port port;
 		struct xi_monitor mon;
+		unsigned gone;	/* looks it has been missing on, in a row */
 	} at[XI_VBT_MAX_PORTS];
 };
 

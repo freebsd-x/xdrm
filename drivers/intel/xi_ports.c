@@ -14,6 +14,7 @@
 #define EDID_ADDR	0x50
 #define EDID_BLOCK	128
 #define EDID_TRIES	3	/* until it is plugged in again */
+#define GONE_LOOKS	2
 
 static inline uint32_t
 rd(const struct xi_hw *hw, uint32_t reg)
@@ -189,11 +190,31 @@ xi_ports_look(struct xi_ports *p)
 		size_t had = m->edid_len;
 
 		now = (live & XI_SDE_PLUGGED_B << (port->ddi - 'B')) != 0;
+		/*
+		 * Gone on two looks in a row, not one: a TV switching on (or to
+		 * another input) lets go of the line for a moment, and switched
+		 * off and on for it, it has to find the picture again.
+		 */
+		if (m->plugged && !now && ++p->at[i].gone < GONE_LOOKS)
+			continue;
+		p->at[i].gone = 0;
 		/* Out and in again since the last look: maybe another one. */
 		if (now != m->plugged ||
 		    (events & XI_HOTPLUG_LONG_B << shift(port)) != 0) {
+			const struct xi_monitor was = *m;
+
 			memset(m, 0, sizeof(*m));
 			m->plugged = now;
+			/* The same one back (or one that can't say yet): as it was. */
+			if (now && was.plugged && port->hdmi && port->ddc_pin != 0 &&
+			    was.edid_len != 0) {
+				read_edid(p, port, m);
+				if (m->edid_len == 0 || (m->edid_len == was.edid_len &&
+				    memcmp(m->edid, was.edid, was.edid_len) == 0)) {
+					*m = was;
+					continue;
+				}
+			}
 			had = 0;
 			changed = true;
 		}

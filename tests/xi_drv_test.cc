@@ -1759,6 +1759,7 @@ TEST_F(Monitors, SeesItComeAndGo) {
     sim_plug('C', tv.data(), tv.size(), SIM_MON_OK);
     EXPECT_NE(std::string::npos, ports().find("DDI C: ACR TV, 1920x1080"));
     sim_plug('C', nullptr, 0, SIM_MON_OK);
+    EXPECT_NE(std::string::npos, ports().find("DDI C: ACR TV")) << "gone on one look only: still there";
     EXPECT_NE(std::string::npos, ports().find("DDI C: nothing"));
     EXPECT_EQ(0u, sim_reg(0xc4030) & 0x03030303) << "seen, and said so";
 }
@@ -1880,6 +1881,7 @@ TEST_F(Second, IsOfferedWithItsModes) {
     EXPECT_TRUE(full.type & DRM_MODE_TYPE_PREFERRED);
     EXPECT_EQ(-1, look(1)) << "nothing in the next socket";
     sim_plug('B', nullptr, 0, SIM_MON_OK);
+    EXPECT_EQ(1, look()) << "gone on one look only";
     EXPECT_EQ(-1, look()) << "pulled out";
 }
 
@@ -2150,6 +2152,7 @@ TEST_F(Second, ProgramsAreToldWhenOneComesOrGoes) {
     frames(2);
     EXPECT_EQ(2u, sim_two_pixel(0, 0));
     sim_plug('B', nullptr, 0, SIM_MON_OK);
+    EXPECT_EQ(1u, wait()) << "gone on one look only";
     EXPECT_EQ(2u, wait());
     EXPECT_EQ(-1, look());
     ASSERT_EQ(0, dark());
@@ -2165,7 +2168,39 @@ TEST_F(Second, ProgramsAreToldWhenOneComesOrGoes) {
     sim_plug('B', nullptr, 0, SIM_MON_OK);
     EXPECT_EQ(3u, wait());
     ASSERT_EQ(0, drmSetMaster(fd));
+    wait();                               // (gone on two looks)
     EXPECT_EQ(4u, wait());
+}
+
+// A TV switching on lets go of the line for a moment, and is back on the next look
+// (with the same description, perhaps after saying it went): nobody's told, and
+// its picture isn't stopped and started again for it.
+TEST_F(Second, ATvLettingGoForAMomentIsKeptOn) {
+    begin();
+    ASSERT_EQ(0, on(screenful(1)));
+    ASSERT_EQ(0, light(dumb(1920, 1080, 2)));
+    frames(2);
+    const unsigned told = xdrm_test_hotplugs(), lit = sim_two_times();
+    const auto wait = [&] {
+        xdrm_test_advance(2100000000);
+        xdrm_test_work();
+        return xdrm_test_hotplugs() - told;
+    };
+    sim_plug('B', nullptr, 0, SIM_MON_OK);
+    EXPECT_EQ(0u, wait());
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    EXPECT_EQ(0u, wait()) << "back, the same one";
+    EXPECT_EQ(0u, wait());
+    EXPECT_EQ(1, look());
+    frames(2);
+    EXPECT_TRUE(sim_two_lit());
+    EXPECT_EQ(lit, sim_two_times()) << "not lit again";
+    EXPECT_EQ(2u, sim_two_pixel(0, 0));
+    // Another one in its place, though, is told.
+    const auto desk = monitor("Desk");
+    sim_plug('B', nullptr, 0, SIM_MON_OK);
+    sim_plug('B', desk.data(), desk.size(), SIM_MON_OK);
+    EXPECT_EQ(1u, wait());
 }
 
 TEST_F(Second, OneThatComesWhileItSleepsIsTold) {
