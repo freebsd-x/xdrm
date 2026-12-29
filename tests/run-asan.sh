@@ -74,9 +74,9 @@ c++ -std=c++17 $S $(pkg-config --cflags gtest) -I"$X/drivers/radeon" -o "$O/xr_e
 cc -std=c11 $S -Wall -Wextra -Werror -c "$X/drivers/intel/xi_vbt.c" -o "$O/xi_vbt.o"
 c++ -std=c++17 $S $(pkg-config --cflags gtest) -o "$O/xi_vbt_test" "$X/tests/xi_vbt_test.cc" "$O/xi_vbt.o" $(pkg-config --libs gtest_main) -lpthread
 "$O/xi_vbt_test" "$@"
-c++ -std=c++17 $S $I $(pkg-config --cflags gtest) -o "$O/xi_pll_test" "$X/tests/xi_pll_test.cc" "$O/xi_pll.o" $(pkg-config --libs gtest_main) -lpthread
+c++ -std=c++17 $S -I"$X/include" -I"$X/contrib" -I"$X/os/user" $(pkg-config --cflags gtest) -o "$O/xi_pll_test" "$X/tests/xi_pll_test.cc" "$O/xi_pll.o" $(pkg-config --libs gtest_main) -lpthread
 "$O/xi_pll_test" "$@"
-c++ -std=c++17 $S $I $(pkg-config --cflags gtest) -o "$O/xi_hdmi_test" "$X/tests/xi_hdmi_test.cc" "$O/xi_hdmi.o" "$O/xi_pll.o" $(pkg-config --libs gtest_main) -lpthread
+c++ -std=c++17 $S -I"$X/include" -I"$X/contrib" -I"$X/os/user" $(pkg-config --cflags gtest) -o "$O/xi_hdmi_test" "$X/tests/xi_hdmi_test.cc" "$O/xi_hdmi.o" "$O/xi_pll.o" $(pkg-config --libs gtest_main) -lpthread
 "$O/xi_hdmi_test" "$@"
 # The installed Mesa's driver for the Radeon, on it and the made-up card
 # (docs/radeon.md, step 12). Mesa is loaded into the test, so no sanitizers:
