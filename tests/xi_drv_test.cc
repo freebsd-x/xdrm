@@ -38,6 +38,13 @@ int xdrm_set_brightness(struct xdrm_device*, unsigned percent);
 
 namespace {
 
+// The driver goes back to the console's picture a little after the screen is let
+// go of (CONSOLE_WAIT_NS): that long by the test clock, and its worker run.
+void consoleWait() {
+    xdrm_test_advance(500000000ull);
+    (void)xdrm_test_work();
+}
+
 constexpr uint64_t kFrame = 16666667;
 
 struct Dumb {
@@ -160,6 +167,7 @@ TEST_F(Intel, ShowsABufferAndGivesTheScreenBack) {
     EXPECT_GE(sim_surface(), 0x20000000u);
     EXPECT_EQ(0u, sim_console_restores());
     xdrm_test_close(fd);
+    consoleWait();
     fd = -1;
     frames(1);
     EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
@@ -188,6 +196,7 @@ TEST_F(Intel, RegistersAreAsTheFirmwareLeftThemAfterwards) {
     ASSERT_EQ(0, on(dumb(SIM_W + 64, SIM_H, 0, DRM_FORMAT_XBGR8888)));
     frames(2);
     xdrm_test_close(fd);
+    consoleWait();
     fd = -1;
     for (int i = 0; i < 6; i++) EXPECT_EQ(before[i], sim_reg(regs[i])) << i;
 }
@@ -229,6 +238,7 @@ TEST_F(Intel, StaysInStepWithAPanelThatDrifts) {
         ASSERT_TRUE(waitFlip());
         EXPECT_EQ(1u, sim_pixel(9, 9)) << ppm;
         xdrm_test_close(fd);
+        consoleWait();
         fd = -1;
         xdrm_test_destroy_device();
         created = false;
@@ -471,10 +481,12 @@ TEST_F(Intel, PanelPowerOffAndOn) {
         // The console gets it back from the dark as well.
         ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
         ASSERT_EQ(0, drmDropMaster(fd));
+        consoleWait();
         EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
         EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
         ASSERT_EQ(0, drmSetMaster(fd));
         xdrm_test_close(fd);
+        consoleWait();
         fd = -1;
         EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
         EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
@@ -505,6 +517,7 @@ TEST_F(Intel, PanelThatDoesNotComeBack) {
         ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
         EXPECT_STRNE("link: not trained", sim_log_line());
         xdrm_test_close(fd);
+        consoleWait();
         fd = -1;
         xdrm_test_destroy_device();
         created = false;
@@ -525,6 +538,7 @@ TEST_F(Intel, KeepsALinkItDoesNotKnow) {
         EXPECT_EQ(0u, sim_light());
         EXPECT_EQ(val, sim_reg(reg));
         xdrm_test_close(fd);
+        consoleWait();
         fd = -1;
         xdrm_test_destroy_device();
         created = false;
@@ -549,6 +563,7 @@ TEST_F(Intel, LeavesAStrangeLightAlone) {
         EXPECT_EQ(0x55u, sim_pixel(0, 0));
         EXPECT_EQ(val, sim_reg(reg));
         xdrm_test_close(fd);
+        consoleWait();
         fd = -1;
         xdrm_test_destroy_device();
         created = false;
@@ -580,6 +595,7 @@ TEST_F(Intel, AsksThePanelWhatItIs) {
     };
     auto again = [&] {
         xdrm_test_close(fd);
+        consoleWait();
         fd = -1;
         xdrm_test_destroy_device();
         created = false;
@@ -629,6 +645,30 @@ TEST_F(Intel, AsksThePanelWhatItIs) {
     EXPECT_EQ(std::string::npos, std::string(sim_log_line()).find("panel")) << sim_log_line();
 }
 
+// Signing in: the sign-in screen lets go, and the desktop opens the device straight
+// after. The last frame stays up meanwhile, with no console in between.
+TEST_F(Intel, TheNextOneTakesOverFromTheLastFrame) {
+    start();
+    Dumb d = screenful(0x55);
+    ASSERT_EQ(0, on(d));
+    frames(1);
+    const unsigned restores = sim_console_restores();
+    ASSERT_EQ(0, drmDropMaster(fd));
+    frames(2);
+    EXPECT_EQ(0x55u, sim_pixel(0, 0)) << "the last frame, still";
+    int next = xdrm_test_open();          // master: nobody else is
+    consoleWait();
+    EXPECT_EQ(0x55u, sim_pixel(0, 0)) << "no console's picture for the next one";
+    EXPECT_EQ(restores, sim_console_restores());
+    EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
+    xdrm_test_close(next);
+    // That one gone too, with nobody after it: the console's.
+    consoleWait();
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+    EXPECT_EQ(restores + 1, sim_console_restores());
+    ASSERT_EQ(0, drmSetMaster(fd));
+}
+
 // What a VT switch does: the console's picture while nobody is master.
 TEST_F(Intel, AVtSwitchShowsTheConsole) {
     start();
@@ -638,6 +678,7 @@ TEST_F(Intel, AVtSwitchShowsTheConsole) {
     for (int dark = 0; dark < 2; dark++) {
         if (dark) ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
         ASSERT_EQ(0, drmDropMaster(fd));
+        consoleWait();
         frames(1);
         EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
         EXPECT_EQ(unsigned(SIM_LIGHT_MAX), sim_light());
@@ -969,6 +1010,7 @@ TEST_F(Intel, NoSelfRefreshUnlessAskedAndAble) {
     EXPECT_EQ(0u, sim_dpcd(0x170));
     EXPECT_NE(std::string::npos, psrStatus().find("turned off")) << psrStatus();
     xdrm_test_close(fd);
+    consoleWait();
     fd = -1;
     xdrm_test_destroy_device();
     created = false;
@@ -1067,6 +1109,7 @@ TEST_F(Intel, DeepSleepInSelfRefresh) {
     EXPECT_EQ(2u, sim_reg(0x45504) & 3) << dcStatus();
     // Gone: everything as the firmware left it.
     xdrm_test_close(fd);
+    consoleWait();
     fd = -1;
     xdrm_test_destroy_device();
     created = false;
@@ -1204,6 +1247,7 @@ TEST_F(Resume, OnTheConsoleItsPictureComesBack) {
     start();
     ASSERT_EQ(0, on(screenful(0x55)));
     ASSERT_EQ(0, drmDropMaster(fd));
+    consoleWait();
     EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
     const unsigned restores = sim_console_restores();
     suspendAndResume();
@@ -1277,6 +1321,7 @@ TEST_F(Console, ShownAtOnceAndWhenTheProgramGoes) {
             ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
         }
         ASSERT_EQ(0, drmDropMaster(fd));
+        consoleWait();
         frames(1);
         expectConsole(0xd0d0d0);
         ASSERT_EQ(0, drmSetMaster(fd));
@@ -1289,6 +1334,7 @@ TEST_F(Console, ShownAtOnceAndWhenTheProgramGoes) {
         ASSERT_EQ(0, drmModeDestroyDumbBuffer(fd, d.handle));
     }
     xdrm_test_close(fd);
+    consoleWait();
     fd = -1;
     frames(1);
     expectConsole(0xd0d0d0);
@@ -1304,6 +1350,7 @@ TEST_F(Console, AProgramKeepsTheScreen) {
     frames(1);
     EXPECT_EQ(0x55u, sim_pixel(0, 0));
     ASSERT_EQ(0, drmDropMaster(fd));
+    consoleWait();
     frames(1);
     expectConsole(0xc0c0c0);
     // And it stays when the console's picture is taken away.
@@ -1314,6 +1361,7 @@ TEST_F(Console, AProgramKeepsTheScreen) {
     frames(1);
     EXPECT_EQ(0x55u, sim_pixel(0, 0));
     ASSERT_EQ(0, drmDropMaster(fd));
+    consoleWait();
     frames(1);
     EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
 }
@@ -1403,6 +1451,7 @@ TEST_F(Console, NoSelfRefreshOnIt) {
     xi_psr_status(xdrm_test_device(), s, sizeof(s));
     EXPECT_EQ(0, strncmp(s, "on", 2)) << s;
     ASSERT_EQ(0, drmDropMaster(fd));
+    consoleWait();
     xi_psr_status(xdrm_test_device(), s, sizeof(s));
     EXPECT_EQ(0, strncmp(s, "off", 3)) << s;
     frames(1);
@@ -1469,6 +1518,7 @@ TEST_F(Console, ComesBackAfterSleep) {
     frames(1);
     EXPECT_EQ(0x55u, sim_pixel(300, 300));
     ASSERT_EQ(0, drmDropMaster(fd));
+    consoleWait();
     frames(1);
     expectConsole(0xc0c0c0);
 }
@@ -1537,6 +1587,7 @@ TEST_F(Intel, NoDeepSleepWithoutWhatItNeeds) {
     std::vector<uint8_t> file = dmcFile();
     auto again = [&] {
         xdrm_test_close(fd);
+        consoleWait();
         fd = -1;
         xdrm_test_destroy_device();
         created = false;
@@ -1622,6 +1673,7 @@ TEST_F(Intel, CountsUnderruns) {
     sim_underrun();
     EXPECT_EQ(3u, xi_underruns(xdrm_test_device()));
     xdrm_test_close(fd);
+    consoleWait();
     fd = -1;
     xdrm_test_destroy_device();
     created = false;
@@ -2004,6 +2056,7 @@ TEST_F(Second, GoesDarkWithTheProgramAndComesBackWithIt) {
     ASSERT_EQ(0, light(dumb(1920, 1080, 2)));
     frames(2);
     ASSERT_EQ(0, drmDropMaster(fd));  // a VT switch
+    consoleWait();
     frames(2);
     EXPECT_FALSE(sim_two_lit());
     EXPECT_FALSE(sim_pw2_on());
@@ -2013,6 +2066,7 @@ TEST_F(Second, GoesDarkWithTheProgramAndComesBackWithIt) {
     EXPECT_EQ(2u, sim_two_pixel(0, 0));
     EXPECT_EQ(1u, sim_pixel(0, 0));
     xdrm_test_close(fd);
+    consoleWait();
     fd = -1;
     frames(2);
     EXPECT_FALSE(sim_two_lit());
@@ -2106,6 +2160,7 @@ TEST_F(Second, ProgramsAreToldWhenOneComesOrGoes) {
     EXPECT_EQ(3u, wait());
     // Nobody asks the hardware on the text console or asleep.
     ASSERT_EQ(0, drmDropMaster(fd));
+    consoleWait();
     wait();
     sim_plug('B', nullptr, 0, SIM_MON_OK);
     EXPECT_EQ(3u, wait());

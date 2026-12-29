@@ -79,6 +79,19 @@ struct xi {
 		bool over;		/* no more of it */
 		bool news;		/* not told yet */
 	} plug;
+	/*
+	 * The console's picture back a little after the program with the screen
+	 * lets it go, not at once: one following straight on (the desktop after
+	 * the sign-in screen) takes over from the last frame, with no console
+	 * and no monitor switched off in between.
+	 */
+	struct {
+		struct xdrm_lock *lock;
+		struct xdrm_timer *timer;
+		struct xdrm_worker *worker;
+		bool over;		/* no more of it */
+		bool due;		/* to go back when the time comes */
+	} back;
 	bool wm_ready;		/* watermarks suit a whole panel */
 	uint16_t lat[XI_WM_NLEVELS];	/* memory latencies, us */
 	bool lat_ok;		/* known: watermarks are worked out */
@@ -2026,18 +2039,88 @@ xi_commit(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 }
 
 /* Without a master nobody draws: on a VT switch, say. */
+/* Nobody has the screen: the console's. */
+static void
+console_back(struct xi *x)
+{
+
+	dc_off(x);
+	mon_off(x);
+	show_console(x);
+	dc_update(x);
+}
+
+#define CONSOLE_WAIT_NS	400000000u	/* (a switch to a text console feels it) */
+
+static void
+back_due(void *arg)
+{
+	struct xi *x = arg;
+
+	xdrm_worker_kick(x->back.worker);
+}
+
+static void
+back_look(void *arg)
+{
+	struct xi *x = arg;
+
+	xdrm_lock_lock(x->dev->lock);
+	/* (One opening the device with nobody there has it, unannounced.) */
+	if (x->back.due && x->dev->master == NULL && !x->out)
+		console_back(x);
+	x->back.due = false;
+	xdrm_lock_unlock(x->dev->lock);
+}
+
+static bool
+back_init(struct xi *x)
+{
+
+	x->back.lock = xdrm_lock_create("xicon", false);
+	if (x->back.lock == NULL)
+		return (false);
+	x->back.timer = xdrm_timer_create(back_due, x, x->back.lock);
+	if (x->back.timer != NULL)
+		x->back.worker = xdrm_worker_create("xicon", back_look, x);
+	return (x->back.worker != NULL);
+}
+
+static void
+back_fini(struct xi *x)
+{
+
+	if (x->back.timer != NULL) {
+		xdrm_lock_lock(x->back.lock);
+		x->back.over = true;
+		xdrm_timer_cancel(x->back.timer);
+		xdrm_lock_unlock(x->back.lock);
+		xdrm_timer_destroy(x->back.timer);
+	}
+	if (x->back.worker != NULL)
+		xdrm_worker_destroy(x->back.worker);
+	if (x->back.lock != NULL)
+		xdrm_lock_destroy(x->back.lock);
+}
+
 static void
 xi_master(struct xdrm_device *dev, bool there)
 {
+	struct xi *x = dev->priv;
 
+	x->back.due = !there;
 	if (there) {
 		show(dev, NULL);
-	} else {
-		dc_off(dev->priv);
-		mon_off(dev->priv);
-		show_console(dev->priv);
-		dc_update(dev->priv);
+		return;
 	}
+	if (x->back.worker == NULL) {
+		console_back(x);
+		return;
+	}
+	xdrm_lock_lock(x->back.lock);
+	if (!x->back.over)
+		xdrm_timer_arm(x->back.timer, xdrm_now_ns() + CONSOLE_WAIT_NS);
+	xdrm_lock_unlock(x->back.lock);
 }
 
 static void
@@ -2047,6 +2130,7 @@ xi_release(struct xdrm_device *dev)
 
 	if (x != NULL) {
 		plug_fini(x);
+		back_fini(x);
 		dc_gpu_fini(x);
 		dc_off(x);
 		mon_off(x);
@@ -2251,7 +2335,7 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 		goto fail;
 	x->dev = dev;
 	error = ENOMEM;
-	if (!dc_gpu_init(x) || !plug_init(x))
+	if (!dc_gpu_init(x) || !plug_init(x) || !back_init(x))
 		goto fail;
 	xi_ports_start(&x->ports);
 	xdrm_lock_lock(dev->lock);
