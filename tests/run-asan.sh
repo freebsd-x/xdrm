@@ -12,7 +12,7 @@ O=${XDRM_ASAN_DIR:-/tmp/xdrm-asan.$(id -u)}
 mkdir -p "$O"
 S="-fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer -fno-sanitize-recover=undefined -g"
 objs=""
-for f in "$X"/core/*.c "$X"/drivers/fb/xdrm_fbdrv.c "$X"/drivers/intel/xi_readout.c "$X"/drivers/intel/xi_drv.c "$X"/drivers/intel/xi_aux.c "$X"/drivers/intel/xi_link.c "$X"/drivers/intel/xi_vbt.c "$X"/drivers/intel/xi_ports.c "$X"/drivers/intel/xi_pll.c "$X"/drivers/intel/xi_wm.c "$X"/drivers/intel/xi_dmc.c "$X"/drivers/intel/xi_gt.c "$X"/drivers/intel/xi_vm.c "$X"/drivers/intel/xi_golden.c "$X"/drivers/intel/xi_gem.c "$X"/tests/xi_sim.c "$X"/tests/xi_gpu_sim.c "$X"/drivers/radeon/xr_readout.c "$X"/drivers/radeon/xr_atom.c "$X"/drivers/radeon/xr_exec.c "$X"/drivers/radeon/xr_wake.c "$X"/drivers/radeon/xr_drv.c "$X"/drivers/radeon/xr_cp.c "$X"/drivers/radeon/xr_gart.c "$X"/drivers/radeon/xr_gt.c "$X"/drivers/radeon/xr_mem.c "$X"/drivers/radeon/xr_cs.c "$X"/drivers/radeon/xr_dma.c "$X"/drivers/radeon/xr_gem.c "$X"/tests/xr_sim.c "$X"/tests/xr_gem_sim.c "$X"/os/user/xdrm_user.c "$X"/tests/xdrm_harness.c; do
+for f in "$X"/core/*.c "$X"/drivers/fb/xdrm_fbdrv.c "$X"/drivers/intel/xi_readout.c "$X"/drivers/intel/xi_drv.c "$X"/drivers/intel/xi_aux.c "$X"/drivers/intel/xi_link.c "$X"/drivers/intel/xi_vbt.c "$X"/drivers/intel/xi_ports.c "$X"/drivers/intel/xi_pll.c "$X"/drivers/intel/xi_hdmi.c "$X"/drivers/intel/xi_wm.c "$X"/drivers/intel/xi_dmc.c "$X"/drivers/intel/xi_gt.c "$X"/drivers/intel/xi_vm.c "$X"/drivers/intel/xi_golden.c "$X"/drivers/intel/xi_gem.c "$X"/tests/xi_sim.c "$X"/tests/xi_gpu_sim.c "$X"/drivers/radeon/xr_readout.c "$X"/drivers/radeon/xr_atom.c "$X"/drivers/radeon/xr_exec.c "$X"/drivers/radeon/xr_wake.c "$X"/drivers/radeon/xr_drv.c "$X"/drivers/radeon/xr_cp.c "$X"/drivers/radeon/xr_gart.c "$X"/drivers/radeon/xr_gt.c "$X"/drivers/radeon/xr_mem.c "$X"/drivers/radeon/xr_cs.c "$X"/drivers/radeon/xr_dma.c "$X"/drivers/radeon/xr_gem.c "$X"/tests/xr_sim.c "$X"/tests/xr_gem_sim.c "$X"/os/user/xdrm_user.c "$X"/tests/xdrm_harness.c; do
 	o="$O/$(basename "$f" .c).o"
 	case $f in	# (whole page tables and buffers, word by word)
 	*/xr_cp.c|*/xr_gart.c|*/xr_gt.c|*/xr_mem.c|*/xr_cs.c|*/xr_dma.c) opt=-O2 ;;
@@ -76,6 +76,8 @@ c++ -std=c++17 $S $(pkg-config --cflags gtest) -o "$O/xi_vbt_test" "$X/tests/xi_
 "$O/xi_vbt_test" "$@"
 c++ -std=c++17 $S $I $(pkg-config --cflags gtest) -o "$O/xi_pll_test" "$X/tests/xi_pll_test.cc" "$O/xi_pll.o" $(pkg-config --libs gtest_main) -lpthread
 "$O/xi_pll_test" "$@"
+c++ -std=c++17 $S $I $(pkg-config --cflags gtest) -o "$O/xi_hdmi_test" "$X/tests/xi_hdmi_test.cc" "$O/xi_hdmi.o" "$O/xi_pll.o" $(pkg-config --libs gtest_main) -lpthread
+"$O/xi_hdmi_test" "$@"
 # The installed Mesa's driver for the Radeon, on it and the made-up card
 # (docs/radeon.md, step 12). Mesa is loaded into the test, so no sanitizers:
 # what it needs is built once more without them.

@@ -18,9 +18,13 @@
 
 /* Transcoder: the timings. Each field holds the value minus one. */
 #define XI_HTOTAL(t)		XI_TRANS(t, 0x60000)
+#define XI_HBLANK(t)		XI_TRANS(t, 0x60004)
 #define XI_HSYNC(t)		XI_TRANS(t, 0x60008)
 #define XI_VTOTAL(t)		XI_TRANS(t, 0x6000c)
+#define XI_VBLANK(t)		XI_TRANS(t, 0x60010)
 #define XI_VSYNC(t)		XI_TRANS(t, 0x60014)
+#define XI_VSYNCSHIFT(t)	XI_TRANS(t, 0x60028)
+#define XI_TRANS_MULT(t)	XI_TRANS(t, 0x6002c)
 #define XI_LINK_M1(t)		XI_TRANS(t, 0x60040)
 #define XI_LINK_N1(t)		XI_TRANS(t, 0x60044)
 #define   XI_M_N_MASK		0x00ffffffu
@@ -35,6 +39,8 @@
 #define   XI_DDI_MODE_DP_SST	2
 #define   XI_DDI_MODE_DP_MST	3
 #define   XI_DDI_BPC(v)		(((v) >> 20) & 7)
+#define   XI_DDI_PVSYNC		(1u << 17)	/* the sync is a high signal */
+#define   XI_DDI_PHSYNC		(1u << 16)
 #define   XI_DDI_EDP_INPUT(v)	(((v) >> 12) & 7)
 #define   XI_DDI_LANES(v)	((((v) >> 1) & 7) + 1)
 #define XI_TRANSCONF(t)		XI_TRANS(t, 0x70008)
@@ -291,6 +297,23 @@
 #define   XI_BUF_LEVEL(n)	((uint32_t)(n) << 24)
 #define   XI_BUF_LEVEL_OF(v)	(((v) >> 24) & 0xf)
 #define   XI_BUF_IDLE		(1u << 7)
+
+/* An HDMI port (xi_hdmi.c). */
+#define XI_DDI_TRANS_LO(port, i) (0x64e00u + (uint32_t)(port) * 0x60 + (i) * 8)
+#define XI_DDI_TRANS_HI(port, i) (XI_DDI_TRANS_LO(port, i) + 4)
+#define XI_BOOST		0x6c00c
+#define   XI_BOOST_MASK(port)	(7u << (8 + 3 * (port)))
+#define   XI_BOOST_OFF(port)	(1u << (23 + (port)))
+#define XI_CHICKEN_TRANS(t)	(0x420c0u + (uint32_t)(t) * 4)
+#define   XI_TRAIN_OVERRIDE	(3u << 18)	/* on, and the value */
+#define XI_TRANS_CLK_SEL(t)	(0x46140u + (uint32_t)(t) * 4)
+#define   XI_TRANS_CLK_PORT(port) (((uint32_t)(port) + 1) << 29)
+#define XI_DIP_CTL(t)		XI_TRANS(t, 0x60200)
+#define   XI_DIP_AVI_ON		(1u << 12)
+#define XI_DIP_AVI(t)		XI_TRANS(t, 0x60220)
+#define   XI_DIP_SIZE		32
+#define XI_PIPE_MISC(p)		XI_PIPE(p, 0x70030)
+#define XI_LINETIME(p)		(0x45270u + (uint32_t)(p) * 4)
 #define XI_DP_TP_CTL(port)	(0x64040u + (uint32_t)(port) * 0x100)
 #define   XI_TP_ENABLE		(1u << 31)
 #define   XI_TP_ENHANCED	(1u << 18)

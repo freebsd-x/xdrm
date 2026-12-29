@@ -85,6 +85,9 @@ a second port, pipe, PLL and a monitor), then tried on the laptop.
    pattern and level callbacks, as eDP's), then the transcoder. The
    order as i915's intel_ddi.c, off in reverse.
    Sim: the order checked (as the panel's is), a picture on the monitor.
+   *HDMI's written: `drivers/intel/xi_hdmi.c` (with step 4's power wells and
+   step 6's timings), tests/xi_hdmi_test.cc. A black picture; no planes
+   yet, and nothing calls it.*
 
 8. **Atomic modesetting for two screens.** A second CRTC and the
    external connector in the driver's state, modes set and cleared in
