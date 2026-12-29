@@ -370,12 +370,32 @@ software on it whatever the kernel driver does.
      it. It is told to forget at the start (bit 0 of 0x1430, taken from
      what Linux does for context 1; the iMac's card obeys), and looked
      at when jobs are done: logged, and counted in `gpu_status`.
-   Known: each program's start has the card read a page of a buffer
-   that was let go before (on the iMac the last page of a 4 MB one, 33
-   times in that run). The page table sends such reads to the dummy
-   page, and the pictures are right. Whether Terakan leaves the state
-   that points there or the driver's cleaning between programs should
-   take it away is not known; Linux does not look at this record.
+   Seen then, and understood on 2026-12-29: the card read a page that
+   no buffer had (33 times in that run, later hundreds an hour on the
+   desktop), always one or two pages below a buffer in use. Two faults
+   of the driver, both found with the desktop on the card:
+   - Behind the page table a buffer was placed at any page, not where
+     its alignment says (only on the card was it). Terakan asks 128 KB
+     for every buffer (the tiling's row, banks and pipes), and a tiled
+     picture that starts elsewhere has the card read between the
+     aligned address below and its start: refused where nothing is,
+     another buffer's contents where something is. Placed as asked
+     (`xr_mem.c`, `XrMem.BehindThePageTableABufferIsAlignedAsAsked`):
+     none refused in 13 000 jobs, where there had been 431 in twenty
+     minutes. It takes more of the page table's 512 MB: at most some
+     4000 buffers at 128 KB each. How many a full desktop holds was
+     not measured.
+   - A "done" signal emptied the caches the card reads through, but
+     without the word that says all of each (FULL_CACHE_ENA, which
+     Linux's r600_fence_ring_emit has for an RV770 and later). A
+     program went on seeing parts of a picture as they had been before
+     another program drew into it: noise in the first 128 by 32 pixels
+     (the first macro tile) of a full-width picture, and things that
+     looked not drawn, coming and going as programs took turns. With
+     the word: none in 56 runs of a test desktop that had shown it in
+     about one run in three (`/home/wheel/vm/xdrm/engine/noise/` on
+     the iMac has the scripts: a hidden desktop on the card, captured
+     and compared with the processor's).
    On the screen, the same evening: the display side takes Terakan's
    frames as they are (the buffers are the driver's own, passed as file
    descriptors), so the compositor showed them without a copy. The
