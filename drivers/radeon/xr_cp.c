@@ -236,6 +236,7 @@
 #define  CP_DMA_SYNC		(1u << 31)
 #define P3_SURFACE_SYNC		0x43u		/* caches and memory agree */
 #define  CB0_DEST_BASE_ENA	(1u << 6)
+#define  FULL_CACHE_ENA		(1u << 20)	/* all of a cache (RV770 and later) */
 #define  TC_ACTION_ENA		(1u << 23)	/* textures */
 #define  VC_ACTION_ENA		(1u << 24)	/* vertices */
 #define  CB_ACTION_ENA		(1u << 25)	/* what was drawn */
@@ -1424,13 +1425,17 @@ xr_cp_run(struct xr_cp_ring *c, unsigned most_ms)
  * r600_fence_ring_emit: the caches the card reads through are emptied, then,
  * once all before it is drawn and written out, it writes seq to where (as it
  * counts addresses) and raises an interrupt.
+ * All of each cache, as Linux says for an RV770 and later: without that word a
+ * program went on seeing parts of a picture as they had been before another
+ * program drew into it (the desktop's noise at a window's top left, and things
+ * not drawn, 2026-12-29).
  */
 void
 xr_cp_put_fence(struct xr_cp_ring *c, uint64_t where, uint32_t seq)
 {
 
 	put(c, PACKET3(P3_SURFACE_SYNC, 3));
-	put(c, TC_ACTION_ENA | VC_ACTION_ENA | SH_ACTION_ENA);
+	put(c, FULL_CACHE_ENA | TC_ACTION_ENA | VC_ACTION_ENA | SH_ACTION_ENA);
 	put(c, 0xffffffff);
 	put(c, 0);
 	put(c, 10);
