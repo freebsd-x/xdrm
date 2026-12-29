@@ -10,6 +10,7 @@
 #include "../drivers/intel/xi_drv.h"
 #include "../os/user/xdrm_test.h"
 #include "xi_sim.h"
+#include "../drivers/intel/xi_pll.h"
 
 #define HTOTAL 800
 #define VTOTAL 525
@@ -44,6 +45,16 @@ static struct { uint32_t cntl, pos, base; } cshown, carmed;
 static uint32_t buf_shown;
 static struct { uint32_t ctl, pos, size; } ps_shown, ps_armed;
 static uint32_t src_shown;
+/* The second screen's, pipe B. */
+static struct {
+	struct plane shown, armed;
+	uint32_t buf, cbuf;		/* the display buffer, as shown */
+	struct { uint32_t cntl, pos, base; } cshown, carmed;
+	uint64_t since, frames;		/* when it was lit; frames handled */
+	uint64_t pll_at;		/* DPLL 1 locked */
+	bool dead_pll, ran_dry;
+	unsigned lit;			/* times */
+} two;
 static uint64_t last_frame;	/* vblanks handled */
 static uint64_t ggtt_size;
 static bool hw_cursor;
@@ -341,6 +352,7 @@ sim_reset(void)
 	psr_asked = false;
 	edid_reset();
 	mon_reset();
+	memset(&two, 0, sizeof(two));
 }
 
 /*
@@ -366,6 +378,14 @@ sim_power_loss(void)
 	ps_shown = ps_armed;
 	src_shown = 0;
 	buf_shown = 0;
+	{
+		bool dead = two.dead_pll;
+		unsigned lit = two.lit;
+
+		memset(&two, 0, sizeof(two));
+		two.dead_pll = dead;
+		two.lit = lit;
+	}
 	/* The panel had no power either: its link settings, PSR and power
 	 * state are gone, and it has been off for long enough. */
 	memset(dpcd + 0x100, 0, sizeof(dpcd) - 0x100);
@@ -662,6 +682,273 @@ pw1_on(void)
 	return ((well_states() & (1u << 28)) != 0);
 }
 
+/* ── A second screen: pipe B on DDI B, C or D ────────────────────────── */
+
+static uint32_t well_states(void);
+
+static bool two_pw2(void) { return ((well_states() & (1u << 30)) != 0); }
+
+static bool
+two_reg(uint32_t reg)
+{
+
+	return ((reg >= 0x61000 && reg < 0x62000) ||
+	    (reg >= 0x71000 && reg < 0x72000) ||
+	    (reg >= 0x49110 && reg < 0x49150) || reg == 0x46014 ||
+	    reg == 0x6c040 || reg == 0x6c044 || reg == 0x6c060 ||
+	    reg == 0x64100 || reg == 0x64200 || reg == 0x64300 ||
+	    (reg >= 0x64e60 && reg < 0x64f80) || reg == 0x46144 ||
+	    reg == 0x6c00c || (reg >= 0x420c0 && reg <= 0x420c8) ||
+	    reg == 0x45274 || (reg >= 0x44410 && reg <= 0x4441c));
+}
+
+static bool two_pipe(void) { return ((regs[0x71008 / 4] & 0x80000000) != 0); }
+
+/* The port it is tied to (1 to 3), or 0. */
+static unsigned
+two_port(void)
+{
+
+	return (regs[0x61400 / 4] & 0x80000000 ?
+	    regs[0x61400 / 4] >> 28 & 7 : 0);
+}
+
+static bool
+two_pll(void)
+{
+
+	return ((regs[0x46014 / 4] & 0x80000000) && !two.dead_pll &&
+	    xdrm_test_now() >= two.pll_at);
+}
+
+/* DPLL 1's clock comes to the transcoder through this port. */
+static bool
+two_clocked(unsigned port)
+{
+
+	return (port >= 1 && port <= 3 && two_pll() &&
+	    (regs[0x6c05c / 4] >> (port * 3) & 7) == 3 &&
+	    !(regs[0x6c05c / 4] & 1u << (15 + port)) &&
+	    regs[0x46144 / 4] == (port + 1) << 29);
+}
+
+static uint64_t
+two_hz(void)
+{
+	const struct xi_pll p = { regs[0x6c040 / 4], regs[0x6c044 / 4] };
+
+	return (xi_pll_hz(&p));
+}
+
+/* One frame, ns. */
+static uint64_t
+two_frame(void)
+{
+	uint64_t h = (regs[0x61000 / 4] >> 16) + 1;
+	uint64_t v = (regs[0x6100c / 4] >> 16) + 1, hz = two_hz();
+
+	return (hz == 0 ? 1000000000 : h * v * 1000000000 / hz);
+}
+
+static bool
+overlap(uint32_t a, uint32_t b)
+{
+
+	return (a >> 16 > (a & 0x1fff) && b >> 16 > (b & 0x1fff) &&
+	    (a & 0x1fff) <= b >> 16 && (b & 0x1fff) <= a >> 16);
+}
+
+/* Nobody reads into another's part of the display buffer. */
+static void
+two_buffers(void)
+{
+	bool a = (shown.ctl & 0x80000000) != 0;
+
+	if (two.shown.ctl & 0x80000000 && (two.buf >> 16 > 891 ||
+	    overlap(two.buf, two.cbuf) || (a && overlap(two.buf, buf_shown)) ||
+	    (cshown.cntl != 0 && overlap(two.buf, regs[0x7017c / 4]))))
+		bad++;
+	if (two.cshown.cntl != 0 && ((a && overlap(two.cbuf, buf_shown)) ||
+	    (cshown.cntl != 0 && overlap(two.cbuf, regs[0x7017c / 4]))))
+		bad++;
+}
+
+/* What was armed is shown from the next vblank on. */
+static void
+two_catch_up(void)
+{
+	uint64_t n;
+
+	if (!two_pipe())
+		return;
+	n = (xdrm_test_now() - two.since) / two_frame();
+	if (n == two.frames)
+		return;
+	two.frames = n;
+	two.shown = two.armed;
+	two.buf = regs[0x7127c / 4];
+	two.cbuf = regs[0x7117c / 4];
+	two.cshown.cntl = two.carmed.cntl;
+	two.cshown.pos = two.carmed.pos;
+	two.cshown.base = two.carmed.base;
+	two_buffers();
+}
+
+static uint32_t
+two_rd(uint32_t reg)
+{
+	unsigned port;
+
+	if (reg == 0x6c060)
+		return (1 | (two_pll() ? 1u << 8 : 0));
+	if (reg == 0x64100 || reg == 0x64200 || reg == 0x64300)
+		return (regs[reg / 4] | (regs[reg / 4] & 0x80000000 ? 0 : 0x80));
+	if (((reg >= 0x61000 && reg < 0x62000) || reg >= 0x71000) && !two_pw2())
+		return (0);		/* nobody there */
+	port = two_port();
+	if (reg == 0x71008)
+		return (regs[reg / 4] | (two_pipe() ? 1u << 30 : 0));
+	if (reg == 0x71000 || reg == 0x71040) {
+		uint64_t t = xdrm_test_now() - two.since;
+		uint32_t total = (regs[0x6100c / 4] >> 16) + 1;
+		uint32_t seen = (regs[0x6100c / 4] & 0xffff) + 1;
+
+		if (!two_pipe() || !two_clocked(port))
+			return (0);
+		if (reg == 0x71040)
+			return ((uint32_t)(t / two_frame()));
+		/* A frame begins with vblank; on HDMI it counts two behind. */
+		return ((uint32_t)((t % two_frame() * total / two_frame() +
+		    seen + total - 2) % total));
+	}
+	return (regs[reg / 4]);
+}
+
+static void
+two_wr(uint32_t reg, uint32_t val)
+{
+	uint32_t was = regs[reg / 4];
+	unsigned port = two_port();
+	bool on = (val & ~was & 0x80000000) != 0;
+	bool off = (was & ~val & 0x80000000) != 0;
+
+	if (((reg >= 0x61000 && reg < 0x62000) || reg >= 0x71000 ||
+	    (reg >= 0x49110 && reg < 0x49150)) && !two_pw2()) {
+		bad++;
+		return;
+	}
+	switch (reg) {
+	case 0x46014:
+		if (on)
+			two.pll_at = xdrm_test_now() + 100000;
+		if (off && two_pipe())
+			bad++;
+		break;
+	case 0x6c040: case 0x6c044:
+		if (regs[0x46014 / 4] & 0x80000000)
+			bad++;
+		break;
+	case 0x46144:
+		if (two_pipe() || (val != 0 && !two_pll()))
+			bad++;
+		break;
+	case 0x61400:
+		regs[reg / 4] = val;
+		if ((on && !two_clocked(two_port())) || (off && two_pipe()))
+			bad++;
+		break;
+	case 0x71008:
+		val &= ~(1u << 30);
+		if ((on && port == 0) || (off && (two.shown.ctl & 0x80000000 ||
+		    two.cshown.cntl != 0)))
+			bad++;		/* no transcoder; or planes still on */
+		if (on) {
+			two.since = xdrm_test_now();
+			two.frames = 0;
+			two.lit++;
+		}
+		break;
+	case 0x64100: case 0x64200: case 0x64300: {
+		unsigned p = (reg - 0x64000) / 0x100;
+
+		val &= ~0x80u;
+		if (on && (port != p || !two_pipe() ||
+		    !(well_states() & 1u << (2 + 2 * p)) ||
+		    regs[(0x64e48 + p * 0x60) / 4] == 0))
+			bad++;
+		if (off && (two_pipe() || port != 0))
+			bad++;
+		break;
+	}
+	case 0x7119c:
+		regs[reg / 4] = val;
+		if (val & 0x3ffff || (regs[0x71180 / 4] & 0x80000000 &&
+		    !two_pipe()))
+			bad++;
+		two.armed.ctl = regs[0x71180 / 4];
+		two.armed.stride = regs[0x71188 / 4];
+		two.armed.pos = regs[0x7118c / 4];
+		two.armed.size = regs[0x71190 / 4];
+		two.armed.offset = regs[0x711a4 / 4];
+		two.armed.surf = val;
+		break;
+	case 0x71084:
+		two.carmed.cntl = regs[0x71080 / 4];
+		two.carmed.pos = regs[0x71088 / 4];
+		two.carmed.base = val;
+		break;
+	case 0x44418:			/* write 1 to clear */
+		regs[reg / 4] &= ~val;
+		return;
+	case 0x44410: case 0x4441c: case 0x6c060:
+		bad++;			/* no interrupts; read only */
+		return;
+	}
+	if (reg >= 0x61000 && reg < 0x61030 && reg != 0x6101c && two_pipe())
+		bad++;			/* timings of a lit pipe */
+	regs[reg / 4] = val;
+}
+
+/* Power well 2 has changed: without it pipe B forgets everything. */
+static void
+two_power(void)
+{
+
+	if (two_pw2())
+		return;
+	if (two_pipe())
+		bad++;
+	memset(&regs[0x61000 / 4], 0, 0x1000);
+	memset(&regs[0x71000 / 4], 0, 0x1000);
+	memset(&regs[0x49110 / 4], 0, 0x40);
+	memset(&two.shown, 0, sizeof(two.shown));
+	two.armed = two.shown;
+	memset(&two.cshown, 0, sizeof(two.cshown));
+	memset(&two.carmed, 0, sizeof(two.carmed));
+}
+
+bool
+sim_two_lit(void)
+{
+	unsigned p = two_port();
+
+	return (two_pipe() && two_clocked(p) &&
+	    regs[(0x64000 + p * 0x100) / 4] & 0x80000000);
+}
+
+unsigned sim_two_port(void) { return (sim_two_lit() ? two_port() : 0); }
+unsigned sim_two_khz(void) { return ((unsigned)((two_hz() + 500) / 1000)); }
+unsigned sim_two_times(void) { return (two.lit); }
+void sim_two_dead_pll(bool dead) { two.dead_pll = dead; }
+
+void
+sim_two_underrun(void)
+{
+
+	if (!(regs[0x44414 / 4] & 0x80000000))
+		regs[0x44418 / 4] |= 0x80000000;
+}
+
 static uint32_t
 sim_rd(void *arg, uint32_t reg)
 {
@@ -669,6 +956,9 @@ sim_rd(void *arg, uint32_t reg)
 
 	(void)arg;
 	catch_up();
+	two_catch_up();
+	if (two_reg(reg))
+		return (two_rd(reg));
 	if (reg >= 0x800000 && reg < 0x800000 + NPTES * 8)	/* the GGTT */
 		return ((uint32_t)(ptes[(reg - 0x800000) / 8] >>
 		    (reg & 4 ? 32 : 0)));
@@ -723,6 +1013,7 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 
 	(void)arg;
 	catch_up();
+	two_catch_up();
 	if (reg == 0x64010) {
 		aux_control(val);
 		return;
@@ -773,6 +1064,10 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		return;
 	}
 	writes++;
+	if (two_reg(reg)) {
+		two_wr(reg, val);
+		return;
+	}
 	switch (reg) {
 	case 0x101008:		/* GTT flush */
 		return;
@@ -800,6 +1095,7 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		if (!(well_states() & (1u << 2)) &&
 		    regs[0x7f008 / 4] & 0x80000000)
 			bad++;		/* DDI A's lanes lost their power */
+		two_power();
 		return;
 	case 0x46408:
 		regs[reg / 4] = val;
@@ -934,8 +1230,14 @@ sim_wr(void *arg, uint32_t reg, uint32_t val)
 		regs[reg / 4] = val;
 		return;
 	case 0x6c05c:
-		if (regs[0x64000 / 4] & 0x80000000)
+		/* DDI A's part not while it is lit; the others' likewise. */
+		if (regs[0x64000 / 4] & 0x80000000 &&
+		    (val ^ regs[reg / 4]) & (7u | 1u << 15))
 			bad++;
+		for (unsigned p = 1; p < 4; p++)
+			if (regs[(0x64000 + p * 0x100) / 4] & 0x80000000 &&
+			    (val ^ regs[reg / 4]) & (7u << (3 * p) | 1u << (15 + p)))
+				bad++;
 		regs[reg / 4] = val;
 		return;
 	case 0x6f000: case 0x6f004: case 0x6f008: case 0x6f00c: case 0x6f010:
@@ -1215,3 +1517,49 @@ sim_last_vblank(void)
 bool sim_core_on(void) { return (pw1_on() && (sim_rd(NULL, 0x46010) & 1u << 30) &&
     (sim_rd(NULL, 0x45008) & 1u << 30)); }
 int sim_cdclk_level(void) { return (cd_level); }
+
+/* A pixel of the monitor's; what is behind it if it is dark is 0. */
+uint32_t
+sim_two_pixel(uint32_t x, uint32_t y)
+{
+	static const int modes[] = { [0x27] = 64, [0x22] = 128, [0x23] = 256 };
+	uint32_t c, size = regs[0x6101c / 4], cntl;
+	int cx, cy, n;
+
+	two_catch_up();
+	if (!sim_two_lit() || !(two.shown.ctl & 0x80000000) ||
+	    x > size >> 16 || y > (size & 0xffff) ||
+	    x > (two.shown.size & 0xffff) || y > two.shown.size >> 16)
+		return (0);
+	if (!(regs[0x71240 / 4] & 0x80000000) || two.buf >> 16 == 0)
+		return (SIM_UNMAPPED);	/* no watermark, no buffer */
+	c = fetch(two.shown.surf + surface_offset(&two.shown,
+	    x + (two.shown.offset & 0xffff), y + (two.shown.offset >> 16))) &
+	    0xffffff;
+	if (two.shown.ctl & (1u << 20))
+		c = (c & 0xff00) | (c >> 16 & 0xff) | (c & 0xff) << 16;
+	cntl = two.cshown.cntl & 0x3f;
+	n = cntl < 0x28 ? modes[cntl] : 0;
+	cx = two.cshown.pos & 0x7fff;
+	cy = two.cshown.pos >> 16 & 0x7fff;
+	if (two.cshown.pos & 0x8000)
+		cx = -cx;
+	if (two.cshown.pos & 0x80000000)
+		cy = -cy;
+	if (n > 0 && (int)x >= cx && (int)y >= cy && (int)x < cx + n &&
+	    (int)y < cy + n)
+		c = fetch(two.cshown.base + ((int)y - cy) * n * 4 +
+		    ((int)x - cx) * 4) & 0xffffff;
+	return (c);
+}
+
+/* Its colours are squeezed to a television's 16 to 235. */
+bool
+sim_two_squeezed(void)
+{
+
+	return ((two.shown.ctl & 1u << 23) && regs[0x49110 / 4] == 0xdb0u << 16 &&
+	    regs[0x49118 / 4] == 0xdb0 && regs[0x49124 / 4] == 0xdb0u << 16 &&
+	    regs[0x49140 / 4] == 0x100 && regs[0x49144 / 4] == 0x100 &&
+	    regs[0x49148 / 4] == 0x100);
+}

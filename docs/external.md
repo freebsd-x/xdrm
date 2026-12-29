@@ -78,6 +78,10 @@ a second port, pipe, PLL and a monitor), then tried on the laptop.
    buffer (DDB) split between the lit pipes and watermarks for both
    (today it is one pipe's: the split is the larger change here).
    Sim: two pipes scanning out, underruns when the DDB overlaps.
+   *Written: `drivers/intel/xi_mon.c`, with the sharing in xi_drv.c
+   (mon_on, mon_off): the monitor gets the second half of the panel's
+   blocks, or the half the firmware left over, and gives them back. One
+   monitor at a time, on pipe B.*
 
 7. **Lighting the port.** HDMI: DDI_BUF_TRANS for HDMI (the VBT's level
    or the default), DDI_FUNC_CTL in HDMI mode, the AVI infoframe (so TVs
@@ -95,6 +99,9 @@ a second port, pipe, PLL and a monitor), then tried on the laptop.
    on one DPLL at different clocks, too much bandwidth, CDCLK). Takeover
    at start still from the firmware's panel; a monitor lit by the
    firmware too (today: refused) handed over or turned off and set again.
+   *Written, but for a monitor lit by the firmware: a second CRTC, and an
+   HDMI connector for each socket of the table. A television's own modes
+   get 16 to 235 for their colours unless it can be told otherwise.*
 
 9. **Hot-plug events to userland.** The framework sends a hot-plug event
    (devctl) when a connector changes; the compositor's UdevMonitor
@@ -110,6 +117,7 @@ a second port, pipe, PLL and a monitor), then tried on the laptop.
     only: the monitor is set again after resume (a full modeset from the
     saved state), and its hot-plug state read again (it may have been
     unplugged meanwhile).
+   *Written for HDMI.*
 
 ## Order of work, and what's usable when
 

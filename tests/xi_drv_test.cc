@@ -1775,4 +1775,355 @@ TEST_F(Monitors, LookingEndsDeepSleepForAMoment) {
     EXPECT_EQ(2u, sim_reg(0x45504) & 3) << dcStatus();
 }
 
+// ── A monitor next to the panel ──
+
+struct Second : Monitors {
+    uint32_t crtc2 = 0, hdmi = 0;
+    drmModeModeInfo full{};
+    void SetUp() override {
+        Monitors::SetUp();
+        sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    }
+    void begin() {
+        start();
+        look();
+    }
+    // What a program finds: the first HDMI connector's state.
+    int look(int which = 0) {
+        drmModeRes* r = drmModeGetResources(fd);
+        EXPECT_EQ(2, r->count_crtcs);
+        EXPECT_EQ(4, r->count_connectors);
+        crtc2 = r->crtcs[1];
+        hdmi = r->connectors[1 + which];
+        drmModeFreeResources(r);
+        drmModeConnector* c = drmModeGetConnector(fd, hdmi);
+        EXPECT_EQ(uint32_t(DRM_MODE_CONNECTOR_HDMIA), c->connector_type);
+        const int state = c->connection == DRM_MODE_CONNECTED ? c->count_modes : -1;
+        if (c->count_modes > 0) full = c->modes[0];
+        drmModeFreeConnector(c);
+        return state;
+    }
+    int light(const Dumb& d) {
+        return drmModeSetCrtc(fd, crtc2, d.fb, 0, 0, &hdmi, 1, &full);
+    }
+    int dark() { return drmModeSetCrtc(fd, crtc2, 0, 0, 0, nullptr, 0, nullptr); }
+};
+
+TEST_F(Intel, WithoutSocketsThereIsOneScreen) {
+    start();
+    drmModeRes* r = drmModeGetResources(fd);
+    EXPECT_EQ(1, r->count_crtcs);
+    EXPECT_EQ(1, r->count_connectors);
+    drmModeFreeResources(r);
+}
+
+TEST_F(Second, IsOfferedWithItsModes) {
+    start();
+    EXPECT_EQ(1, look());
+    EXPECT_STREQ("1920x1080", full.name);
+    EXPECT_EQ(148500u, full.clock);
+    EXPECT_EQ(60u, full.vrefresh);
+    EXPECT_EQ(uint32_t(DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC), full.flags);
+    EXPECT_TRUE(full.type & DRM_MODE_TYPE_PREFERRED);
+    EXPECT_EQ(-1, look(1)) << "nothing in the next socket";
+    sim_plug('B', nullptr, 0, SIM_MON_OK);
+    EXPECT_EQ(-1, look()) << "pulled out";
+}
+
+TEST_F(Second, ShowsItsOwnPictureNextToThePanels) {
+    begin();
+    ASSERT_EQ(0, on(screenful(0x111111)));
+    Dumb d = dumb(1920, 1080, 0x222222);
+    d.px[1079 * d.pitch / 4 + 1919] = 0x333333;
+    ASSERT_EQ(0, light(d)) << strerror(errno);
+    frames(2);
+    EXPECT_EQ(1u, sim_two_port()) << sim_log_line();
+    EXPECT_EQ(148500u, sim_two_khz());
+    EXPECT_EQ(0x222222u, sim_two_pixel(0, 0));
+    EXPECT_EQ(0x333333u, sim_two_pixel(1919, 1079));
+    EXPECT_EQ(0x111111u, sim_pixel(0, 0));
+    EXPECT_STREQ("monitor on DDI B: 1920x1080 at 60 Hz", sim_log_line());
+    // Off: the panel has the whole display buffer again.
+    const uint32_t half = sim_reg(0x7027c);
+    ASSERT_EQ(0, dark());
+    frames(2);
+    EXPECT_FALSE(sim_two_lit());
+    EXPECT_FALSE(sim_pw2_on());
+    EXPECT_EQ(859u << 16, sim_reg(0x7027c));
+    EXPECT_LT(half >> 16, 859u);
+    EXPECT_EQ(0x111111u, sim_pixel(0, 0));
+}
+
+TEST_F(Second, EitherFirstAndEachAlone) {
+    begin();
+    Dumb d = dumb(1920, 1080, 2), p = screenful(1);
+    ASSERT_EQ(0, light(d));
+    frames(2);
+    EXPECT_EQ(2u, sim_two_pixel(5, 5));
+    ASSERT_EQ(0, on(p));
+    frames(2);
+    EXPECT_EQ(2u, sim_two_pixel(5, 5));
+    EXPECT_EQ(1u, sim_pixel(5, 5));
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc, 0, 0, 0, nullptr, 0, nullptr));
+    frames(2);
+    EXPECT_EQ(2u, sim_two_pixel(5, 5));
+    ASSERT_EQ(0, on(p));
+    frames(2);
+    EXPECT_EQ(1u, sim_pixel(5, 5));
+    EXPECT_EQ(1u, sim_two_times()) << "it stayed lit all the time";
+}
+
+TEST_F(Second, FlipsAtItsOwnPace) {
+    begin();
+    ASSERT_EQ(0, on(screenful(9)));
+    Dumb b[4];
+    for (uint32_t i = 0; i < 4; i++) b[i] = dumb(1920, 1080, i + 1);
+    ASSERT_EQ(0, light(b[0]));
+    frames(2);
+    for (uint32_t i = 1; i < 60; i++) {
+        xdrm_test_advance((i * 1234567) % kFrame);
+        ASSERT_EQ(0, drmModePageFlip(fd, crtc2, b[i % 4].fb, DRM_MODE_PAGE_FLIP_EVENT, nullptr)) << strerror(errno);
+        ASSERT_TRUE(waitFlip()) << i;
+        ASSERT_EQ(i % 4 + 1, sim_two_pixel(100, 100)) << i;
+    }
+    EXPECT_EQ(9u, sim_pixel(1, 1));
+}
+
+TEST_F(Second, HasItsOwnPointer) {
+    begin();
+    ASSERT_EQ(0, on(screenful(9)));
+    ASSERT_EQ(0, light(dumb(1920, 1080, 5)));
+    Dumb c = dumb(64, 64, 0xff00ff00, DRM_FORMAT_ARGB8888);
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc2, c.handle, 64, 64));
+    ASSERT_EQ(0, drmModeMoveCursor(fd, crtc2, 1000, 900));
+    frames(2);
+    EXPECT_EQ(0x00ff00u, sim_two_pixel(1000, 900));
+    EXPECT_EQ(5u, sim_two_pixel(999, 900));
+    EXPECT_EQ(9u, sim_pixel(100, 100));
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc2, 0, 0, 0));
+    ASSERT_EQ(0, drmModeSetCursor(fd, crtc, c.handle, 64, 64));
+    frames(2);
+    EXPECT_EQ(5u, sim_two_pixel(1000, 900));
+    EXPECT_EQ(0x00ff00u, sim_pixel(1, 1));
+}
+
+TEST_F(Second, InAnotherSocketAndAnotherMode) {
+    sim_plug('B', nullptr, 0, SIM_MON_OK);
+    // A second mode, 1280x720 at 60 Hz, by its number.
+    tv[130] = 6, tv[129] = 3, tv[132] = 0x41, tv[133] = 4;
+    sum(&tv[128]);
+    sim_plug('C', tv.data(), tv.size(), SIM_MON_OK);
+    start();
+    ASSERT_EQ(2, look(1));
+    ASSERT_EQ(0, light(dumb(1920, 1080, 1)));
+    frames(2);
+    EXPECT_EQ(2u, sim_two_port());
+    drmModeConnector* c = drmModeGetConnector(fd, hdmi);
+    full = c->modes[1];
+    drmModeFreeConnector(c);
+    EXPECT_STREQ("1280x720", full.name);
+    ASSERT_EQ(0, light(dumb(1280, 720, 7)));
+    frames(2);
+    EXPECT_EQ(74250u, sim_two_khz());
+    EXPECT_EQ(7u, sim_two_pixel(1279, 719));
+    EXPECT_EQ(2u, sim_two_times());
+}
+
+TEST_F(Second, ATelevisionGetsItsColours) {
+    // HDMI, and nothing said about ranges: 16 to 235 for its own modes.
+    const uint8_t hdmiBlock[] = {0x65, 0x03, 0x0c, 0, 0x10, 0};
+    tv[129] = 3, tv[130] = 10;
+    memcpy(&tv[132], hdmiBlock, 6);
+    sum(&tv[128]);
+    begin();
+    ASSERT_EQ(0, light(dumb(1920, 1080, 1)));
+    frames(2);
+    EXPECT_TRUE(sim_two_squeezed());
+}
+
+TEST_F(Second, ADviMonitorGetsAllColours) {
+    begin();
+    ASSERT_EQ(0, light(dumb(1920, 1080, 1)));
+    frames(2);
+    EXPECT_TRUE(sim_two_lit());
+    EXPECT_FALSE(sim_two_squeezed());
+}
+
+TEST_F(Second, RefusesWhatItCannotShow) {
+    begin();
+    Dumb d = dumb(1920, 1080, 1);
+    const drmModeModeInfo good = full;
+    full.clock = 594000;
+    EXPECT_NE(0, light(d));
+    full = good, full.flags |= DRM_MODE_FLAG_INTERLACE;
+    EXPECT_NE(0, light(d));
+    full = good, full.htotal = full.hdisplay;
+    EXPECT_NE(0, light(d));
+    full = good;
+    EXPECT_NE(0, light(dumb(1280, 720, 1)));
+    // The panel's connector is not for this pipe, nor the other way round.
+    EXPECT_NE(0, drmModeSetCrtc(fd, crtc2, d.fb, 0, 0, &conn, 1, &full));
+    EXPECT_NE(0, drmModeSetCrtc(fd, crtc, d.fb, 0, 0, &hdmi, 1, &full));
+    EXPECT_EQ(0u, sim_two_times());
+    // One picture on two monitors at once.
+    sim_plug('C', tv.data(), tv.size(), SIM_MON_OK);
+    look(1);
+    uint32_t both[2] = {hdmi, 0};
+    look();
+    both[1] = hdmi;
+    EXPECT_NE(0, drmModeSetCrtc(fd, crtc2, d.fb, 0, 0, both, 2, &full));
+    EXPECT_EQ(0, light(d));
+}
+
+TEST_F(Second, OneThatCannotBeLitLeavesThePanelAsItWas) {
+    begin();
+    ASSERT_EQ(0, on(screenful(3)));
+    frames(1);
+    const uint32_t buf = sim_reg(0x7027c);
+    sim_two_dead_pll(true);
+    Dumb d = dumb(1920, 1080, 1);
+    ASSERT_EQ(0, light(d));
+    frames(2);
+    EXPECT_FALSE(sim_two_lit());
+    EXPECT_STREQ("monitor on DDI B: not lit, 1920x1080 at 60 Hz: its clock doesn't lock", sim_log_line());
+    EXPECT_EQ(buf, sim_reg(0x7027c));
+    EXPECT_FALSE(sim_pw2_on());
+    EXPECT_EQ(3u, sim_pixel(0, 0));
+    // Asked for again, it gets another try.
+    sim_two_dead_pll(false);
+    ASSERT_EQ(0, dark());
+    ASSERT_EQ(0, light(d));
+    frames(2);
+    EXPECT_EQ(1u, sim_two_pixel(0, 0));
+}
+
+TEST_F(Second, GoesDarkWithTheProgramAndComesBackWithIt) {
+    begin();
+    ASSERT_EQ(0, on(screenful(1)));
+    ASSERT_EQ(0, light(dumb(1920, 1080, 2)));
+    frames(2);
+    ASSERT_EQ(0, drmDropMaster(fd));  // a VT switch
+    frames(2);
+    EXPECT_FALSE(sim_two_lit());
+    EXPECT_FALSE(sim_pw2_on());
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+    ASSERT_EQ(0, drmSetMaster(fd));
+    frames(2);
+    EXPECT_EQ(2u, sim_two_pixel(0, 0));
+    EXPECT_EQ(1u, sim_pixel(0, 0));
+    xdrm_test_close(fd);
+    fd = -1;
+    frames(2);
+    EXPECT_FALSE(sim_two_lit());
+    EXPECT_EQ(uint32_t(SIM_FIRMWARE), sim_pixel(0, 0));
+}
+
+TEST_F(Second, StaysLitWhileThePanelIsDark) {
+    sim_set_panel_off(true);
+    begin();
+    ASSERT_EQ(0, on(screenful(1)));
+    ASSERT_EQ(0, light(dumb(1920, 1080, 2)));
+    frames(2);
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_OFF));
+    frames(30);
+    EXPECT_EQ(0u, sim_light());
+    EXPECT_EQ(2u, sim_two_pixel(0, 0));
+    // Off and on again in the panel's dark.
+    ASSERT_EQ(0, dark());
+    frames(2);
+    ASSERT_EQ(0, light(dumb(1920, 1080, 4)));
+    frames(2);
+    EXPECT_EQ(4u, sim_two_pixel(0, 0));
+    ASSERT_EQ(0, dpms(DRM_MODE_DPMS_ON));
+    frames(30);
+    EXPECT_GT(sim_light(), 0u);
+    EXPECT_EQ(1u, sim_pixel(0, 0));
+    EXPECT_EQ(4u, sim_two_pixel(0, 0));
+}
+
+TEST_F(Second, ComesBackAfterSleep) {
+    sim_set_panel_off(true);
+    begin();
+    ASSERT_EQ(0, on(screenful(1)));
+    ASSERT_EQ(0, light(dumb(1920, 1080, 2)));
+    frames(2);
+    ASSERT_EQ(0, xi_display_suspend(xdrm_test_device()));
+    EXPECT_FALSE(sim_two_lit());
+    sim_power_loss();
+    frames(30);
+    ASSERT_EQ(0, xi_display_resume(xdrm_test_device()));
+    frames(2);
+    EXPECT_EQ(1u, sim_pixel(0, 0));
+    EXPECT_EQ(2u, sim_two_pixel(0, 0)) << sim_log_line();
+}
+
+TEST_F(Second, AnotherMonitorAfterSleep) {
+    sim_set_panel_off(true);
+    begin();
+    ASSERT_EQ(0, on(screenful(1)));
+    ASSERT_EQ(0, xi_display_suspend(xdrm_test_device()));
+    sim_power_loss();
+    const auto desk = monitor("Desk");
+    sim_plug('B', nullptr, 0, SIM_MON_OK);
+    sim_plug('C', desk.data(), desk.size(), SIM_MON_OK);
+    frames(30);
+    ASSERT_EQ(0, xi_display_resume(xdrm_test_device()));
+    EXPECT_EQ(-1, look());
+    EXPECT_EQ(1, look(1));
+    ASSERT_EQ(0, light(dumb(1920, 1080, 2)));
+    frames(2);
+    EXPECT_EQ(2u, sim_two_port());
+}
+
+TEST_F(Second, NoDeepSleepWhileItIsLit) {
+    std::vector<uint8_t> file = dmcFile();
+    sim_set_psr(1, 4 << 1);
+    sim_ask_psr(true);
+    sim_set_reg(0x45400, 0xa | kPw2Req);
+    sim_set_dmc(file.data(), file.size(), 6);
+    begin();
+    Dumb a = screenful(1), b = screenful(2);
+    ASSERT_EQ(0, on(a));
+    frames(1);
+    ASSERT_EQ(2u, sim_reg(0x45504) & 3) << dcStatus();
+    ASSERT_EQ(0, light(dumb(1920, 1080, 3)));
+    frames(2);
+    EXPECT_EQ(0u, sim_reg(0x45504) & 3);
+    EXPECT_NE(std::string::npos, dcStatus().find("a monitor is lit")) << dcStatus();
+    ASSERT_EQ(0, flip(b));
+    ASSERT_TRUE(waitFlip());
+    EXPECT_EQ(3u, sim_two_pixel(0, 0));
+    ASSERT_EQ(0, dark());
+    ASSERT_EQ(0, flip(a));
+    ASSERT_TRUE(waitFlip());
+    EXPECT_EQ(2u, sim_reg(0x45504) & 3) << dcStatus();
+}
+
+// The laptop's firmware leaves half of the display buffer over.
+TEST_F(Second, TakesTheHalfNobodyUses) {
+    sim_reset_scaled();
+    sim_set_ports(&vbt);
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    begin();
+    ASSERT_EQ(0, on(screenful(1)));
+    frames(1);
+    const uint32_t buf = sim_reg(0x7027c);
+    ASSERT_EQ(0, light(dumb(1920, 1080, 2)));
+    frames(2);
+    EXPECT_EQ(2u, sim_two_pixel(0, 0));
+    EXPECT_EQ(buf, sim_reg(0x7027c));
+    EXPECT_EQ(446u, sim_reg(0x7127c) & 0x1fff);
+    EXPECT_EQ(891u, sim_reg(0x7117c) >> 16);
+}
+
+TEST_F(Second, OneThatSaysNothingStillGetsAPicture) {
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_DEAF);
+    begin();
+    EXPECT_EQ(1, look());
+    EXPECT_STREQ("640x480", full.name);
+    ASSERT_EQ(0, light(dumb(640, 480, 6)));
+    frames(2);
+    EXPECT_EQ(6u, sim_two_pixel(639, 479));
+}
+
 }  // namespace

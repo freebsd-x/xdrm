@@ -26,6 +26,7 @@
 #include "xi_dmc.h"
 #include "xi_drv.h"
 #include "xi_link.h"
+#include "xi_mon.h"
 #include "xi_plane.h"
 #include "xi_ports.h"
 #include "xi_readout.h"
@@ -127,6 +128,9 @@ struct xi {
 	bool asleep;		/* it is stopped */
 	uint64_t line_ps;	/* one scanline, picoseconds */
 	struct xi_ports ports;	/* for monitors */
+	struct xi_mon mon;	/* the second screen */
+	bool shared;		/* the display buffer, with it */
+	uint32_t whole;		/* PLANE_BUF_CFG before that; 0: unchanged */
 };
 
 static inline uint32_t
@@ -212,7 +216,8 @@ xi_vblank_elapsed(struct xdrm_device *dev, struct xdrm_crtc *c)
 	uint32_t dsl, line;
 	int i;
 
-	(void)c;
+	if (c == x->mon.crtc)
+		return (xi_mon_vblank_elapsed(&x->mon));
 	dsl = rd(x, XI_PIPEDSL(x->pipe)) & XI_DSL_MASK;
 	/* It can read 0 right before vblank: look again. */
 	for (i = 0; dsl == 0 && i < 20; i++)
@@ -1038,6 +1043,8 @@ dc_blocker(struct xi *x)
 		return ("the console's picture");
 	if (x->asleep)
 		return ("in the dark");
+	if (x->shared)
+		return ("a monitor is lit");
 	if (!x->psr.on)
 		return ("no panel self refresh");
 	if (__atomic_load_n(&x->dc.gpu_hold, __ATOMIC_ACQUIRE))
@@ -1177,14 +1184,26 @@ ports_look(struct xi *x)
 	if (x->ports.n == 0)
 		return;
 	dc_off(x);
-	if (xi_ports_look(&x->ports))
+	if (xi_ports_look(&x->ports)) {
 		for (i = 0; x->hw.log != NULL && i < x->ports.n; i++) {
 			if (!x->ports.at[i].mon.plugged)
 				continue;
 			xi_ports_describe(&x->ports, i, line, sizeof(line));
 			x->hw.log(x->hw.arg, line);
 		}
+		xi_mon_seen(&x->mon);
+	}
 	dc_update(x);
+}
+
+/* A program asks what is connected. */
+static void
+xi_probe(struct xdrm_device *dev, struct xdrm_connector *c)
+{
+	struct xi *x = dev->priv;
+
+	if (c->type == DRM_MODE_CONNECTOR_HDMIA)
+		ports_look(x);
 }
 
 void
@@ -1423,6 +1442,109 @@ show_console(struct xi *x)
 		x->hw.console_restore(x->hw.arg);
 }
 
+/* ── Next to a monitor ───────────────────────────────────────────────── */
+
+/*
+ * The display buffer is one, for all pipes. Where the panel's plane and
+ * cursor end, or 0 if it has all of it.
+ */
+static uint32_t
+buffer_end(struct xi *x)
+{
+	uint32_t p = XI_BUF_END(rd(x, XI_PLANE_BUF_CFG(x->pipe)));
+	uint32_t c = XI_BUF_END(rd(x, XI_CUR_BUF_CFG(x->pipe)));
+
+	if (c > p)
+		p = c;
+	return (p < XI_BUF_BLOCKS / 2 ? p : 0);
+}
+
+/* The plane's blocks as they now are, with watermarks for them; taken up at
+ * the next vblank. */
+static void
+plane_buffer(struct xi *x, uint32_t cfg)
+{
+
+	wr(x, XI_PLANE_BUF_CFG(x->pipe), cfg);
+	plane_watermarks(x, x->wm_set ? x->wm_mod : DRM_FORMAT_MOD_LINEAR);
+	if (x->asleep)
+		return;			/* (with the plane, on waking) */
+	wr(x, XI_PLANE_SURF(x->pipe), rd(x, XI_PLANE_SURF(x->pipe)));
+	wait_frame(x);
+}
+
+/*
+ * The monitor's planes get the second half of the panel's plane's blocks (or
+ * the half that the firmware left over). The panel has to have let go of
+ * them first.
+ */
+static void
+mon_on(struct xi *x)
+{
+	uint32_t p, first, last;
+	const char *why;
+	char line[96];
+
+	dc_off(x);
+	psr_off(x);
+	if (x->cursor != NULL && !x->cursor_ready)
+		cursor_make_space(x);
+	x->shared = true;
+	p = rd(x, XI_PLANE_BUF_CFG(x->pipe));
+	if (buffer_end(x) != 0) {
+		x->whole = 0;
+		first = XI_BUF_BLOCKS / 2;
+		last = XI_BUF_BLOCKS - 1;
+	} else {
+		x->whole = p;
+		last = XI_BUF_END(p);
+		first = XI_BUF_START(p) + (last - XI_BUF_START(p) + 1) / 2;
+		plane_buffer(x, XI_BUF_CFG(XI_BUF_START(p), first - 1));
+	}
+	why = xi_mon_on(&x->mon, first, last);
+	if (x->hw.log == NULL)
+		return;
+	snprintf(line, sizeof(line), "monitor on DDI %c: %s%ux%u at %u Hz%s%s",
+	    'A' + x->mon.h.port, why != NULL ? "not lit, " : "",
+	    x->mon.mode.hdisplay, x->mon.mode.vdisplay, x->mon.mode.vrefresh,
+	    why != NULL ? ": " : "", why != NULL ? why : "");
+	x->hw.log(x->hw.arg, line);
+}
+
+/* The panel has it all again. */
+static void
+mon_off(struct xi *x)
+{
+
+	if (!x->shared)
+		return;
+	xi_mon_off(&x->mon);
+	if (x->whole != 0)
+		plane_buffer(x, x->whole);
+	x->whole = 0;
+	x->shared = false;
+}
+
+/* st: what changed, or NULL for all of it. */
+static void
+mon_show(struct xi *x, const struct xdrm_atomic_state *st)
+{
+
+	if (!xi_mon_wanted(&x->mon))
+		return;
+	if (st != NULL && st->crtcs[x->mon.crtc->index] != NULL &&
+	    (st->crtcs[x->mon.crtc->index]->mode_changed ||
+	    st->crtcs[x->mon.crtc->index]->active_changed))
+		x->mon.failed = false;		/* asked again */
+	if (!x->mon.lit && !x->mon.failed) {
+		mon_on(x);
+		if (!x->mon.lit)
+			mon_off(x);
+		st = NULL;
+	}
+	xi_mon_show(&x->mon, st);
+}
+
 /* ── The console's own picture ───────────────────────────────────────── */
 
 int
@@ -1537,12 +1659,20 @@ static int
 xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 {
 	struct xi *x = dev->priv;
-	const struct xdrm_crtc_state *cs = st->crtcs[0] ? st->crtcs[0] :
+	const struct xdrm_crtc_state *cs = st->crtcs[x->crtc->index] ?
+	    st->crtcs[x->crtc->index] :
 	    x->crtc->state;
 	const struct xdrm_plane_state *p = st->planes[x->primary->index] ?
 	    st->planes[x->primary->index] : x->primary->state;
 	const struct xdrm_plane_state *c;
+	uint32_t blocks = plane_buf_blocks(x);
 
+	if (xi_mon_check(&x->mon, st) != 0)
+		return (EINVAL);
+	if (st->crtcs[x->crtc->index] == NULL &&
+	    st->planes[x->primary->index] == NULL && (x->cursor == NULL ||
+	    st->planes[x->cursor->index] == NULL) && !xi_mon_in(&x->mon, st))
+		return (0);
 	/* The one mode. */
 	if (cs->enable && (cs->mode.hdisplay != x->p.hdisplay ||
 	    cs->mode.vdisplay != x->p.vdisplay))
@@ -1554,14 +1684,18 @@ xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 	if (p->fb != NULL && p->fb->modifier != DRM_FORMAT_MOD_LINEAR) {
 		uint32_t lines, per_line = (x->p.hdisplay * 4 + 511) / 512;
 
+		/* (Always so that a monitor could be lit beside it.) */
+		if (x->mon.crtc != NULL && !x->shared && buffer_end(x) == 0)
+			blocks /= 2;
+
 		/* Its watermark and a line more must fit in the buffer. */
 		if (x->lat_ok) {
 			uint32_t b = wm0_blocks(x, p->fb->modifier);
 
-			if (b == 0 || b + per_line > plane_buf_blocks(x))
+			if (b == 0 || b + per_line > blocks)
 				return (EINVAL);
 		} else if (tiled_wm_blocks(x, p->fb->modifier, &lines) +
-		    per_line > plane_buf_blocks(x))
+		    per_line > blocks)
 			return (EINVAL);
 	}
 	if (x->cursor != NULL) {
@@ -1573,16 +1707,13 @@ xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 	return (0);
 }
 
-/* st: what changed, or NULL for all of it. */
+/* The panel's part of an update. */
 static void
-show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
+panel_show(struct xi *x, const struct xdrm_atomic_state *st)
 {
-	struct xi *x = dev->priv;
 	const struct xdrm_crtc_state *cs = x->crtc->state;
 	bool first, all;
 
-	if (dev->master == NULL)
-		return;		/* the screen is the console's */
 	if (cs->enable && !cs->active && x->showing && x->light.ours) {
 		psr_off(x);
 		light_off(x);
@@ -1622,6 +1753,26 @@ show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
 	else
 		psr_on(x);
 	dc_update(x);
+}
+
+/* st: what changed, or NULL for all of it. */
+static void
+show(struct xdrm_device *dev, const struct xdrm_atomic_state *st)
+{
+	struct xi *x = dev->priv;
+
+	if (dev->master == NULL)
+		return;		/* the screen is the console's */
+	if (xi_mon_stale(&x->mon))
+		mon_off(x);
+	if (st == NULL || st->crtcs[x->crtc->index] != NULL ||
+	    st->planes[x->primary->index] != NULL || (x->cursor != NULL &&
+	    st->planes[x->cursor->index] != NULL) || !xi_mon_in(&x->mon, st))
+		panel_show(x, st);
+	if (xi_mon_in(&x->mon, st)) {
+		mon_show(x, st);
+		dc_update(x);
+	}
 }
 
 /* ── Suspend and resume ──────────────────────────────────────────────── */
@@ -1703,6 +1854,8 @@ xi_display_suspend(struct xdrm_device *dev)
 	xdrm_lock_lock(dev->lock);
 	why = resume_blocker(x);
 	if (why == NULL) {
+		dc_off(x);
+		mon_off(x);
 		psr_off(x);
 		light_off(x);
 		sleep_panel(x);
@@ -1749,17 +1902,18 @@ xi_display_resume(struct xdrm_device *dev)
 		x->cursor_ready = false;
 		x->wm_set = false;
 		x->wm_ready = false;
+		/* A monitor may have come or gone. (It is lit by show.) */
+		if (x->ports.n > 0) {
+			xi_ports_start(&x->ports);
+			ports_look(x);
+			x->mon.failed = false;
+		}
 		ours = x->showing;
 		x->showing = !ours;	/* (show_console does only from ours) */
 		if (ours)
 			show(dev, NULL);
 		else
 			show_console(x);
-		if (x->ports.n > 0) {
-			dc_off(x);
-			xi_ports_start(&x->ports);
-			dc_update(x);
-		}
 	}
 	xdrm_lock_unlock(dev->lock);
 	if (why == NULL)
@@ -1782,10 +1936,14 @@ static void
 xi_master(struct xdrm_device *dev, bool there)
 {
 
-	if (there)
+	if (there) {
 		show(dev, NULL);
-	else
+	} else {
+		dc_off(dev->priv);
+		mon_off(dev->priv);
 		show_console(dev->priv);
+		dc_update(dev->priv);
+	}
 }
 
 static void
@@ -1795,6 +1953,8 @@ xi_release(struct xdrm_device *dev)
 
 	if (x != NULL) {
 		dc_gpu_fini(x);
+		dc_off(x);
+		mon_off(x);
 		show_console(x);
 		dc_off(x);
 		pw2_restore(x);
@@ -1812,6 +1972,7 @@ static const struct xdrm_driver xi_driver = {
 	.major = 1,
 	.minor = 0,
 	.patchlevel = 0,
+	.probe = xi_probe,
 	.fb_check = xi_fb_check,
 	.atomic_check = xi_check,
 	.atomic_commit = xi_commit,
@@ -1977,6 +2138,19 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	ask_panel(x, dev, conn);
 	x->link_ours = hw->panel_off && x->light.ours &&
 	    xi_link_init(&x->link, &x->hw, x->p.trans);
+	xi_ports_init(&x->ports, &x->hw, hw->ports);
+	x->hw.ports = NULL;		/* (copied) */
+	x->mon.hw = &x->hw;
+	x->mon.ports = &x->ports;
+	x->mon.dev = dev;
+	x->mon.lat = x->lat;
+	x->mon.blocks = buffer_end(x) != 0 ? XI_BUF_BLOCKS / 2 :
+	    plane_buf_blocks(x) / 2;
+	if (x->pipe == 0 && edp && x->lat_ok &&
+	    x->mon.blocks >= XI_MON_MIN_BLOCKS &&
+	    hw->ggtt_size >= XI_MON_END &&
+	    (error = xi_mon_create(&x->mon)) != 0)
+		goto fail;
 	error = xdrm_device_init(dev);
 	if (error != 0)
 		goto fail;
@@ -1984,8 +2158,6 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	error = ENOMEM;
 	if (!dc_gpu_init(x))
 		goto fail;
-	xi_ports_init(&x->ports, &x->hw, hw->ports);
-	x->hw.ports = NULL;		/* (copied) */
 	xi_ports_start(&x->ports);
 	xdrm_lock_lock(dev->lock);
 	ports_look(x);

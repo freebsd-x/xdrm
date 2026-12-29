@@ -57,6 +57,16 @@ void sim_set_ports(const void *vbt);
 enum { SIM_MON_OK, SIM_MON_DEAF, SIM_MON_REFUSES_ONCE, SIM_MON_HANGS };
 void sim_plug(char ddi, const uint8_t *edid, size_t len, int mode);
 unsigned sim_i2c_reads(void);	/* messages asked of monitors */
+/* The second screen, pipe B: lit, on which DDI (1 is B; 0: dark), its pixel
+ * clock, how many times it was lit; its pixels; colours for a television. */
+bool sim_two_lit(void);
+unsigned sim_two_port(void);
+unsigned sim_two_khz(void);
+unsigned sim_two_times(void);
+uint32_t sim_two_pixel(uint32_t x, uint32_t y);
+bool sim_two_squeezed(void);
+void sim_two_dead_pll(bool dead);	/* its clock never locks */
+void sim_two_underrun(void);
 void sim_set_hw_cursor(bool on);
 /* The firmware's memory latencies for the watermarks, us; or no answer. */
 void sim_set_latency(const uint8_t us[8]);

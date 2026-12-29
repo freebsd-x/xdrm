@@ -64,6 +64,8 @@
 #define   XI_PLANE_FMT_8888	4
 #define   XI_PLANE_FMT_565	14
 #define   XI_PLANE_RGBX		(1u << 20)
+#define   XI_PLANE_CSC		(1u << 23)	/* through the pipe's XI_CSC_* */
+#define   XI_PLANE_NO_GAMMA	(1u << 13)
 #define   XI_PLANE_TILING(v)	(((v) >> 10) & 7)
 #define   XI_PLANE_TILING_MASK	(7u << 10)
 #define   XI_PLANE_TILED_X	(1u << 10)
@@ -89,6 +91,7 @@
 #define   XI_CUR_64_ARGB	0x27
 #define   XI_CUR_128_ARGB	0x22
 #define   XI_CUR_256_ARGB	0x23
+#define   XI_CUR_CSC		(1u << 24)
 #define XI_CURBASE(p)		XI_PIPE(p, 0x70084)	/* written last: arms */
 #define XI_CURPOS(p)		XI_PIPE(p, 0x70088)
 #define   XI_CURPOS_FIELD(v)	((v) < 0 ? 0x8000u | (uint32_t)-(v) : (uint32_t)(v))
@@ -107,6 +110,7 @@
 #define   XI_BUF_START(v)	((v) & 0x1fff)
 #define   XI_BUF_END(v)		(((v) >> 16) & 0x1fff)	/* inclusive */
 #define   XI_BUF_CFG(s, e)	((uint32_t)(e) << 16 | (uint32_t)(s))
+#define   XI_BUF_BLOCKS		892	/* gen9: all there are for planes */
 #define XI_WM_LEVELS		8
 #define XI_PLANE_WM(p, l)	(XI_PIPE(p, 0x70240) + (uint32_t)(l) * 4)
 #define XI_PLANE_WM_TRANS(p)	XI_PIPE(p, 0x70268)
@@ -314,6 +318,14 @@
 #define   XI_DIP_SIZE		32
 #define XI_PIPE_MISC(p)		XI_PIPE(p, 0x70030)
 #define XI_LINETIME(p)		(0x45270u + (uint32_t)(p) * 4)
+/* What becomes of a pipe's colours: nine factors, two to a register and one
+ * alone, three times over; what is added before and after. */
+#define XI_CSC_COEFF(p, i)	(0x49010u + (uint32_t)(p) * 0x100 + (i) * 4)
+#define   XI_CSC_219		0xdb0u		/* 219/255 */
+#define XI_CSC_MODE(p)		(0x49028u + (uint32_t)(p) * 0x100)
+#define XI_CSC_PREOFF(p, i)	(0x49030u + (uint32_t)(p) * 0x100 + (i) * 4)
+#define XI_CSC_POSTOFF(p, i)	(0x49040u + (uint32_t)(p) * 0x100 + (i) * 4)
+#define   XI_CSC_16		0x100u		/* 16/255 */
 #define XI_DP_TP_CTL(port)	(0x64040u + (uint32_t)(port) * 0x100)
 #define   XI_TP_ENABLE		(1u << 31)
 #define   XI_TP_ENHANCED	(1u << 18)
