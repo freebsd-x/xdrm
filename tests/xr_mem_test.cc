@@ -182,6 +182,30 @@ TEST(XrMem, ThePageTableIsSharedToo) {
     t.clean();
 }
 
+// A buffer is where it asked to be behind the page table as well: a tiled picture that isn't has
+// the card read below its start.
+TEST(XrMem, BehindThePageTableABufferIsAlignedAsAsked) {
+    Memory t; t.start();
+    std::vector<std::unique_ptr<Buffer>> v;
+    uint64_t at;
+    for (int i = 0; i < 12; ++i) {
+        const uint64_t align = i % 3 == 0 ? 4096 : i % 3 == 1 ? 32768 : 65536;
+        v.push_back(std::make_unique<Buffer>(i % 2 ? 4096 : 3 * 4096, align)); v[i]->fill(i);
+        ASSERT_EQ(t.place(*v[i], false, &at), 0) << i;
+        EXPECT_EQ(at % align, 0u) << i << " at " << std::hex << at;
+        EXPECT_EQ(v[i]->b.home.at, at);
+        t.sound(t.m.table);
+    }
+    // One let go in the middle, and its place taken by one that asks for less: still sound.
+    xr_mem_forget(&t.m, &v[4]->b);
+    Buffer small(4096); small.fill(99);
+    ASSERT_EQ(t.place(small, false, &at), 0);
+    t.sound(t.m.table);
+    ASSERT_EQ(xr_mem_empty(&t.m), 0);
+    for (int i = 0; i < 12; ++i) EXPECT_TRUE(Buffer::is(v[i]->p, i % 2 ? 4096 : 3 * 4096, i)) << i;
+    t.clean();
+}
+
 TEST(XrMem, ManyMovesKeepAllContents) {
     Memory t(8 * kMB); t.start();
     t.m.table.end = t.m.table.start + 12 * kMB;

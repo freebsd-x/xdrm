@@ -228,7 +228,11 @@ bind(struct xr_mem *m, struct xr_buf *b)
 		    m->bus(b->pages, i) == 0 ||
 		    m->bus(b->pages, i) >> m->bus_bits != 0)
 			return (ENOMEM);	/* (out of the card's reach) */
-	while (!take(&m->table, &b->home, b->size, PAGE)) {
+	/* Where it asked to be, as on the card: a tiled picture off its alignment
+	 * has the card read below its start (the "accesses refused" one or two
+	 * pages below a buffer in use, 2026-12-28). */
+	while (!take(&m->table, &b->home, b->size, b->align > PAGE ? b->align :
+	    PAGE)) {
 		TAILQ_FOREACH(o, &m->bufs, link)
 			if (o->home.size != 0 && o->group != m->group)
 				break;
