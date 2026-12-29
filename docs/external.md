@@ -68,6 +68,10 @@ a second port, pipe, PLL and a monitor), then tried on the laptop.
    pixel clock needs more (4K at 60 Hz needs 540 MHz or more; the
    step 2 code of suspend already changes CDCLK with pcode).
    Sim: lock times, the routing, the CDCLK rule.
+   *HDMI's written: `drivers/intel/xi_pll.c`, tests/xi_pll_test.cc. The
+   dividers were compared with i915's for every clock from 25 to 300 MHz,
+   kHz by kHz (2026-12-29): the same, but for the last bit of the fraction
+   in 1621 of 275001, where ours is the nearer one. Nothing uses it yet.*
 
 6. **The pipe and its planes.** Pipe B (C later): transcoder timings,
    PIPESRC, the primary plane and cursor, as pipe A has; the display

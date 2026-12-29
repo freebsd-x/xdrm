@@ -151,6 +151,18 @@
 #define XI_DPLL_CTRL2		0x6c05c
 #define   XI_CTRL2_OVERRIDE(port) (1u << ((port) * 3))
 #define   XI_CTRL2_DPLL(v, port) (((v) >> ((port) * 3 + 1)) & 3)
+#define   XI_CTRL2_CLK_OFF(port) (1u << ((port) + 15))
+#define   XI_CTRL1_BITS(id)	(0x3fu << ((id) * 6))
+#define   XI_CTRL1_OVERRIDE(id)	(1u << ((id) * 6))
+/* DPLL 1 to 3: on or off (XI_ON), and what they make (xi_pll.c). */
+#define XI_DPLL_ENABLE(id)	((id) == 1 ? 0x46014u : \
+				    0x46040u + ((id) - 2) * 0x20u)
+#define XI_DPLL_CFGCR1(id)	(0x6c040u + ((id) - 1) * 8u)
+#define   XI_PLL_FREQ_ON	(1u << 31)
+#define XI_DPLL_CFGCR2(id)	(0x6c044u + ((id) - 1) * 8u)
+#define   XI_PLL_Q_ON		(1u << 7)
+#define XI_DPLL_STATUS		0x6c060
+#define   XI_DPLL_LOCKED(id)	(1u << ((id) * 8))
 
 /* Power well 2 feeds pipes B and C and every transcoder but eDP. */
 #define XI_PWR_WELL_CTL2	0x45404
