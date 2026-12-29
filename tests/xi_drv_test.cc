@@ -122,7 +122,8 @@ protected:
         }
         return g_event.n == 1;
     }
-    int dpms(uint64_t v) {
+    int dpms(uint64_t v) { return dpmsOf(conn, v); }
+    int dpmsOf(uint32_t conn, uint64_t v) {
         drmModeObjectProperties* ps = drmModeObjectGetProperties(fd, conn, DRM_MODE_OBJECT_CONNECTOR);
         uint32_t id = 0;
         for (uint32_t i = 0; i < ps->count_props; i++) {
@@ -2228,6 +2229,57 @@ TEST_F(Second, ItsUnderrunsCountToo) {
     sim_two_underrun();
     EXPECT_EQ(1u, xi_underruns(xdrm_test_device()));
     EXPECT_EQ(1u, xi_underruns(xdrm_test_device())) << "seen once";
+}
+
+// The screens off when idle, and on again: the monitor too (it stayed dark).
+TEST_F(Second, ItWakesWithTheLaptopsScreen) {
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    begin();
+    ASSERT_EQ(0, on(screenful(1)));
+    Dumb two = dumb(1920, 1080, 3);
+    ASSERT_EQ(0, light(two));
+    frames(2);
+    ASSERT_TRUE(sim_two_lit());
+    const unsigned times = sim_two_times();
+    // As the desktop does it: each connector, the laptop's first.
+    ASSERT_EQ(0, dpmsOf(conn, DRM_MODE_DPMS_OFF));
+    ASSERT_EQ(0, dpmsOf(hdmi, DRM_MODE_DPMS_OFF));
+    frames(2);
+    EXPECT_FALSE(sim_two_lit()) << "dark with the other";
+    ASSERT_EQ(0, dpmsOf(conn, DRM_MODE_DPMS_ON));
+    ASSERT_EQ(0, dpmsOf(hdmi, DRM_MODE_DPMS_ON));
+    frames(2);
+    EXPECT_TRUE(sim_two_lit()) << "it woke: " << sim_log_line();
+    EXPECT_EQ(times + 1, sim_two_times());
+    EXPECT_EQ(3u, sim_two_pixel(1919, 1079)) << "with its picture";
+    // And it goes on: the next picture is shown.
+    Dumb next = dumb(1920, 1080, 4);
+    ASSERT_EQ(0, drmModePageFlip(fd, crtc2, next.fb, DRM_MODE_PAGE_FLIP_EVENT, nullptr));
+    frames(2);
+    EXPECT_EQ(4u, sim_two_pixel(1919, 1079));
+}
+
+// No self refresh on the laptop's screen while a monitor is lit (its panel went
+// noisy); again once the monitor's gone.
+TEST_F(Second, NoSelfRefreshBesideAMonitor) {
+    sim_set_psr(1, 4 << 1);
+    sim_ask_psr(true);
+    sim_plug('B', nullptr, 0, SIM_MON_OK);
+    begin();
+    ASSERT_EQ(0, on(screenful(1)));
+    frames(2);
+    ASSERT_EQ(0u, psrStatus().find("on")) << psrStatus();
+    sim_plug('B', tv.data(), tv.size(), SIM_MON_OK);
+    ASSERT_EQ(1, look());
+    ASSERT_EQ(0, light(dumb(1920, 1080, 2)));
+    ASSERT_EQ(0, on(screenful(3)));            // (the panel shown again)
+    frames(2);
+    EXPECT_NE(std::string::npos, psrStatus().find("a monitor is lit")) << psrStatus();
+    EXPECT_EQ(0u, sim_reg(0x6f800) & 0x80000000) << "off in the chip";
+    ASSERT_EQ(0, drmModeSetCrtc(fd, crtc2, 0, 0, 0, nullptr, 0, nullptr));
+    ASSERT_EQ(0, on(screenful(4)));
+    frames(2);
+    EXPECT_EQ(0u, psrStatus().find("on")) << "back once it's dark: " << psrStatus();
 }
 
 TEST_F(Second, OneThatSaysNothingStillGetsAPicture) {

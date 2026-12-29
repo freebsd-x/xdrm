@@ -1331,6 +1331,12 @@ psr_blocker(struct xi *x)
 		return ("the panel cannot");
 	if (x->p.trans != XI_TRANS_EDP || x->p.interlaced)
 		return ("not the eDP panel");
+	/*
+	 * Not beside a monitor: the panel's pipe has half the buffer then, and
+	 * the panel showed noise with a television lit (most likely this).
+	 */
+	if (x->shared)
+		return ("a monitor is lit");
 	/* Workaround 1136: not while any watermark level is off. */
 	if (!x->lat_ok || x->wm_levels != XI_WM_NLEVELS ||
 	    (x->cursor != NULL && x->cur_levels != XI_WM_NLEVELS))
