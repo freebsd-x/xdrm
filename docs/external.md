@@ -107,7 +107,8 @@ a second port, pipe, PLL and a monitor), then tried on the laptop.
    (devctl) when a connector changes; the compositor's UdevMonitor
    already rescans on it (check what libudev-devd expects to see). The
    compositor puts the new output beside the panel.
-
+   *Written: the sockets are looked at every other second, without an
+   interrupt; `cdev=dri/card0` in the notice is what libudev-devd wants.*
 10. **Lid closed with a monitor.** The panel off, the monitor on: the
     compositor's lid handling (2c4fea6) turns everything dark today;
     with a monitor lit it should turn only the panel off (DPMS on its
