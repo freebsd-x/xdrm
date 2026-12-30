@@ -374,6 +374,11 @@ sound_on(const struct xi_hw *hw, const struct xi_hdmi *h,
 
 	if (!h->sink.hdmi || h->sink.eld_len == 0)
 		return;
+	/* The sound clock's control, lost each time power well 2 was off (the
+	 * panel alone, deep sleep): without it the TV hears nothing, though it
+	 * and the sound chip see each other. */
+	if (h->aud_freq != 0)
+		wr(hw, XI_AUD_FREQ, h->aud_freq);
 	/* The clock as the picture's; N worked out by the hardware. */
 	rmw(hw, XI_AUD_CFG(t), XI_AUD_N_INDEX | XI_AUD_PIXEL_MASK |
 	    XI_AUD_N_PROG, sound_clock(m->clock));

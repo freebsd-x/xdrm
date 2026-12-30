@@ -38,6 +38,7 @@ struct xi_mon {
 	bool lit;
 	bool failed;			/* the last try at this mode */
 	struct xi_hdmi h;
+	uint32_t aud_freq;		/* the firmware's XI_AUD_FREQ, read at the start */
 	struct drm_mode_modeinfo mode;	/* the last tried */
 	bool squeeze;			/* colours to 16 to 235 */
 	uint32_t first, last;		/* its part of the display buffer */

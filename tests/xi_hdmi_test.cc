@@ -244,6 +244,9 @@ struct HdmiPort : ::testing::Test {
             if ((was & ~v) >> 6 & 1 && !pipe()) wrong("sound after the picture");
             if ((v & ~was) >> 4 & 1 && eld.empty()) wrong("the ELD good before it's written");
             if (v & ~0x50u) wrong("another transcoder's sound");
+        } else if (r == 0x65900) {
+            if (!pw2()) wrong("the sound clock's control without power");
+            if (regs[0x650c0] >> 6 & 1) wrong("the sound clock's control with sound on");
         } else if (r == 0x651b4) {
             if (!(v & 0x3e0)) eld.clear();
         } else if (r == 0x65150) {
@@ -307,6 +310,26 @@ TEST_F(HdmiPort, SoundComesOnAfterThePictureAndGoesBefore) {
         EXPECT_TRUE(xi_hdmi_off(&hw, &h));
     }
     isDark();
+}
+
+TEST_F(HdmiPort, TheSoundClocksControlIsPutBack) {
+    // Power well 2's: lost while it was off (deep sleep, the panel alone). The firmware's value
+    // goes back before the sound is on; unknown (0), it's left as it is.
+    auto e = television();
+    xi_hdmi_sink(e.data(), e.size(), &h.sink);
+    h.aud_freq = 0x0bc8u;
+    regs[0x65900] = 0;                                   // (as after power well 2 was off)
+    ASSERT_EQ(xi_hdmi_on(&hw, &h, &m), nullptr);
+    EXPECT_EQ(bad, "");
+    EXPECT_EQ(regs[0x65900], 0x0bc8u);
+    EXPECT_EQ(regs[0x650c0], 0x50u);
+    EXPECT_TRUE(xi_hdmi_off(&hw, &h));
+    isDark();
+    h.aud_freq = 0;
+    regs[0x65900] = 0x1234u;
+    ASSERT_EQ(xi_hdmi_on(&hw, &h, &m), nullptr);
+    EXPECT_EQ(regs[0x65900], 0x1234u) << "written though unknown";
+    EXPECT_TRUE(xi_hdmi_off(&hw, &h));
 }
 
 TEST_F(HdmiPort, NoSoundForAMonitorThatPlaysNone) {

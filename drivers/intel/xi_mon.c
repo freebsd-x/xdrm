@@ -99,6 +99,10 @@ xi_mon_create(struct xi_mon *m)
 	struct xdrm_connector *c;
 	unsigned i;
 
+	/* Read while the firmware's power well 2 is on: before deep sleep has
+	 * ever turned it off (and the value with it). */
+	if (rd(m, XI_PWR_WELL_CTL2) & XI_PW2_ON)
+		m->aud_freq = rd(m, XI_AUD_FREQ);
 	for (i = 0; i < m->ports->n; i++) {
 		const struct xi_vbt_port *p = &m->ports->at[i].port;
 
@@ -373,7 +377,8 @@ xi_mon_on(struct xi_mon *m, uint32_t first, uint32_t last)
 	i = m->conns[its_connector(m, m->crtc->state->connector_mask)].at;
 	m->mode = m->crtc->state->mode;
 	m->h = (struct xi_hdmi){ .pipe = PIPE, .pll = PLL,
-	    .port = wanted_port(m), .level = ps->at[i].port.hdmi_level };
+	    .port = wanted_port(m), .level = ps->at[i].port.hdmi_level,
+	    .aud_freq = m->aud_freq };
 	xi_hdmi_sink(ps->at[i].mon.edid, ps->at[i].mon.edid_len, &m->h.sink);
 	why = xi_hdmi_on(m->hw, &m->h, &m->mode);
 	m->failed = why != NULL;

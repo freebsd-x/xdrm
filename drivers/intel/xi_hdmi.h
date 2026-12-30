@@ -37,6 +37,7 @@ struct xi_hdmi {
 	unsigned port;		/* 1 to 3: DDI B to D */
 	int level;		/* the firmware's, or -1 */
 	struct xi_hdmi_sink sink;
+	uint32_t aud_freq;	/* XI_AUD_FREQ as the firmware left it; 0 unknown */
 };
 
 /* NULL, or why this mode can't be. */

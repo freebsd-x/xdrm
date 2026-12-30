@@ -330,6 +330,9 @@
 #define   XI_AUD_ELD_ADDR	(0x1fu << 5)
 #define   XI_AUD_ELD_ROOM(v)	(((v) >> 10 & 0x1f) * 4)	/* bytes */
 #define XI_AUD_PIN		0x650c0
+/* The sound clock's control: power well 2's, so lost when it's off, and
+ * the firmware's value put back before sound (Linux's AUD_FREQ_CNTRL). */
+#define XI_AUD_FREQ		0x65900
 #define   XI_AUD_OUT(t)		(4u << (4 * (t)))
 #define   XI_AUD_ELD_OK(t)	(1u << (4 * (t)))
 #define XI_PIPE_MISC(p)		XI_PIPE(p, 0x70030)

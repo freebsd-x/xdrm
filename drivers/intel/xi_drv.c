@@ -1588,7 +1588,7 @@ mon_on(struct xi *x)
 {
 	uint32_t p, first, last;
 	const char *why;
-	char line[96];
+	char line[128], sound[40] = "";
 
 	dc_off(x);
 	psr_off(x);
@@ -1609,10 +1609,14 @@ mon_on(struct xi *x)
 	why = xi_mon_on(&x->mon, first, last);
 	if (x->hw.log == NULL)
 		return;
-	snprintf(line, sizeof(line), "monitor on DDI %c: %s%ux%u at %u Hz%s%s",
+	/* With sound: the clock control put back, or that there was none. */
+	if (why == NULL && x->mon.h.sink.hdmi && x->mon.h.sink.eld_len != 0)
+		snprintf(sound, sizeof(sound), ", sound (clock control %#x)",
+		    x->mon.aud_freq);
+	snprintf(line, sizeof(line), "monitor on DDI %c: %s%ux%u at %u Hz%s%s%s",
 	    'A' + x->mon.h.port, why != NULL ? "not lit, " : "",
 	    x->mon.mode.hdisplay, x->mon.mode.vdisplay, x->mon.mode.vrefresh,
-	    why != NULL ? ": " : "", why != NULL ? why : "");
+	    why != NULL ? ": " : "", why != NULL ? why : "", sound);
 	x->hw.log(x->hw.arg, line);
 }
 
