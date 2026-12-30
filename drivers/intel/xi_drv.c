@@ -70,6 +70,10 @@ struct xi {
 	struct xi_slot surf[XI_SURF_SLOTS], cur[XI_CUR_SLOTS];
 	unsigned surf_now, cur_now;	/* slots last shown */
 	bool showing;		/* the plane shows our buffers */
+	/* What else the firmware lit (a monitor plugged in at the start):
+	 * dark when ours first shows, lit again as a monitor is. */
+	unsigned fw_others;
+	struct { unsigned pipe, trans, port; } fw_other[XI_PIPES];
 	bool out;		/* suspended: nobody to ask */
 	/* Monitors coming and going while a program has the screen. */
 	struct {
@@ -1817,6 +1821,31 @@ xi_check(struct xdrm_device *dev, struct xdrm_atomic_state *st)
 }
 
 /* The panel's part of an update. */
+/* The firmware's pictures on monitors go dark: their pipe, port and clock
+ * (not DPLL0, the panel's), so ours can light them as it lights any. */
+static void
+fw_others_off(struct xi *x)
+{
+	struct xi_hdmi h;
+	char line[80];
+	unsigned i;
+
+	for (i = 0; i < x->fw_others; i++) {
+		h = (struct xi_hdmi){ .pipe = x->fw_other[i].trans,
+		    .port = x->fw_other[i].port, .level = -1 };
+		h.pll = rd(x, XI_DPLL_CTRL2) >> (h.port * 3 + 1) & 3;
+		wr(x, XI_PLANE_CTL(x->fw_other[i].pipe), 0);
+		wr(x, XI_PLANE_SURF(x->fw_other[i].pipe), 0);
+		(void)xi_hdmi_off(&x->hw, &h);
+		if (x->hw.log != NULL) {
+			snprintf(line, sizeof(line), "the firmware's picture on "
+			    "DDI %c: dark, for the desktop to light", 'A' + h.port);
+			x->hw.log(x->hw.arg, line);
+		}
+	}
+	x->fw_others = 0;
+}
+
 static void
 panel_show(struct xi *x, const struct xdrm_atomic_state *st)
 {
@@ -1835,6 +1864,8 @@ panel_show(struct xi *x, const struct xdrm_atomic_state *st)
 		return;
 	}
 	first = !x->showing;
+	if (first)
+		fw_others_off(x);
 	psr_poke(x);		/* waking takes a while: start now */
 	count_underruns(x);
 	watch_underruns(x);
@@ -2230,6 +2261,15 @@ ask_panel(struct xi *x, struct xdrm_device *dev, struct xdrm_connector *conn)
 		x->hw.log(x->hw.arg, line);
 }
 
+/* A monitor the firmware lit that ours can take dark: HDMI or DVI, on B-D. */
+static bool
+other_monitor(const struct xi_pipe *p)
+{
+
+	return (p->trans < XI_PIPES && p->port >= 1 && p->port <= 3 &&
+	    (p->mode == XI_DDI_MODE_HDMI || p->mode == XI_DDI_MODE_DVI));
+}
+
 int
 xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 {
@@ -2249,6 +2289,23 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 			pipe = i;
 			n++;
 		}
+	/* The panel's and HDMI monitors' (the laptop started with one plugged
+	 * in): the panel's is ours; the others are only noted here, as nothing
+	 * changes until a client asks. (A DisplayPort one is still refused.) */
+	if (n > 1) {
+		unsigned panels = 0, others = 0;
+
+		for (i = 0; i < XI_PIPES; i++)
+			if (!st.pipe[i].active)
+				continue;
+			else if (st.pipe[i].trans == XI_TRANS_EDP) {
+				pipe = i;
+				panels++;
+			} else if (other_monitor(&st.pipe[i]))
+				others++;
+		if (panels == 1 && panels + others == n)
+			n = 1;
+	}
 	if (n == 0)
 		*why = "no screen is on";
 	else if (n > 1)
@@ -2267,6 +2324,12 @@ xi_create(const struct xi_hw *hw, struct xdrm_device **out, const char **why)
 	x->hw = *hw;
 	x->p = st.pipe[pipe];
 	x->pipe = pipe;
+	for (i = 0; i < XI_PIPES; i++)
+		if (i != pipe && st.pipe[i].active && other_monitor(&st.pipe[i])) {
+			x->fw_other[x->fw_others].pipe = i;
+			x->fw_other[x->fw_others].trans = st.pipe[i].trans;
+			x->fw_other[x->fw_others++].port = st.pipe[i].port;
+		}
 	xi_record_take(hw->rd, hw->arg, &x->p, pipe, &x->rec);
 	x->line_ps = (uint64_t)x->p.htotal * 1000000000ull / x->p.dotclock_khz;
 	read_latency(x);

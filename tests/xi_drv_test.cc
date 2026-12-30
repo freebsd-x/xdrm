@@ -1889,6 +1889,64 @@ TEST_F(Second, IsOfferedWithItsModes) {
     EXPECT_EQ(-1, look()) << "pulled out";
 }
 
+// The laptop started with the monitor plugged in, and the firmware lit both: the panel is ours
+// as ever, the monitor goes dark as ours first shows, and it lights as any monitor does.
+TEST_F(Second, LitByTheFirmwareToo) {
+    begin();
+    ASSERT_EQ(0, on(screenful(0x111111)));
+    Dumb d = dumb(1920, 1080, 0x222222);
+    ASSERT_EQ(0, light(d)) << strerror(errno);
+    frames(2);
+    ASSERT_TRUE(sim_two_lit());
+    // What the firmware would have left: the monitor's power, clock, port and pipe as they are
+    // now, kept over our going away (which darkens it).
+    static const std::pair<uint32_t, uint32_t> kept[] = {
+        {0x45400, 0x45410}, {0x46014, 0x46018}, {0x46140, 0x46150}, {0x6c040, 0x6c064}, {0x64000, 0x64400},
+        {0x61000, 0x62000}, {0x71000, 0x72000}};
+    std::vector<std::pair<uint32_t, uint32_t>> was;
+    for (auto [from, to] : kept)
+        for (uint32_t r = from; r < to; r += 4) was.push_back({r, sim_reg(r)});
+    xdrm_test_close(fd);
+    consoleWait();
+    fd = -1;
+    xdrm_test_destroy_device();
+    created = false;
+    for (auto [r, v] : was) sim_set_reg(r, v);
+    // The firmware asks for power in its own register, not the driver's.
+    sim_set_reg(0x45400, sim_reg(0x45400) | sim_reg(0x45404));
+    sim_set_reg(0x45404, 0);
+    ASSERT_TRUE(sim_two_lit()) << "(not a start with two lit)";
+    // Over DisplayPort, it isn't taken: refused as before.
+    const uint32_t port = sim_reg(0x61400);
+    sim_set_reg(0x61400, (port & ~(7u << 24)) | 2u << 24);
+    const char* dp = nullptr;
+    EXPECT_NE(0, sim_create(&dp));
+    EXPECT_STREQ("more than one screen is on", dp ? dp : "");
+    sim_set_reg(0x61400, port);
+    const char* why = nullptr;
+    ASSERT_EQ(0, sim_create(&why)) << (why ? why : "");
+    created = true;
+    EXPECT_TRUE(sim_two_lit()) << "nothing changes until a client asks";
+    fd = xdrm_test_open();
+    ASSERT_GE(fd, 0);
+    drmModeRes* r = drmModeGetResources(fd);
+    crtc = r->crtcs[0];
+    conn = r->connectors[0];
+    drmModeFreeResources(r);
+    look();
+    ASSERT_EQ(0, on(screenful(0x333333)));
+    frames(2);
+    EXPECT_FALSE(sim_two_lit());
+    EXPECT_EQ(0x333333u, sim_pixel(0, 0));
+    EXPECT_STREQ("the firmware's picture on DDI B: dark, for the desktop to light", sim_log_line());
+    Dumb e = dumb(1920, 1080, 0x444444);
+    ASSERT_EQ(0, light(e)) << strerror(errno);
+    frames(2);
+    EXPECT_TRUE(sim_two_lit());
+    EXPECT_EQ(0x444444u, sim_two_pixel(0, 0));
+    EXPECT_EQ(0u, sim_bad_writes());
+}
+
 TEST_F(Second, ShowsItsOwnPictureNextToThePanels) {
     begin();
     ASSERT_EQ(0, on(screenful(0x111111)));
