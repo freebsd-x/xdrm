@@ -1197,6 +1197,37 @@ xi_dc_status(struct xdrm_device *dev, char *buf, size_t len)
 	xdrm_lock_unlock(dev->lock);
 }
 
+void
+xi_sound_status(struct xdrm_device *dev, char *buf, size_t len)
+{
+	struct xi *x = dev->priv;
+	const struct xi_hdmi *h = &x->mon.h;
+	unsigned t = h->pipe, i;
+	size_t n;
+
+	if (len == 0)
+		return;
+	xdrm_lock_lock(dev->lock);
+	if (!x->mon.lit) {
+		snprintf(buf, len, "no monitor is lit");
+		xdrm_lock_unlock(dev->lock);
+		return;
+	}
+	snprintf(buf, len, "DDI %c, transcoder %u, %u kHz, %s, sound description %u bytes:",
+	    'A' + h->port, t, x->mon.mode.clock, h->sink.hdmi ? "HDMI" : "DVI",
+	    h->sink.eld_len);
+	n = strlen(buf);
+	for (i = 0; i < h->sink.eld_len && i < 20 && n + 4 < len; i++, n += 3)
+		snprintf(buf + n, len - n, " %02x", h->sink.eld[i]);
+	snprintf(buf + n, len - n, "\npower wells %#x, clock control %#x (kept %#x), "
+	    "pin %#x\nconfig %#x, M/CTS %#x, description control %#x, "
+	    "transcoder %#x, infoframes %#x",
+	    rd(x, XI_PWR_WELL_CTL2), rd(x, XI_AUD_FREQ), x->mon.aud_freq,
+	    rd(x, XI_AUD_PIN), rd(x, XI_AUD_CFG(t)), rd(x, XI_AUD_M_CTS(t)),
+	    rd(x, XI_AUD_ELD_CTL(t)), rd(x, XI_DDI_FUNC_CTL(t)), rd(x, XI_DIP_CTL(t)));
+	xdrm_lock_unlock(dev->lock);
+}
+
 /* ── Monitors ────────────────────────────────────────────────────────── */
 
 /* Under the device's lock. The south display is not to be asked while the

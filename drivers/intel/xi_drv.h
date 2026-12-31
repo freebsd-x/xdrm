@@ -55,6 +55,8 @@ void xi_dc_status(struct xdrm_device *dev, char *buf, size_t len);
 /* The sockets for monitors and what is plugged in, looked at now: a
  * line for each. */
 void xi_ports_status(struct xdrm_device *dev, char *buf, size_t len);
+/* The HDMI sound settings of a lit monitor, as the display has them now (a test's look). */
+void xi_sound_status(struct xdrm_device *dev, char *buf, size_t len);
 /* No deep sleep while the GPU is awake, nor for a little after. Does
  * not sleep: for xi_hw.gpu_awake. */
 void xi_dc_gpu(struct xdrm_device *dev, bool awake);

@@ -364,6 +364,16 @@ xi_sysctl_ports(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
 }
 
+static int
+xi_sysctl_sound(SYSCTL_HANDLER_ARGS)
+{
+	struct xi_softc *sc = arg1;
+	char buf[512];
+
+	xi_sound_status(sc->dev, buf, sizeof(buf));
+	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
+}
+
 static void
 xi_dmc_put(struct xi_softc *sc)
 {
@@ -543,6 +553,10 @@ xi_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "ports", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    xi_sysctl_ports, "A", "the sockets for monitors and what is in them");
+	SYSCTL_ADD_PROC(&sc->sysctls,
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "sound", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    xi_sysctl_sound, "A", "a lit monitor's HDMI sound settings");
 	/* Batches run in the order they are asked for, whoever asks. */
 	if (sc->gt != NULL)
 		SYSCTL_ADD_INT(&sc->sysctls,
