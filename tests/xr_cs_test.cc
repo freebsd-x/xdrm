@@ -51,6 +51,11 @@ struct Cs {
     Cs& target(uint32_t w8 = 32, uint32_t h = 256, uint32_t mode = 1, uint32_t view = 0, uint32_t attrib = 0, uint32_t base = 0) {
         return ctx(0x28c60, {base, w8 - 1, w8 * 8 * h / 64 - 1, view, 0x1au << 2 | mode << 8 | 1u << 24, attrib, 0}, {kPicture, kPicture});
     }
+    // What a shader writes to by itself, in slot `n`: a buffer of 32-bit numbers (type 0), a picture (3) ...
+    Cs& written(uint32_t n, uint32_t dim, uint32_t buf = kPicture, uint32_t base = 0, uint32_t type = 0, uint32_t slice = 1023) {
+        return ctx(n < 8 ? 0x28c60 + n * 0x3c : 0x28e40 + (n - 8) * 0x1c,
+                   {base, 31, slice, 0, 0x0du << 2 | 1 << 8 | 1u << 26 | type << 27, 0, dim}, {buf, buf});
+    }
     Cs& draw() { return p(0x2d, {3, 2}); }
 };
 
@@ -177,6 +182,41 @@ TEST(XrCs, PicturesMustFit) {
     // A format without a place to draw to.
     Cs m; m.ctx(0x28c70, {0x1a << 2 | 1 << 8}).draw(); EXPECT_FALSE(m.check());
     Cs n; n.ctx(0x28c70, {0x31 << 2 | 1 << 8}).draw(); REFUSED(n, "drawing to a format that can't be");
+}
+
+// Written to by shaders, at places they work out themselves: no mask of colours holds that back,
+// only the size told with it. The card keeps to that one; it is made to be what there is.
+TEST(XrCs, WhatShadersWriteToIsCutShort) {
+    constexpr uint32_t kDim = 2 + 6;                    // (the word of `written`'s that says it)
+    const char kOther[] = "written to with a size of something else";
+    for (uint32_t n : {0u, 3u, 7u, 8u, 11u}) for (uint32_t mask : {0u, ~0u}) {
+        SCOPED_TRACE(n * 10 + (mask & 1));
+        auto dim = [&](uint32_t d, uint32_t buf = kPicture, uint32_t base = 0) {
+            Cs c; c.written(n, d, buf, base, 0, buf == kPicture ? 1023 : 0).ctx(0x28238, {mask}).draw();
+            // (With a mask that lets colours through, the picture there is looked at as well.)
+            if (mask && n < 8 && buf != kPicture) return c.w[kDim];
+            PASSES(c); return c.w[kDim];
+        };
+        EXPECT_EQ(dim(99), 99u);
+        EXPECT_EQ(dim(65535), 65535u); EXPECT_EQ(dim(65536), 65535u); EXPECT_EQ(dim(0xffffffff), 65535u);
+        if (!mask) { EXPECT_EQ(dim(5000, kVertices), 2047u); EXPECT_EQ(dim(5000, kVertices, 16), 1023u); }
+        // A picture: as wide as its rows, as high as there are.
+        Cs p; p.written(n, 255 | 255u << 16, kPicture, 0, 3).ctx(0x28238, {mask}).draw(); PASSES(p); EXPECT_EQ(p.w[kDim], 255u | 255u << 16);
+        Cs q; q.written(n, 0xffffffff, kPicture, 0, 3).ctx(0x28238, {mask}).draw(); PASSES(q); EXPECT_EQ(q.w[kDim], 255u | 255u << 16);
+        Cs l; l.written(n, 255 | 255u << 16, kPicture, 0, 3, 1031).ctx(0x28238, {mask}).draw(); REFUSED(l, kLarge);
+        // Its size was for a larger one, which was drawn with: not cut any more.
+        const uint32_t reg = n < 8 ? 0x28c60 + n * 0x3c : 0x28e40 + (n - 8) * 0x1c;
+        if (!mask) {
+            Cs o; o.written(n, 65535).ctx(0x28238, {mask}).draw().ctx(reg, {0}, {kVertices}).draw(); REFUSED(o, kOther);
+            Cs t; t.written(n, 2047).ctx(0x28238, {mask}).draw().ctx(reg, {0}, {kVertices}).draw(); PASSES(t);
+        }
+        // Never said; without a buffer; from memory.
+        Cs u; u.written(n, 1); u.w.erase(u.w.begin() + kDim); u.w[0] -= 1u << 16; u.ctx(0x28238, {mask}).draw(); REFUSED(u, kOther);
+        Cs v; v.ctx(reg + 0x10, {0x0du << 2 | 1 << 8 | 1u << 26}).ctx(0x28238, {0}).draw(); REFUSED(v, "a picture without a buffer");
+        Cs w; w.p(0x3b, {1, 0, 0, (reg + 0x18) / 4, 0}, {kSmall}); REFUSED(w, kReg);
+    }
+    // Only drawn to: the size isn't used.
+    Cs a; a.target().ctx(0x28c78, {0xffffffff}).draw(); PASSES(a); EXPECT_EQ(a.w[a.w.size() - 4], 0xffffffffu);
 }
 
 TEST(XrCs, PicturesInTiles) {
@@ -399,6 +439,13 @@ struct Reader {
             const uint64_t bytes = f < 5 ? 1 : f < 0xd ? 2 : f < 0x1c ? 4 : f < 0x22 ? 8 : 16;
             in(static_cast<uint64_t>(reg[r]) << 8, (static_cast<uint64_t>(reg[r + 8]) + 1) * 64 * bytes * ((reg[r + 0xc] >> 13 & 0x7ff) + 1), "picture");
         }
+        for (uint32_t k = 0; k < 12; ++k) {             // (rows: what is damaged below has no tiles here)
+            const uint32_t r = k < 8 ? 0x28c60 + k * 0x3c : 0x28e40 + (k - 8) * 0x1c, info = reg[r + 0x10], f = info >> 2 & 63;
+            if (f == 0 || (k < 8 && !(info >> 26 & 1))) continue;
+            const uint64_t bytes = f < 5 ? 1 : f < 0xd ? 2 : f < 0x1c ? 4 : f < 0x22 ? 8 : 16, d = reg.count(r + 0x18) ? reg[r + 0x18] : 0xffffffffu;
+            if ((info >> 27 & 7) == 0) in(static_cast<uint64_t>(reg[r]) << 8, (d + 1) * bytes, "written");
+            else if ((info >> 8 & 15) <= 1) in(static_cast<uint64_t>(reg[r]) << 8, ((d >> 16) * (reg[r + 4] + 1ull) * 8 + (d & 0xffff) + 1) * bytes, "written picture");
+        }
     }
     void read(const Words& w) {
         for (size_t i = 0; i < w.size() && bad.empty();) {
@@ -425,6 +472,7 @@ TEST(XrCs, RandomDamageNeverGetsOut) {
     Cs whole = drawing();
     whole.p(0x2b, {0, 0, 512, 0}, {kIndices}).p(0x46, {21 | 1 << 8, 64, 0}, {kSmall}).p(0x47, {0x28 | 5 << 8, 8, 3u << 29, 0, 0}, {kSmall});
     whole.p(0x3d, {8, 0, 5, 0}, {kSmall}).p(0x41, {0, 0, 0, 0, 4096}, {kVertices, kSmall}).target(32, 256, 2).draw();
+    whole.ctx(0x28238, {0}).written(1, 65535).written(8, 2047, kVertices).written(9, 255 | 255u << 16, kPicture, 0, 3).draw();
     { Cs c = whole; PASSES(c); Reader r{c.bufs, {}, {}}; r.read(c.w); EXPECT_EQ(r.bad, ""); }
     std::mt19937 rnd(20261226);
     unsigned passed = 0;

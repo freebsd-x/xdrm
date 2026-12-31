@@ -160,14 +160,10 @@ static const uint32_t plain[][2] = {
 	{ 0x28ab4, 0x28ab8 }, { 0x28ac0, 0x28ac8 }, { 0x28ad4, 0x28ad4 },
 	{ 0x28ae4, 0x28ae4 }, { 0x28af4, 0x28af4 }, { 0x28b04, 0x28b04 },
 	{ 0x28b28, 0x28b30 }, { 0x28b38, 0x28b38 }, { 0x28b54, 0x28b90 },
-	{ 0x28c00, 0x28c00 }, { 0x28c08, 0x28c3c }, { 0x28c78, 0x28c78 },
-	{ 0x28c8c, 0x28c98 }, { 0x28cb4, 0x28cb4 }, { 0x28cc8, 0x28cd4 },
-	{ 0x28cf0, 0x28cf0 }, { 0x28d04, 0x28d10 }, { 0x28d2c, 0x28d2c },
-	{ 0x28d40, 0x28d4c }, { 0x28d68, 0x28d68 }, { 0x28d7c, 0x28d88 },
-	{ 0x28da4, 0x28da4 }, { 0x28db8, 0x28dc4 }, { 0x28de0, 0x28de0 },
-	{ 0x28df4, 0x28e00 }, { 0x28e1c, 0x28e1c }, { 0x28e30, 0x28e3c },
-	{ 0x28e58, 0x28e58 }, { 0x28e74, 0x28e74 }, { 0x28e90, 0x28e90 },
-	{ 0x28eac, 0x28eac }, { 0x28f80, 0x28ffc }, { 0x3cff0, 0x3cff4 },
+	{ 0x28c00, 0x28c00 }, { 0x28c08, 0x28c3c }, { 0x28c8c, 0x28c98 },
+	{ 0x28cc8, 0x28cd4 }, { 0x28d04, 0x28d10 }, { 0x28d40, 0x28d4c },
+	{ 0x28d7c, 0x28d88 }, { 0x28db8, 0x28dc4 }, { 0x28df4, 0x28e00 },
+	{ 0x28e30, 0x28e3c }, { 0x28f80, 0x28ffc }, { 0x3cff0, 0x3cff4 },
 	{ 0x3ff00, 0x3ff08 },
 };
 /* Of the ring and stack sizes of one item each: no address in them. (Linux
@@ -216,6 +212,9 @@ struct where {			/* in which buffer */
 struct target {
 	struct where base;
 	uint32_t info, view, pitch, slice, attrib;
+	/* How far shaders may write, for the card to keep to; and the word
+	 * that says so, 0 once something was drawn by it. */
+	uint32_t dim, dim_at;
 };
 
 struct reader {
@@ -456,6 +455,46 @@ color_ok(struct reader *r, uint32_t i, const struct target *c)
 	return (fits(r, i, &p, &c->base, BITS(c->view, 13, 11) + 1));
 }
 
+/* What a shader writes to at places it works out itself. No mask of colours
+ * holds that back, only the size told with it: that is cut to what there is
+ * (Mesa tells one four times too large), like that of a buffer read from. */
+static bool
+written_ok(struct reader *r, uint32_t i, struct target *c)
+{
+	const uint32_t format = BITS(c->info, 2, 6);
+	uint64_t n, x, y;
+	uint32_t dim;
+
+	if (c->base.buf == NULL)
+		return (no(r, i, "a picture without a buffer"));
+	if (BITS(c->info, 27, 3) == 0) {	/* a buffer, not a picture */
+		if (format >= COUNT(formats) || !formats[format].draw)
+			return (no(r, i, "drawing to a format that can't be"));
+		n = (c->base.buf->size - c->base.off) / formats[format].bytes;
+		if (n == 0)
+			return (no(r, i, "a picture larger than its buffer"));
+		dim = c->dim > n - 1 ? (uint32_t)(n - 1) : c->dim;
+	} else {
+		if (!color_ok(r, i, c))
+			return (false);
+		x = (c->pitch + 1) * 8;
+		y = (uint64_t)(c->slice + 1) * 64 / x;
+		if (y == 0)
+			return (no(r, i, "drawing to a picture of a wrong size"));
+		dim = BITS(c->dim, 0, 16) > x - 1 ? (uint32_t)(x - 1) :
+		    BITS(c->dim, 0, 16);
+		dim |= (BITS(c->dim, 16, 16) > y - 1 ? (uint32_t)(y - 1) :
+		    BITS(c->dim, 16, 16)) << 16;
+	}
+	if (dim != c->dim) {
+		/* (Not said, or said for something larger drawn to before.) */
+		if (c->dim_at == 0)
+			return (no(r, i, "written to with a size of something else"));
+		r->w[c->dim_at] = c->dim = dim;
+	}
+	return (true);
+}
+
 static bool
 htile_ok(struct reader *r, uint32_t i, uint64_t x, uint64_t y)
 {
@@ -636,15 +675,20 @@ ready(struct reader *r, uint32_t i)
 		    BITS(r->target_mask, k * 4, 4) != 0 &&
 		    !color_ok(r, i, &r->cb[k]))
 			return (false);
-	for (; k < 12; k++)	/* (shaders write to these: no mask) */
-		if (BITS(r->cb[k].info, 2, 6) != 0 && r->cb[k].base.buf == NULL)
-			return (no(r, i, "a picture without a buffer"));
+	/* (To the last four, only shaders write.) */
+	for (k = 0; k < 12; k++)
+		if (BITS(r->cb[k].info, 2, 6) != 0 &&
+		    (k >= 8 || BITS(r->cb[k].info, 26, 1) != 0) &&
+		    !written_ok(r, i, &r->cb[k]))
+			return (false);
 	if (BITS(r->s_info, 0, 1) != 0 && (r->depth_control & 1) != 0 &&
 	    !depth_ok(r, i, true))
 		return (false);
 	if (BITS(r->z_info, 0, 2) != 0 && (r->depth_control & 2) != 0 &&
 	    !depth_ok(r, i, false))
 		return (false);
+	for (k = 0; k < 12; k++)
+		r->cb[k].dim_at = 0;
 	r->dirty = false;
 	return (true);
 }
@@ -729,6 +773,10 @@ target_reg(struct reader *r, uint32_t i, uint32_t reg, bool *known)
 	case CB_ATTRIB:
 		c->attrib = v;
 		return (buffer(r) != NULL || no(r, i, "no buffer"));
+	case CB_DIM:
+		c->dim = v;
+		c->dim_at = i;
+		return (true);
 	case CB_CMASK:
 	case CB_FMASK:
 		return (base(r, i, NULL));
@@ -736,7 +784,7 @@ target_reg(struct reader *r, uint32_t i, uint32_t reg, bool *known)
 	case CB_FMASK_SLICE:
 		return (true);
 	default:
-		*known = false;		/* (its size, and what it's cleared to) */
+		*known = false;		/* (what it's cleared to) */
 		return (true);
 	}
 }
@@ -1226,7 +1274,7 @@ xr_cs_check(uint32_t *words, uint32_t count, const struct xr_cs_buf *bufs,
 	r.index_count = ~0u;
 	r.dirty = true;
 	for (k = 0; k < 12; k++)
-		r.cb[k].view = ~0u;
+		r.cb[k].view = r.cb[k].dim = ~0u;
 	for (i = 0; i < count; i = r.next) {
 		r.next = i + 1;
 		if (words[i] >> 30 == 2)	/* nothing, of one word */
