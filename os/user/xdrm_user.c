@@ -17,7 +17,8 @@
 
 static uint64_t now_ns = 1000000000ull;
 static bool privileged;
-static long allocations;
+/* Counted from more than one thread: the compositor turns displays off on a thread of its own. */
+static _Atomic long allocations;
 
 void *
 xdrm_zalloc(size_t size)
