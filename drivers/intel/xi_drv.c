@@ -1064,7 +1064,7 @@ dc_blocker(struct xi *x)
 {
 
 	if (x->hw.dc == 0)
-		return ("turned off (hw.xdrm_intel.dc=0)");
+		return ("not asked for (hw.xdrm_intel.dc)");
 	if (!x->showing)
 		return ("the console's picture");
 	if (x->asleep)
@@ -1187,7 +1187,7 @@ xi_dc_status(struct xdrm_device *dev, char *buf, size_t len)
 		snprintf(now, sizeof(now), "up to DC%u", x->hw.dc >= 6 ? 6 : 5);
 	else
 		snprintf(now, sizeof(now), "off: %s", x->dc.why != NULL ?
-		    x->dc.why : x->hw.dc == 0 ? "turned off (hw.xdrm_intel.dc=0)" :
+		    x->dc.why : x->hw.dc == 0 ? "not asked for (hw.xdrm_intel.dc)" :
 		    "nothing shown yet");
 	if (!x->dc.loaded)
 		snprintf(buf, len, "%s", now);

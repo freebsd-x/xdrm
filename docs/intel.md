@@ -32,8 +32,10 @@ Native Intel display driver, no LinuxKPI. First target: Kaby Lake-R UHD 620
    the panel keeps its picture by itself after 6 idle frames; flips, the
    cursor and DIRTYFB wake it through CURSURFLIVE; off for the console and
    in the dark, and while any watermark level is off (workaround 1136).
-   `dev.drmn.0.psr` says how it is. Deep sleep (up to DC6
-   unless `hw.xdrm_intel.dc=5`, or 0 for none; DC5 seen on hardware): Intel's DMC program, read by our own
+   `dev.drmn.0.psr` says how it is. Deep sleep (none unless
+   `hw.xdrm_intel.dc=5` or `6`: it keeps HDMI sound from working, as power
+   well 2 going off loses the HDMI sound chip's setup, which hdaa never
+   makes again; DC5 seen on hardware): Intel's DMC program, read by our own
    `drivers/intel/xi_dmc.c` from gpu-firmware-intel-kmod's module through
    firmware(9), is given to the DMC when PSR first goes on; power well 2
    goes off (nothing here needs it) and the DMC may take the display to DC5

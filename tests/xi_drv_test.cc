@@ -1610,7 +1610,7 @@ TEST_F(Intel, NoDeepSleepWithoutWhatItNeeds) {
     sim_set_reg(0x45400, 0xa | kPw2Req);
     start();  // not asked
     ASSERT_EQ(0, on(screenful(1)));
-    expectNone("turned off");
+    expectNone("not asked for");
     EXPECT_EQ(0u, sim_reg(0x80000));
 
     again();
