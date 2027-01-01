@@ -363,6 +363,8 @@ TEST(XrCs, WhatMesaWritesToMemory) {
     Cs s; s.p(0x34, {2 << 1, 0, 0, 4096, 0}, {kSmall}); REFUSED(s, kPast);
     Cs t; t.p(0x3c, {3 | 1 << 4, 4092, 0, 1, ~0u, 4}, {kSmall}); PASSES(t);
     Cs u; u.p(0x20, {0, 1 << 16}, {kSmall}).p(0x20, {0, 0}); PASSES(u);
+    Cs v; v.p(0x20, {4096 - 32, 1 << 16}, {kSmall}); PASSES(v);       // (two backends: 32 bytes are read)
+    Cs x; x.p(0x20, {4096 - 16, 1 << 16}, {kSmall}); REFUSED(x, kPast);
 }
 
 TEST(XrCs, Copies) {

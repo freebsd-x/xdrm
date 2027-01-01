@@ -1090,7 +1090,8 @@ packet(struct reader *r, uint32_t op, uint32_t i, uint32_t n)
 		k = BITS(w[1], 16, 3);
 		if (k > 2)
 			return (no(r, i + 1, "no such condition"));
-		return (k == 0 || address(r, i, 0xf, 8, NULL, NULL));
+		/* (The card reads a count from before and one from after, for each backend.) */
+		return (k == 0 || address(r, i, 0xf, r->card->backends * 16, NULL, NULL));
 	case INDEX_BASE:
 		WORDS(2);
 		return (address(r, i, 0, 0, &r->index.buf, &r->index.off));
