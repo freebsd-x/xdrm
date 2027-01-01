@@ -68,6 +68,10 @@ struct xr_cp_report {
  * is left halted: its programs stay loaded, and nothing uses them.
  * Of hw, what a picture is (width, height) isn't used.
  */
+/* The numbers of threads and of stack entries for each kind of shader, as the
+ * one-time set-up puts them in 0x8c18 to 0x8c28: five words. */
+void xr_cp_sq_defaults(uint32_t sq[5]);
+
 int xr_cp_try(const struct xr_engine_hw *hw, const struct xr_cp_fw *fw,
     struct xr_cp_report *rep);
 

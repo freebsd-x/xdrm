@@ -38,7 +38,8 @@
  *  - CLEAR_STATE, and a CONTEXT_CONTROL other than the plain one, are
  *    refused: they bring back or load state nobody looked at (Mesa 24.1
  *    sends neither to this card);
- *  - nothing is left over from the commands before (xr_cs_clean());
+ *  - nothing is left over from the commands before (xr_cs_clean()), and
+ *    another program's numbers of shader threads aren't either;
  *  - the layout is always the one in the commands (KEEP_TILING_FLAGS).
  *
  * What it does not see, like Linux's: what a shader's own code does with the
@@ -105,6 +106,7 @@ enum {
 #define DB_STENCIL_WRITE_BASE	0x28054
 #define DB_DEPTH_SIZE		0x28058
 #define DB_DEPTH_SLICE		0x2805c
+#define SQ_THREADS		0x8c18	/* two of threads, three of stacks */
 #define CB_TARGET_MASK		0x28238
 #define CB_SHADER_MASK		0x2823c
 #define SX_MISC			0x28350
@@ -1311,7 +1313,7 @@ zeros(uint32_t *w, uint32_t reg, uint32_t n)
 }
 
 uint32_t
-xr_cs_clean(uint32_t *words, bool all)
+xr_cs_clean(uint32_t *words, bool all, const uint32_t *sq)
 {
 	uint32_t *w = words;
 	uint32_t k, n, at;
@@ -1341,6 +1343,13 @@ xr_cs_clean(uint32_t *words, bool all)
 		w = zeros(w, const_sizes[k], 16);
 	for (k = 0; k < COUNT(programs); k++)
 		w = zeros(w, programs[k], 1);
+	if (all && sq != NULL) {
+		/* (The engine is idle: the wait above.) */
+		*w++ = PKT3(SET_CONFIG_REG, XR_CS_SQ_WORDS);
+		*w++ = (SQ_THREADS - CONFIG_START) / 4;
+		memcpy(w, sq, XR_CS_SQ_WORDS * 4);
+		w += XR_CS_SQ_WORDS;
+	}
 	if (all) {
 		/* 1024 resources; those of 8 words of 0 are none. */
 		for (at = 0; at < (RESOURCE_END - RESOURCE_START) / 4; at += n) {

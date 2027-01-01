@@ -404,7 +404,8 @@ TEST(XrCs, CleansWhatWasBefore) {
     Words w(XR_CS_CLEAN_MAX + 1, 0xdeadbeef);
     for (bool all : {false, true}) {
         std::fill(w.begin(), w.end(), 0xdeadbeef);
-        const uint32_t n = xr_cs_clean(w.data(), all);
+        const uint32_t sq[XR_CS_SQ_WORDS] = {0x08080880, 0x0808, 0x2a002a, 0x2b002b, 0x2c002c};
+        const uint32_t n = xr_cs_clean(w.data(), all, sq);
         ASSERT_LE(n, XR_CS_CLEAN_MAX); EXPECT_EQ(w[n], 0xdeadbeef);
         std::map<uint32_t, uint32_t> regs; uint32_t resources = 0, i = 0;
         while (i < n) {
@@ -420,6 +421,17 @@ TEST(XrCs, CleansWhatWasBefore) {
             ASSERT_TRUE(regs.count(reg)) << std::hex << reg; EXPECT_EQ(regs[reg], 0u) << std::hex << reg;
         }
         EXPECT_EQ(regs[0x802c], 0xc0000000u);
+        // After another program's: the driver's numbers of shader threads and stack entries,
+        // not what that one left (compute leaves the drawing kinds none, and the next drawing
+        // hangs). After one's own: as one left them.
+        for (uint32_t k = 0; k < XR_CS_SQ_WORDS; ++k) {
+            EXPECT_EQ(regs.count(0x8c18 + k * 4), all ? 1u : 0u) << k;
+            if (all) EXPECT_EQ(regs[0x8c18 + k * 4], sq[k]) << k;
+        }
+        // (Without them, none are set: for a card whose numbers aren't known.)
+        std::fill(w.begin(), w.end(), 0xdeadbeef);
+        const uint32_t without = xr_cs_clean(w.data(), all, nullptr);
+        EXPECT_EQ(without, all ? n - (2 + XR_CS_SQ_WORDS) : n);
     }
 }
 

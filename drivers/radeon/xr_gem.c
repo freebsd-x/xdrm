@@ -478,7 +478,7 @@ static int
 commands_make(struct gpu *gpu)
 {
 	void *kva = NULL;
-	uint32_t n;
+	uint32_t n, sq[XR_CS_SQ_WORDS];
 
 	if (gpu->commands_mem != NULL)
 		return (0);
@@ -490,11 +490,12 @@ commands_make(struct gpu *gpu)
 	gpu->commands_buf.align = PAGE;
 	gpu->commands_buf.pages = gpu->commands_mem;
 	gpu->commands_buf.at_home = true;
-	n = xr_cs_clean(gpu->commands + AT_CLEAN / 4, true);
+	xr_cp_sq_defaults(sq);
+	n = xr_cs_clean(gpu->commands + AT_CLEAN / 4, true, sq);
 	for (; n % 8 != 0; n++)
 		gpu->commands[AT_CLEAN / 4 + n] = XR_CS_FILLER;
 	gpu->clean_words = n;
-	n = xr_cs_clean(gpu->commands + AT_CLEAN_FEW / 4, false);
+	n = xr_cs_clean(gpu->commands + AT_CLEAN_FEW / 4, false, NULL);
 	for (; n % 8 != 0; n++)
 		gpu->commands[AT_CLEAN_FEW / 4 + n] = XR_CS_FILLER;
 	gpu->clean_few_words = n;

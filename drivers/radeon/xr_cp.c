@@ -1126,6 +1126,18 @@ backend_map(uint32_t pipes, uint32_t backends, uint32_t all_backends,
 	return (true);
 }
 
+void
+xr_cp_sq_defaults(uint32_t sq[5])
+{
+	const uint32_t ps_threads = 128;
+	const uint32_t threads = (TURKS_THREADS - ps_threads) / 6 / 8 * 8;
+	const uint32_t stack = TURKS_STACK_ENTRIES / 6;
+
+	sq[0] = ps_threads | threads << 8 | threads << 16 | threads << 24;
+	sq[1] = threads | threads << 8;
+	sq[2] = sq[3] = sq[4] = stack | stack << 16;
+}
+
 /*
  * The 3D engine's part of what Linux writes by hand once at start, for a
  * Turks (6.12 evergreen.c, evergreen_gpu_init, from GRBM_CNTL on), with the
@@ -1146,10 +1158,7 @@ static void
 setup_once(struct xr_cp_ring *c)
 {
 	const uint32_t gprs = TURKS_GPRS - 4 * 2;
-	const uint32_t ps_threads = 128;
-	const uint32_t threads = (TURKS_THREADS - ps_threads) / 6 / 8 * 8;
-	const uint32_t stack = TURKS_STACK_ENTRIES / 6;
-	uint32_t i, disabled, map, sq_config, lds;
+	uint32_t i, disabled, map, sq_config, lds, sq[5];
 
 	for (i = 0; !c->once_saved && i < ONCE && once_reg(i) != 0; i++)
 		c->once_was[i] = rd(c, once_reg(i));
@@ -1200,12 +1209,9 @@ setup_once(struct xr_cp_ring *c)
 	set(c, SQ_CONFIG + 4, gprs * 12 / 32 | (gprs * 6 / 32) << 16 | 4u << 28);
 	set(c, SQ_CONFIG + 8, gprs * 4 / 32 | (gprs * 4 / 32) << 16);
 	set(c, SQ_CONFIG + 12, gprs * 3 / 32 | (gprs * 3 / 32) << 16);
-	set(c, SQ_CONFIG + 24, ps_threads | threads << 8 | threads << 16 |
-	    threads << 24);
-	set(c, SQ_CONFIG + 28, threads | threads << 8);
-	set(c, SQ_CONFIG + 32, stack | stack << 16);
-	set(c, SQ_CONFIG + 36, stack | stack << 16);
-	set(c, SQ_CONFIG + 40, stack | stack << 16);
+	xr_cp_sq_defaults(sq);
+	for (i = 0; i < 5; i++)
+		set(c, SQ_CONFIG + 24 + i * 4, sq[i]);
 	set(c, SQ_DYN_GPR_CNTL_PS_FLUSH_REQ, 0);
 	set(c, SQ_LDS_RESOURCE_MGMT, lds);
 

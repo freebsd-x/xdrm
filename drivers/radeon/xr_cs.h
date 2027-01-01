@@ -67,10 +67,18 @@ bool xr_cs_check(uint32_t *words, uint32_t count, const struct xr_cs_buf *bufs,
  * Commands that take away what earlier ones left that has an address in it:
  * pictures drawn to, and what shaders may read. all: the slow part too, for
  * after another program's, or when a buffer is no longer where it was. How many words; at most XR_CS_CLEAN_MAX.
+ *
+ * sq (with all; NULL: left): the five words of how many threads and stack
+ * entries each kind of shader has, 0x8c18 to 0x8c28, as the driver set them
+ * up. A program may change them (compute takes all of them for itself, and
+ * leaves the drawing kinds none), and they outlast its commands: the next
+ * program's drawing, if it sets none itself, would wait for threads for ever
+ * and hang the engine for everybody. So it begins with the driver's.
  */
+#define XR_CS_SQ_WORDS		5u
 #define XR_CS_FILLER		0x80000000u	/* a word that does nothing */
 #define XR_CS_CLEAN_MAX		10240u
-uint32_t xr_cs_clean(uint32_t *words, bool all);
+uint32_t xr_cs_clean(uint32_t *words, bool all, const uint32_t *sq);
 
 #ifdef __cplusplus
 }
